@@ -200,6 +200,16 @@ export class SessionView {
     this.showMask("缺少凭据，请点击重新连接", true);
   }
 
+  /** 启动恢复：未保存的密码连接没有落盘口令，停在断开态等用户点重新连接 */
+  markRestoredDisconnected(): void {
+    this.detachBinary?.();
+    this.detachBinary = null;
+    this.channel = null;
+    this.state = "closed";
+    this.exitCode = null;
+    this.showMask("已断开，请点击重新连接", true);
+  }
+
   fail(message: string): void {
     this.term.writeln(`\r\n\x1b[31m连接失败: ${message}\x1b[0m`);
     this.state = "closed";
