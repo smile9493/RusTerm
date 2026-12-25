@@ -4,11 +4,14 @@
 
 ## 里程碑
 
-### Phase 0 — 工程骨架
-- [ ] `engine/`：Cargo 项目（依赖 russh v0.67.1，edition 2024，toolchain 1.91.0）
-- [ ] `app/`：Electron + TypeScript + xterm.js 最小窗口
-- [ ] `docs/PROTOCOL.md`：引擎 ↔ 前端 WebSocket 协议 v0 定义
-- [ ] 远程构建脚本：一条命令完成 同步 → 编译 → 拉回产物
+### Phase 0 — 工程骨架（完成 2026-12-25）
+- [x] `engine/`：Cargo 项目（依赖 russh v0.67.1，edition 2024，toolchain 1.91.0）
+  - WebSocket 服务 + `engine.ping`，已通过握手/ping/未知方法/非法 JSON 冒烟测试
+- [x] `app/`：Electron + TypeScript + xterm.js 最小窗口（主进程拉起引擎、状态栏、终端）
+- [x] `docs/PROTOCOL.md`：引擎 ↔ 前端 WebSocket 协议 v0 定义
+- [x] 远程构建脚本：`scripts/build-engine.sh`（同步 → 构建机编译 → 打印产物路径）
+
+注：Windows 引擎二进制要到 Phase 4（cargo-xwin）才产出；当前 `app` 在 Windows 本机启动时会显示 engine not running。
 
 ### Phase 1 — 引擎核心
 - [ ] 启动本地 WebSocket 服务（127.0.0.1 随机端口，stdout 输出端口）

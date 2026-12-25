@@ -52,4 +52,5 @@ Windows 目标交叉编译（待 Phase 4 配置）：构建机 `cargo xwin build
 ## 当前状态（2026-12-25）
 
 - 构建机就绪，`cargo build --release -p russh` 实测通过（1m18s，含 aws-lc-rs）
-- 仓库只有文档，`engine/`、`app/` 骨架待建（Phase 0）
+- Phase 0 完成：`engine/` 骨架（WS 服务 + engine.ping，冒烟通过）、`app/` 最小窗口（Electron + xterm.js）、`docs/PROTOCOL.md`、`scripts/build-engine.sh`
+- 下一步 Phase 1：russh 连接/认证/PTY（`session.*` 方法）

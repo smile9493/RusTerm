@@ -33,6 +33,16 @@
 ## 构建流程
 
 ```bash
+# 引擎：一条命令同步 + 编译（构建机执行 cargo build --release）
+scripts/build-engine.sh
+
+# 前端：本地构建（纯 JS/TS，不需要 Rust）
+cd app && npm install && npm run build && npm start
+```
+
+手动方式：
+
+```bash
 # 1. 本机提交并推送
 git push origin main
 
@@ -54,7 +64,7 @@ scp -i ~/.ssh/rterm_1panel root@192.168.2.227:/root/work/RusTerm/engine/target/r
 ## 状态
 
 - [x] 仓库初始化、构建机就绪、russh 编译验证通过
-- [ ] Phase 0：工程骨架
+- [x] Phase 0：工程骨架（engine 骨架 + WebSocket 冒烟通过；app 最小窗口可启动；PROTOCOL v0；远程构建脚本）
 - [ ] Phase 1：引擎核心
 - [ ] Phase 2：Electron 前端
 - [ ] Phase 3：体验增强

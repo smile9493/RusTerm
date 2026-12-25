@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>RusTerm</title>
+    <link rel="stylesheet" href="../dist/renderer.css" />
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background: #111318;
+        color: #e6e6e6;
+        font-family: "Segoe UI", sans-serif;
+      }
+      body {
+        display: flex;
+        flex-direction: column;
+      }
+      #terminal {
+        flex: 1;
+        min-height: 0;
+        padding: 4px;
+      }
+      #status {
+        height: 24px;
+        line-height: 24px;
+        padding: 0 10px;
+        font-size: 12px;
+        color: #9aa4b2;
+        background: #181c24;
+        border-top: 1px solid #262b36;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="terminal"></div>
+    <div id="status">starting ...</div>
+    <script src="../dist/renderer.js"></script>
+  </body>
+</html>
