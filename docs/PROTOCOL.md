@@ -1,6 +1,6 @@
 # RusTerm 引擎 ↔ 前端协议（v0）
 
-状态：草案（Phase 0）。当前引擎仅实现 `engine.ping`；`session.*` 为 Phase 1 目标。
+状态：Phase 1 已实现（`engine.ping`、`session.*`、`hostkey.*`、二进制帧）。
 
 ## 传输
 
@@ -11,9 +11,9 @@
 {"event":"listening","port":54321}
 ```
 
-- 一条 WebSocket 连接可承载多个会话（Phase 1 起）。
+- 一条 WebSocket 连接可承载多个会话。
 - **文本帧**：JSON 控制消息（请求/响应/事件）。
-- **二进制帧**：PTY 数据流，格式见「二进制帧」。
+- **二进制帧**：PTY 输出数据流，格式见「二进制帧」。
 
 ## 控制消息（JSON）
 
@@ -32,7 +32,7 @@
 错误响应：
 
 ```json
-{"id": 1, "error": {"code": -32601, "message": "unknown method: foo"}}
+{"id": 2, "error": {"code": -32000, "message": "authentication rejected by server"}}
 ```
 
 事件（引擎 → 前端，无 `id`）：
@@ -48,23 +48,20 @@
 | code | 含义 |
 |---|---|
 | -32700 | 非法 JSON |
-| -32600 | 非法请求（缺 method 等） |
 | -32601 | 方法不存在 |
-| -32602 | 参数错误 |
+| -32602 | 参数错误 / 未知会话 id |
 | -32603 | 引擎内部错误 |
+| -32000 | 会话操作失败（连接/认证/PTY/主机密钥等，看 `message`） |
 
-## 方法（v0）
+## 方法
 
-| 方法 | 方向 | 说明 |
-|---|---|---|
-| `engine.ping` | C→E | 存活检测，返回 `{protocol, version}`（已实现） |
-| `session.open` | C→E | 发起 SSH 连接并打开 PTY 会话（Phase 1） |
-| `session.write` | C→E | 向会话写入数据（小数据；大数据用二进制帧） |
-| `session.resize` | C→E | 调整 PTY 尺寸 `{id, cols, rows}` |
-| `session.close` | C→E | 主动关闭会话 |
-| `hostkey.respond` | C→E | 回应主机密钥确认 `{id, accept}` |
+### engine.ping
 
-### session.open 参数（Phase 1）
+`params: {}` → `result: {protocol: 1, version: "0.1.0"}`
+
+### session.open
+
+发起 SSH 连接、完成认证并打开 PTY shell。`params`（camelCase）：
 
 ```json
 {
@@ -74,40 +71,89 @@
   "username": "root",
   "auth": {"type": "password", "password": "..."},
   "cols": 120,
-  "rows": 32
+  "rows": 32,
+  "term": "xterm-256color"
 }
 ```
 
-`auth.type`：`password` | `key`（`privateKey` + 可选 `passphrase`）。
-`id` 由前端指定，会话内唯一；同一连接内不得重复。
+- `id`：前端指定的会话字符串 id，同一连接内唯一；为空或重复返回 `-32000`。
+- `port` 默认 22，`cols` 默认 80，`rows` 默认 24，`term` 默认 `xterm-256color`。
+- `auth.type = "password"`：`{type, password}`。
+- `auth.type = "key"`：`{type, privateKeyPath, passphrase?}` 或 `{type, privateKey, passphrase?}`（`privateKey` 为 OpenSSH/PEM 私钥文本）。
 
-### 事件（Phase 1）
+成功结果：
 
-| 事件 | data | 说明 |
-|---|---|---|
-| `session.opened` | `{id}` | 认证完成、PTY 已开 |
-| `session.data` | `{id, data}` | 小数据文本帧；大数据走二进制帧 |
-| `session.exit` | `{id, code}` | 远端 shell 退出 / 通道关闭 |
-| `session.error` | `{id, message}` | 连接/认证/通道错误 |
-| `hostkey.verify` | `{id, host, fingerprint}` | 未知主机密钥，需 `hostkey.respond` |
+```json
+{"id": 2, "result": {"id": "s1", "channel": 1}}
+```
 
-主机密钥流程：遇到未知/变更的 host key 时，引擎不自动接受，先发 `hostkey.verify`，等待前端 `hostkey.respond {id, accept}` 后再继续或断开。
+`channel` 为引擎分配的 u32 通道号（用于二进制帧）。失败返回 `-32000`（`message` 说明 connect / auth / pty 哪一步失败）。
 
-## 二进制帧（Phase 1）
+### session.write
 
-方向双向。格式：
+向 PTY 写入文本（UTF-8）：`{"id": "s1", "data": "ls\n"}` → `result: {}`。
+
+### session.resize
+
+`{"id": "s1", "cols": 120, "rows": 40}` → `result: {}`（触发远端 `window-change`）。
+
+### session.close
+
+`{"id": "s1"}` → `result: {}`；引擎发送 EOF/close 并断开 SSH，随后推送 `session.exit`。
+
+### hostkey.respond
+
+回应主机密钥确认：`{"id": "s1", "accept": true}` → `result: {}`；没有待确认请求时返回 `-32000`。
+
+## 事件
+
+### hostkey.verify
+
+```json
+{"event": "hostkey.verify", "data": {
+  "id": "s1", "host": "192.168.2.10", "port": 22,
+  "fingerprint": "SHA256:...", "algorithm": "ssh-ed25519",
+  "known": false, "changed": false
+}}
+```
+
+主机密钥流程：
+
+1. 引擎用**引擎进程所在机器**的 `~/.ssh/known_hosts` 校验。
+2. 已知且一致 → 自动接受，不发事件。
+3. 未知（`known:false, changed:false`）或已变更（`known:false, changed:true`）→ 引擎暂停握手，推送 `hostkey.verify`，等待 `hostkey.respond`；`accept:false` 或 120s 超时 → 握手失败，`session.open` 返回 `-32000`。
+
+### session.exit
+
+```json
+{"event": "session.exit", "data": {"id": "s1", "code": 0}}
+```
+
+远端 shell 退出、通道关闭或前端 `session.close` 后触发。`code` 为退出码，未拿到退出状态时为 `null`。
+
+### session.error
+
+```json
+{"event": "session.error", "data": {"id": "s1", "message": "..."}}
+```
+
+会话运行期错误（如写入失败）。
+
+## 二进制帧
+
+方向：引擎 → 前端。仅承载 PTY 输出（`Data` 与 `ExtendedData` 均转发）。
 
 ```
 +------------------+------------------+
-| session id (4B)  | payload (N B)    |
+| channel (4B)     | payload (N B)    |
 +------------------+------------------+
 ```
 
-- session id：大端 u32，由引擎为每个会话分配并在 `session.opened` 中给出（与前端字符串 id 的映射由引擎维护）。
-- payload：PTY 原始字节（输入或输出）。
-- 文本帧 `session.data` 仅用于极小数据；正常输出统一走二进制帧。
+- channel：`session.open` 结果中的 `channel`，大端 u32。
+- payload：PTY 原始字节。
+- 前端 → 引擎的输入目前统一走 `session.write`（UTF-8 文本）。
 
 ## 版本
 
-- `PROTOCOL_VERSION = 1`（v0 草案期，引擎 `engine.ping` 返回 `protocol: 1`）。
+- `PROTOCOL_VERSION = 1`（`engine.ping` 返回 `protocol: 1`）。
 - 不兼容变更时递增并更新本文档。

@@ -12,7 +12,7 @@ futures-util = "0.3"
 russh = { git = "https://github.com/Eugeny/russh.git", rev = "44cdd087752f990b02e32ed6558c39050d3bc715" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "io-util", "time"] }
 tokio-tungstenite = "0.30"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

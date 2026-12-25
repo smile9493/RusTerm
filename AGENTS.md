@@ -52,5 +52,6 @@ Windows 目标交叉编译（待 Phase 4 配置）：构建机 `cargo xwin build
 ## 当前状态（2026-12-25）
 
 - 构建机就绪，`cargo build --release -p russh` 实测通过（1m18s，含 aws-lc-rs）
-- Phase 0 完成：`engine/` 骨架（WS 服务 + engine.ping，冒烟通过）、`app/` 最小窗口（Electron + xterm.js）、`docs/PROTOCOL.md`、`scripts/build-engine.sh`
-- 下一步 Phase 1：russh 连接/认证/PTY（`session.*` 方法）
+- Phase 0 完成：`engine/` 骨架（WS 服务 + engine.ping）、`app/` 最小窗口（Electron + xterm.js）、`docs/PROTOCOL.md`、`scripts/build-engine.sh`
+- Phase 1 完成：`session.open/write/resize/close`、`hostkey.verify/respond`、密码+公钥认证、二进制帧输出、`session.exit/error` 事件；构建机本机 sshd E2E 测试全部通过
+- 下一步 Phase 2：Electron 前端接入引擎（连接管理、xterm 输入输出、主机密钥确认 UI）

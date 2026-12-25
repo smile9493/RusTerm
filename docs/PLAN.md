@@ -13,12 +13,13 @@
 
 注：Windows 引擎二进制要到 Phase 4（cargo-xwin）才产出；当前 `app` 在 Windows 本机启动时会显示 engine not running。
 
-### Phase 1 — 引擎核心
-- [ ] 启动本地 WebSocket 服务（127.0.0.1 随机端口，stdout 输出端口）
-- [ ] SSH 连接：密码 + 公钥（ed25519/rsa），known_hosts 校验与首次确认
-- [ ] 会话：`session.open` / `session.write` / `session.resize` / `session.close`
-- [ ] PTY 双向数据（二进制帧）、退出码上报、断线/错误事件
-- [ ] 多会话并发管理（会话 id 复用、资源回收）
+### Phase 1 — 引擎核心（完成 2026-12-25）
+- [x] 启动本地 WebSocket 服务（127.0.0.1 随机端口，stdout 输出端口）
+- [x] SSH 连接：密码 + 公钥（`privateKeyPath` / `privateKey`，RSA 自动协商 hash），known_hosts 校验（已知自动放行，未知/变更需 `hostkey.respond`）
+- [x] 会话：`session.open` / `session.write` / `session.resize` / `session.close`（`hostkey.respond`）
+- [x] PTY 双向数据（输出走二进制帧）、`session.exit` 退出码、`session.error` 事件
+- [x] 多会话管理（按连接维护会话表 + 通道号；WS 断开自动回收会话）
+- [x] 构建机本机 sshd 端到端测试通过（未知主机确认 / 密码 / 密钥 / resize / exit / 错误密码 / 已知主机 / 无效会话）
 
 ### Phase 2 — Electron 前端
 - [ ] 主进程拉起/守护引擎子进程，转发渲染进程连接

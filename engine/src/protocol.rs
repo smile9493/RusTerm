@@ -1,16 +1,20 @@
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const PARSE_ERROR: i32 = -32700;
 pub const METHOD_NOT_FOUND: i32 = -32601;
+pub const INVALID_PARAMS: i32 = -32602;
 pub const INTERNAL_ERROR: i32 = -32603;
+pub const SESSION_ERROR: i32 = -32000;
 
 #[derive(Debug, Deserialize)]
 pub struct Request {
     #[serde(default)]
     pub id: Option<Value>,
     pub method: String,
+    #[serde(default)]
+    pub params: Value,
 }
 
 #[derive(Debug, Serialize)]
@@ -45,6 +49,11 @@ pub fn error_response(id: Option<Value>, code: i32, message: &str) -> String {
             message: message.to_string(),
         }),
     })
+}
+
+/// 引擎主动推送给前端的事件消息
+pub fn event(name: &str, data: Value) -> String {
+    json!({"event": name, "data": data}).to_string()
 }
 
 fn serialize(resp: Response) -> String {
