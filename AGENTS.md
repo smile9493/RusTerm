@@ -11,7 +11,7 @@ RusTerm：基于 russh（Rust SSH 内核）+ TypeScript 前端的桌面 SSH 终�
 RusTerm/
   engine/        # Rust 引擎：russh 封装，本地 WebSocket 服务（SSH 连接/认证/PTY/转发）
   app/           # Electron + TypeScript + xterm.js 前端（主进程拉起引擎子进程）
-  docs/          # 规划与协议（PLAN.md、PROTOCOL.md）
+  docs/          # 规划、协议与界面风格（PLAN.md、PROTOCOL.md、STYLE.md）
 ```
 
 ## 硬性约束
@@ -65,11 +65,14 @@ scp -i ~/.ssh/rterm_1panel root@192.168.2.227:/root/work/RusTerm/engine/target/x
 - 不提前抽象：按 `docs/PLAN.md` 阶段推进，先跑通「连接 → 打字 → resize → 断开」
 - 界面风格跟随 Argus 应用视觉体系，细则见 `docs/STYLE.md`；改 UI 前先读该文档，不另起配色
 
-## 当前状态（2026-12-25）
+## 当前状态（2026-12-26）
 
 - 构建机就绪，`cargo build --release -p russh` 实测通过（1m18s，含 aws-lc-rs）
 - Phase 0 完成：`engine/` 骨架（WS 服务 + engine.ping）、`app/` 最小窗口（Electron + xterm.js）、`docs/PROTOCOL.md`、`scripts/build-engine.sh`
 - Phase 1 完成：`session.open/write/resize/close`、`hostkey.verify/respond`、密码+公钥认证、二进制帧输出、`session.exit/error` 事件；构建机本机 sshd E2E 测试全部通过
 - Phase 2 功能完成：Electron 前端已接引擎（连接表单、标签页、xterm 输入输出、resize、主机密钥确认弹窗、safeStorage 凭据保管）；Windows 引擎经 cargo-xwin 产出并在本机实测通过
-- **界面视觉与交互设计由用户负责**，助手只做功能实现与验证，不再自行调整样式
-- 下一步 Phase 3：体验增强（主题、搜索、分屏、会话恢复）
+- 界面已按 Argus 应用风格重做：侧栏连接列表、标签指示条、空状态、对话框与状态栏；浅色 / 深色跟随系统。细则见 `docs/STYLE.md`
+- 已修：补上 xterm.css，辅助输入框不再露在左上角；连接首行不再出现 `zzzz` 残影
+- 本机无 Windows 引擎时，可用 `scripts/remote-engine.sh` + `RUS_TERM_ENGINE_PORT` 附加构建机引擎
+- 引擎 WebSocket 启动 token 鉴权尚未做，仍按用户此前决定往后放
+- 下一步 Phase 3：体验增强（主题切换控件、搜索、分屏、会话恢复）。浅色 / 深色目前只跟随系统，没有应用内开关

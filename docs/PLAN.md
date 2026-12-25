@@ -21,15 +21,16 @@
 - [x] 多会话管理（按连接维护会话表 + 通道号；WS 断开自动回收会话）
 - [x] 构建机本机 sshd 端到端测试通过（未知主机确认 / 密码 / 密钥 / resize / exit / 错误密码 / 已知主机 / 无效会话）
 
-### Phase 2 — Electron 前端（功能完成 2026-12-25，界面设计待用户重做）
+### Phase 2 — Electron 前端（功能完成 2026-12-25，界面按 Argus 风格重做 2026-12-26）
 - [x] 主进程拉起/守护引擎子进程（异常退出自动重启），端口经 IPC 下发
 - [x] 连接管理：主机/端口/用户/认证方式表单 + 标签页多会话 + 空状态
 - [x] 凭据安全存储：`safeStorage`（Windows DPAPI）加密落盘 `connections.json`，连接时按名称解密
 - [x] xterm.js 终端：键盘输入 → `session.write`、`onResize` → `session.resize`、二进制帧 → `term.write`、滚屏与复制粘贴
 - [x] 主机密钥指纹确认对话框（含 `changed` 密钥变更告警）
 - [x] `session.exit` 后标签页显示退出码并提供「重新连接」
-- [ ] 界面视觉与交互设计（由用户负责，见「分工」）
-- 已知界面问题（留给设计）：xterm 辅助输入框在左上角可见、连接首行出现 `zzzz` 残影
+- [x] 界面视觉与交互：侧栏已保存连接、标签指示条、连接 / 主机密钥对话框、状态栏；风格见 `docs/STYLE.md`
+- [x] 修复 xterm 辅助输入框露出，以及连接首行 `zzzz` 残影
+- [x] 本机可附加外部引擎：`RUS_TERM_ENGINE_PORT` + `scripts/remote-engine.sh`
 
 ### Phase 3 — 体验增强
 - [ ] 主题/字体/配色方案、终端搜索
@@ -58,10 +59,10 @@
 
 ## 分工
 
-- 助手：引擎、协议、前端功能接线、构建与自动化验证
-- 用户：界面视觉与交互设计（配色、布局、标签页样式、弹窗设计、字体等）
+- 助手：引擎、协议、前端功能接线、按 `docs/STYLE.md` 维护界面、构建与自动化验证
+- 用户：提出界面方向与验收；当前风格基准是 Argus 应用视觉体系
 
-改样式前先看 `docs/STYLE.md` 与 `app/src/styles.css`；风格跟随 Argus 应用视觉体系。功能逻辑集中在 `app/src/renderer.ts`、`app/src/session-view.ts`，与样式解耦。
+改样式前先看 `docs/STYLE.md` 与 `app/src/styles.css`。功能逻辑集中在 `app/src/renderer.ts`、`app/src/session-view.ts`，与样式解耦。
 
 ## 关键决策
 
@@ -71,3 +72,5 @@
 | 架构 | B：独立 Rust 引擎 + Electron/TS 前端 | 2026-12-25 |
 | 编译环境 | LAN 构建机 192.168.2.227，本地不装 Rust | 2026-12-25 |
 | 加密后端 | russh 默认 aws-lc-rs（构建机已装 cmake/gcc） | 2026-12-25 |
+| 界面风格 | 跟随 Argus 应用视觉体系（`docs/STYLE.md`），浅色 / 深色跟随系统 | 2026-12-26 |
+| 本机联调 | 可用 SSH 隧道附加构建机引擎；Windows 引擎仍走 cargo-xwin | 2026-12-26 |

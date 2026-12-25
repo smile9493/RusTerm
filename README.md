@@ -69,6 +69,6 @@ scp -i ~/.ssh/rterm_1panel root@192.168.2.227:/root/work/RusTerm/engine/target/r
 - [x] 仓库初始化、构建机就绪、russh 编译验证通过
 - [x] Phase 0：工程骨架（engine 骨架 + WebSocket 冒烟通过；app 最小窗口可启动；PROTOCOL v0；远程构建脚本）
 - [x] Phase 1：引擎核心（session.open/write/resize/close、密码+密钥认证、主机密钥确认、二进制帧、退出事件；E2E 测试通过）
-- [x] Phase 2：Electron 前端接线（连接表单、标签页、终端输入输出、resize、hostkey 弹窗、safeStorage 凭据）；界面设计待重做
+- [x] Phase 2：Electron 前端接线（连接表单、标签页、终端输入输出、resize、hostkey 弹窗、safeStorage 凭据）；界面已按 Argus 风格重做
 - [ ] Phase 3：体验增强
 - [ ] Phase 4：打包发布
