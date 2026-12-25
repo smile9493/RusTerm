@@ -28,7 +28,20 @@ function resolveEnginePath(): string | null {
   return engineCandidates().find((candidate) => candidate !== "" && existsSync(candidate)) ?? null;
 }
 
+function externalEnginePort(): number | null {
+  const raw = Number(process.env.RUS_TERM_ENGINE_PORT ?? "");
+  return Number.isInteger(raw) && raw > 0 && raw < 65536 ? raw : null;
+}
+
 function startEngine(): void {
+  // 指定端口时附加到已在运行的引擎（例如 scripts/remote-engine.sh 建的 SSH 隧道）
+  const external = externalEnginePort();
+  if (external) {
+    enginePort = external;
+    console.log(`[engine] attaching to external engine on 127.0.0.1:${external}`);
+    return;
+  }
+
   const enginePath = resolveEnginePath();
   if (!enginePath) {
     console.warn("[engine] binary not found; window will open without engine");

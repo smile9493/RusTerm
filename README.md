@@ -40,6 +40,8 @@ scripts/build-engine.sh
 cd app && npm install && npm run build && npm start
 ```
 
+改前端时可以不依赖本机的 Windows 引擎：`scripts/remote-engine.sh` 会在构建机启动 Linux 引擎并建 SSH 隧道，然后 `cd app && RUS_TERM_ENGINE_PORT=<脚本打印的端口> npm start` 附加上去（注意 known_hosts 与 `privateKeyPath` 按构建机的路径解析）。
+
 手动方式：
 
 ```bash
