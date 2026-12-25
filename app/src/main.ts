@@ -16,7 +16,11 @@ let quitting = false;
 
 function engineCandidates(): string[] {
   const root = path.join(__dirname, "..", "..");
+  const packaged = app.isPackaged
+    ? [path.join(process.resourcesPath, "rus-term-engine.exe")]
+    : [];
   return [
+    ...packaged,
     process.env.RUS_TERM_ENGINE ?? "",
     path.join(root, "engine", "target", "x86_64-pc-windows-msvc", "release", "rus-term-engine.exe"),
     path.join(root, "engine", "target", "release", "rus-term-engine.exe"),
@@ -55,6 +59,7 @@ function startEngine(): void {
   console.log(`[engine] spawning ${enginePath}`);
   // stdin 必须是 pipe：引擎靠 stdin EOF 判断父进程是否已退出
   engine = spawn(enginePath, [], {
+    cwd: app.getPath("home"),
     stdio: ["pipe", "pipe", "pipe"],
     env: { ...process.env, RUS_TERM_AUTH_TOKEN: engineToken },
   });
