@@ -60,6 +60,7 @@ scp -i ~/.ssh/rterm_1panel root@192.168.2.227:/root/work/RusTerm/engine/target/r
 
 - [AGENTS.md](AGENTS.md)：协作规则、构建机信息、约定
 - [docs/PLAN.md](docs/PLAN.md)：分阶段规划
+- [docs/STYLE.md](docs/STYLE.md)：界面风格参考（提取自 Argus 应用视觉体系）
 
 ## 状态
 

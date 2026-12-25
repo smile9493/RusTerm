@@ -61,7 +61,7 @@
 - 助手：引擎、协议、前端功能接线、构建与自动化验证
 - 用户：界面视觉与交互设计（配色、布局、标签页样式、弹窗设计、字体等）
 
-改样式前先看 `app/src/styles.css` 现有实现，按用户设计稿替换即可；功能逻辑集中在 `app/src/renderer.ts`、`app/src/session-view.ts`，与样式解耦。
+改样式前先看 `docs/STYLE.md` 与 `app/src/styles.css`；风格跟随 Argus 应用视觉体系。功能逻辑集中在 `app/src/renderer.ts`、`app/src/session-view.ts`，与样式解耦。
 
 ## 关键决策
 

@@ -1,0 +1,15 @@
+---
+description: RusTerm 界面跟随 Argus 应用风格，改 UI 前先读 docs/STYLE.md
+globs: app/src/**/*.{css,html,ts}
+alwaysApply: false
+---
+
+# 界面风格
+
+改 RusTerm 界面（布局、配色、字体、标签、弹窗、状态栏、终端铬层）之前，先读 `docs/STYLE.md`。
+
+- 风格来源是 Argus 应用主题，不是暖黑 + 铜色，也不是官网营销页。
+- 使用 `docs/STYLE.md` 里的浅色 / 深色令牌、字体和控件规则。
+- 不要另起强调色，不要霓虹、大光晕、超大标题。
+- 菜单和提示不加投影；对话框才用遮罩和投影。
+- 功能逻辑留在 `renderer.ts` / `session-view.ts`，视觉集中在 `styles.css`。

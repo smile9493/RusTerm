@@ -63,6 +63,7 @@ scp -i ~/.ssh/rterm_1panel root@192.168.2.227:/root/work/RusTerm/engine/target/x
 - TS：strict；Electron + xterm.js；Node 24 / npm
 - 引擎 ↔ 前端：WebSocket over `127.0.0.1`（随机端口，端口经 stdout 告知主进程），JSON-RPC 控制消息 + 二进制帧承载 PTY 数据
 - 不提前抽象：按 `docs/PLAN.md` 阶段推进，先跑通「连接 → 打字 → resize → 断开」
+- 界面风格跟随 Argus 应用视觉体系，细则见 `docs/STYLE.md`；改 UI 前先读该文档，不另起配色
 
 ## 当前状态（2026-12-25）
 
