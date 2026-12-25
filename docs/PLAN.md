@@ -50,10 +50,15 @@
 - [x] 修复 xterm 辅助输入框露出，以及连接首行 `zzzz` 残影
 - [x] 本机可附加外部引擎：`RUS_TERM_ENGINE_PORT` + `scripts/remote-engine.sh`
 
-### Phase 3 — 体验增强
-- [ ] 主题/字体/配色方案、终端搜索
-- [ ] 分屏、会话恢复、快捷命令
-- [ ] 端口转发 / SFTP（视需要）
+### Phase 3 — 重功能扩展与前端产品化（完成 2026-12-26）
+- [x] **SFTP 文件管理**：接入 `russh-sftp` v4，复用 SSH 会话 `SharedConn` 启动 SFTP 子系统；前端只传本地/远端路径并订阅 `sftp.progress` / `sftp.done` 事件，128 KiB 流式分块上传/下载在 Rust 引擎内异步执行。支持列目录、新建目录、重命名、删除、权限修改、传输取消与进度条面板
+- [x] **隧道与转发面板**：本地转发 `direct-tcpip`（`-L`）、远端转发 `tcpip_forward`（`-R`，含 `forwarded-tcpip` 回调）、本地/远端 Unix Domain Socket（`direct-streamlocal` / `streamlocal-forward`），以及基于 `direct-tcpip` 的动态 SOCKS5（`-D`，RFC 1928 CONNECT）
+- [x] **连接配置持久化（本地加密）**：`safeStorage`（Windows DPAPI）加密连接口令与私钥口令（`secretEnc` / `passphraseEnc`），设置与命令片段持久化到 `userData`
+- [x] **分屏**：二叉分割布局树（`split-layout.ts`）支持左右/上下分屏嵌套与复制连接，独立窗格焦点高亮，关闭窗格自动合并兄弟分支，标签页隔离
+- [x] **命令片段（Snippets）**：新增、编辑、删除、筛选；单击插入并执行、「仅插入」填入当前终端、支持不自动回车
+- [x] **主题配色与搜索**：应用内浅/深/跟随系统切换（`data-theme-mode` 覆盖 + `nativeTheme` 联动）；Argus 经典 / One Dark / Solarized 配色方案、字号字体调节；`@xterm/addon-search` 终端搜索条（`Ctrl+F`）
+- [x] **后台 exec 驱动的服务器状态侧边栏**：复用会话连接后台 `exec` 采样 `/proc`（CPU 差分、内存、磁盘、网络速率、负载/运行时长），`server.stats` 事件驱动监控卡片，不占用终端通道
+- [x] **验证**：构建机 `tests/e2e/test_stage3.py` 全过（exec、监控、SFTP 6MB 上传下载/进度/取消、本地/远端/SOCKS5/UDS 隧道）；Windows 本机 `cargo xwin` 二进制 + `scripts/e2e-ui.cjs`（Playwright 驱动 Electron）实测分屏 3 窗格、SFTP UI 上传/下载一致、隧道 SOCKS5 握手拿到远端 SSH banner、状态栏数据、Snippet 回显与 One Dark 深色主题切换全过
 
 ### Phase 4 — 打包发布
 - [ ] 构建机交叉编译 Windows 引擎：`cargo xwin build --release --target x86_64-pc-windows-msvc`

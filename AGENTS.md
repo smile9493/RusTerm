@@ -77,4 +77,10 @@ scp -i ~/.ssh/rterm_1panel root@192.168.2.227:/root/work/RusTerm/engine/target/x
 - 引擎 WS 鉴权已做：主进程注入 `RUS_TERM_AUTH_TOKEN`，WS 握手需带 `?token=`，不符返回 401；引擎监听 stdin EOF 自动退出
 - 主机密钥持久化已做：接受（`hostkey.respond` 的 `remember` 默认 `true`）会写回 `~/.ssh/known_hosts`；`scripts/test-engine.sh` 可在构建机一键编译并跑 `tests/e2e/`（known_hosts 与 Phase 1 回归）
 - 阶段 2 核心能力已做：2FA keyboard-interactive 多轮弹窗、加密私钥口令弹窗、`russh-config` 读取 `~/.ssh/config` 别名/IdentityFile/ProxyJump/ProxyCommand、Agent（Windows 命名管道 + Pageant，Linux SSH_AUTH_SOCK）、多跳 ProxyJump 隧道、keepalive RTT 显示、断线事件与重连提示
-- 下一步 Phase 3：体验增强（主题切换控件、搜索、分屏、会话恢复）。浅色 / 深色目前只跟随系统，没有应用内开关
+- 阶段 3 已完成（2026-12-26）：
+  - SFTP：`russh-sftp` 集成（`engine/src/sftp.rs`），与 PTY 共享 `SharedConn` SSH 连接；上传下载 128 KiB 分块在引擎后台执行，前端只传路径并收 `sftp.progress` / `sftp.done`
+  - 隧道与转发（`engine/src/tunnels.rs`）：本地 `direct-tcpip`（`-L`）、远端 `tcpip_forward`（`-R`）、动态 SOCKS5（`-D`，RFC 1928 基于 `direct-tcpip`）、双向 Unix socket 转发；右侧「隧道」面板管理
+  - 服务器监控（`engine/src/stats.rs`）：后台 `session.exec` 采样 `/proc`（CPU/内存/磁盘/网络速率/uptime），推送 `server.stats`，不影响交互终端
+  - 前端：连接口令与私钥口令 `safeStorage` 加密持久化、二叉树分屏（`split-layout.ts`）、Snippets 命令片段、应用内浅/深/跟随系统主题切换 + Argus/One Dark/Solarized 配色、终端搜索（`Ctrl+F`）、右侧四面板工具栏（SFTP / 隧道 / 监控 / 片段）
+  - 测试：`tests/e2e/test_stage3.py`（引擎 WS 层）与 `node scripts/e2e-ui.cjs`（Windows 本机 Playwright 驱动 Electron 全流程，SSH 密钥默认取 `~/.ssh/rterm_1panel`，可用 `RTERM_SSH_KEY` 覆盖）
+- 下一步 Phase 4：打包发布（electron-builder + cargo-xwin 产物）、会话恢复

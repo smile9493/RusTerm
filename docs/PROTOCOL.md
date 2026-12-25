@@ -200,6 +200,66 @@
 
 会话运行期错误（如写入失败）。
 
+## 阶段 3 扩展（后台 exec / SFTP / 隧道 / 监控）
+
+同一 SSH 连接可被多个子系统共享：`SharedConn` 保存在会话表中，PTY、SFTP 子系统、隧道与后台 `exec` 复用同一条已认证连接（无需重复 TCP/SSH 握手）。
+
+### session.exec — 非交互命令执行
+
+复用已打开会话的 SSH 连接另开 exec 通道，不影响交互式 PTY：
+
+```json
+{"method": "session.exec", "params": {"id": "s1", "command": "uptime", "timeoutSecs": 15}}
+```
+
+响应：`{"stdout": "...", "stderr": "...", "code": 0}`。读取到通道 `Close` 才结束（SSH 服务端常先发 `Eof` 再发 `ExitStatus`）。
+
+### SFTP 文件管理（russh-sftp）
+
+前端只传本地/远端路径并接收进度事件，文件流读写与分块（128 KiB）均在 Rust 引擎内完成。
+
+| 方法 | 参数 | 返回 |
+|---|---|---|
+| `sftp.connect` | `{id, sessionId?}`（复用会话）或 `{id, host, port?, username?, auth?}` | `{id, cwd}`（`cwd` 为用户家目录） |
+| `sftp.disconnect` | `{id}` | `{}` |
+| `sftp.list` | `{id, path}` | `{cwd, entries: [...]}`，`cwd` 为规范化后的路径 |
+| `sftp.mkdir` | `{id, path}` | `{}` |
+| `sftp.rename` | `{id, oldPath, newPath}` | `{}` |
+| `sftp.remove` | `{id, path, isDir}` | `{}` |
+| `sftp.chmod` | `{id, path, mode}` | `{}` |
+| `sftp.upload` | `{id, localPath, remotePath, overwrite?}` | `{id, total}`（`id` 即传输 ID，异步后台传输） |
+| `sftp.download` | `{id, localPath, remotePath}` | `{id, total}`（异步后台传输） |
+| `sftp.cancel` | `{id}`（传输 ID） | `{}` |
+
+传输事件（引擎 → 前端，`id` 均为传输 ID）：
+
+- `sftp.progress`：`{id, direction: "upload"|"download", transferred, total}`
+- `sftp.done`：成功 `{id, ok: true, bytes, localPath, remotePath}`，失败 `{id, ok: false, error}`
+
+### 隧道与转发（tunnel.*）
+
+复用会话连接或独立连接建立转发：
+
+| 方法 | 参数 | 说明 |
+|---|---|---|
+| `tunnel.start` | `{id, kind, sessionId?, listenHost?, listenPort?, targetHost?, targetPort?, remoteSocket?, localSocket?}` | `kind`：`local`（本地 `-L`，`direct-tcpip`）、`remote`（远端 `-R`，`tcpip_forward`）、`dynamic`（SOCKS5 `-D`，RFC 1928 CONNECT，基于 `direct-tcpip`）、`uds-local`（本地 Unix socket / TCP → 远端 socket / TCP）、`uds-remote`（远端 streamlocal forward） |
+| `tunnel.stop` | `{id}` | 停止监听/转发并清理远端监听（调用 `cancel_tcpip_forward` 等） |
+| `tunnel.list` | `{}` | `{tunnels: TunnelInfo[]}` |
+
+- `TunnelInfo`：`{id, kind, listenHost?, listenPort?, targetHost?, targetPort?, remoteSocket?, localSocket?, sessionId?, state, error?}`
+- 事件：
+  - `tunnel.opened`：携带完整 `TunnelInfo`
+  - `tunnel.state`：`{id, state, error?}`，`state` 变化或 `closed` 时推送
+- 远端主动连入的转发连接在 `SessionHandler.server_channel_open_forwarded_tcpip` 和 `server_channel_open_forwarded_streamlocal` 回调中按远端端口 / socket 路径查表后桥接到本地目标。
+
+### 服务器状态侧边栏（后台 exec 采样）
+
+通过复用会话的 `session.exec` 定期执行 `/proc` 采样命令（CPU jiffies 差分、`/proc/meminfo`、`df -Pk /`、`/proc/net/dev`、uptime/loadavg），不占用交互式 PTY。
+
+- `stats.start {sessionId, intervalSecs?}`（间隔 2–300 秒，默认 5s）：启动周期采样并推送 `server.stats`
+- `stats.now {sessionId}`：立即采样一次并返回指标对象
+- `stats.stop {sessionId}`：停止该会话的周期采样
+
 ## 二进制帧
 
 方向：**双向**。5 字节定长帧头，Big-Endian。
