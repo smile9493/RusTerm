@@ -1,3 +1,4 @@
+mod hostkeys;
 mod protocol;
 mod server;
 mod session;

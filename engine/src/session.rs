@@ -10,10 +10,18 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::hostkeys;
 use crate::protocol;
 
 pub type Sessions = Arc<Mutex<HashMap<String, SessionHandle>>>;
-pub type HostKeyWaiters = Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>;
+
+#[derive(Debug, Clone, Copy)]
+pub struct HostKeyDecision {
+    pub accept: bool,
+    pub remember: bool,
+}
+
+pub type HostKeyWaiters = Arc<Mutex<HashMap<String, oneshot::Sender<HostKeyDecision>>>>;
 
 /// 二进制帧类型（帧头第 1 字节），0x04..0xFF 保留
 pub const FRAME_STDIN: u8 = 0x01;
@@ -124,7 +132,17 @@ impl Handler for SessionHandler {
         let _ = self.out_tx.send(Message::Text(evt.into()));
 
         match tokio::time::timeout(Duration::from_secs(120), rx).await {
-            Ok(Ok(accept)) => Ok(accept),
+            Ok(Ok(decision)) => {
+                if decision.accept && decision.remember {
+                    // 落盘失败只记警告，不阻断已确认的连接
+                    if let Err(err) =
+                        hostkeys::remember(&self.host, self.port, &key, changed)
+                    {
+                        tracing::warn!(error = %err, host = %self.host, "记录主机密钥失败");
+                    }
+                }
+                Ok(decision.accept)
+            }
             _ => {
                 self.waiters.lock().await.remove(&self.session_id);
                 Ok(false)

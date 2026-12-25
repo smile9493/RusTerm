@@ -26,6 +26,7 @@
 ### Phase 1 — 引擎核心（完成 2026-12-25）
 - [x] 启动本地 WebSocket 服务（127.0.0.1 随机端口，stdout 输出端口）
 - [x] SSH 连接：密码 + 公钥（`privateKeyPath` / `privateKey`，RSA 自动协商 hash），known_hosts 校验（已知自动放行，未知/变更需 `hostkey.respond`）
+- [x] known_hosts 持久化：`hostkey.respond` 的 `remember`（默认 `true`）在确认后写回 `~/.ssh/known_hosts`，下次免确认；密钥变更时先删旧行再写新条目，避免反复触发 KeyChanged
 - [x] 会话：`session.open` / `session.write` / `session.resize` / `session.close`（`hostkey.respond`）
 - [x] PTY 双向数据（输出走二进制帧）、`session.exit` 退出码、`session.error` 事件
 - [x] 多会话管理（按连接维护会话表 + 通道号；WS 断开自动回收会话）

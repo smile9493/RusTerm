@@ -105,7 +105,11 @@
 
 ### hostkey.respond
 
-回应主机密钥确认：`{"id": "s1", "accept": true}` → `result: {}`；没有待确认请求时返回 `-32000`。
+回应主机密钥确认：`{"id": "s1", "accept": true, "remember": true}` → `result: {}`；没有待确认请求时返回 `-32000`。
+
+- `remember` 可省略，**默认 `true`**：接受的同时写入 `~/.ssh/known_hosts`。
+- `remember: false`：仅本次信任，不写盘，下次连接仍会询问。
+- `remember: true` 与 `changed: true`（密钥变更）同时出现时，引擎会先**删除该主机的旧条目**再写入新公钥，避免旧条目导致后续每次连接都判定为变更。
 
 ## 事件
 
@@ -122,8 +126,9 @@
 主机密钥流程：
 
 1. 引擎用**引擎进程所在机器**的 `~/.ssh/known_hosts` 校验。
-2. 已知且一致 → 自动接受，不发事件。
+2. 已知且一致 → 自动接受，不发事件（记住过的主机会走到这里）。
 3. 未知（`known:false, changed:false`）或已变更（`known:false, changed:true`）→ 引擎暂停握手，推送 `hostkey.verify`，等待 `hostkey.respond`；`accept:false` 或 120s 超时 → 握手失败，`session.open` 返回 `-32000`。
+4. 写入失败（如目录不可写）只记引擎日志，不阻断已确认的连接。
 
 ### session.exit
 

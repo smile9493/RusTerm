@@ -293,14 +293,30 @@ async fn dispatch(state: &Arc<ConnectionState>, text: &str) {
             struct P {
                 id: String,
                 accept: bool,
+                #[serde(default = "default_true")]
+                remember: bool,
+            }
+            fn default_true() -> bool {
+                true
             }
             match serde_json::from_value::<P>(req.params) {
                 Ok(p) => {
                     let waiter = state.waiters.lock().await.remove(&p.id);
                     match waiter {
                         Some(tx) => {
-                            let _ = tx.send(p.accept);
-                            state.send(protocol::ok_response(req.id, json!({})));
+                            let decision = session::HostKeyDecision {
+                                accept: p.accept,
+                                remember: p.remember,
+                            };
+                            if tx.send(decision).is_ok() {
+                                state.send(protocol::ok_response(req.id, json!({})));
+                            } else {
+                                state.send(protocol::error_response(
+                                    req.id,
+                                    protocol::SESSION_ERROR,
+                                    &format!("host key prompt already closed: {}", p.id),
+                                ));
+                            }
                         }
                         None => state.send(protocol::error_response(
                             req.id,
