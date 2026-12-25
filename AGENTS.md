@@ -1,0 +1,55 @@
+# RusTerm — 协作规则（AGENTS.md）
+
+## 项目定位
+
+RusTerm：基于 russh（Rust SSH 内核）+ TypeScript 前端的桌面 SSH 终端。
+架构为**方案 B：独立 Rust 引擎进程 + Electron/TS 外壳**。
+
+## 目标结构
+
+```
+RusTerm/
+  engine/        # Rust 引擎：russh 封装，本地 WebSocket 服务（SSH 连接/认证/PTY/转发）
+  app/           # Electron + TypeScript + xterm.js 前端（主进程拉起引擎子进程）
+  docs/          # 规划与协议（PLAN.md、PROTOCOL.md）
+```
+
+## 硬性约束
+
+1. **本机（Windows 开发机）不安装 Rust 工具链、不跑 cargo**。所有 Rust 编译在 LAN 构建机完成，`target/` 等中间产物只留在构建机上。
+2. 构建机：`root@192.168.2.227`（Debian 13 trixie，8C/7.8G/206G），SSH 密钥 `~/.ssh/rterm_1panel`，连接参数 `-o IdentitiesOnly=yes -o BatchMode=yes`。
+   - 内核源码：`/root/work/russh`（Eugeny/russh v0.67.1，commit `44cdd087752f990b02e32ed6558c39050d3bc715`）
+   - Rust：rustup，1.91.0（russh `rust-toolchain.toml` 固定）+ stable；crates 镜像 rsproxy.cn（`/root/.cargo/config.toml`）
+   - 系统依赖：build-essential、cmake、pkg-config（aws-lc-rs 编译必需）
+3. 密钥、口令、私钥**不入库、不进日志、不写进文档**；示例配置只写占位符。
+4. 产物二进制通过 scp 拉回本机；不在仓库里提交二进制。
+
+## 远程构建流程
+
+1. 本机改代码 → `git push`（`https://github.com/smile9493/RusTerm.git`，`main` 分支）
+2. 构建机同步：`git clone/pull`，或未推送改动用 tar + scp 上传到 `/root/work/`
+3. SSH 触发编译，长任务用 `nohup ... > build.log 2>&1 &` + 轮询日志
+4. `scp` 拉回产物
+
+示例（在本机 Git Bash 执行）：
+
+```bash
+SSH="ssh -i ~/.ssh/rterm_1panel -o IdentitiesOnly=yes -o BatchMode=yes root@192.168.2.227"
+$SSH 'cd /root/work/RusTerm && git pull && cd engine && cargo build --release'
+```
+
+Windows 目标交叉编译（待 Phase 4 配置）：构建机 `cargo xwin build --release --target x86_64-pc-windows-msvc`。
+
+## 约定
+
+- 提交信息：Conventional Commits，英文，一个提交一件事（如 `feat(engine): open ssh session`、`docs: add plan`）
+- 文档用中文；代码标识符、协议字段用英文
+- Rust：edition 2024，toolchain 1.91.0（与 russh 对齐）；错误处理 `thiserror`/`anyhow`；日志 `tracing`
+- TS：strict；Electron + xterm.js；Node 24 / npm
+- 引擎 ↔ 前端：WebSocket over `127.0.0.1`（随机端口，端口经 stdout 告知主进程），JSON-RPC 控制消息 + 二进制帧承载 PTY 数据
+- 不提前抽象：按 `docs/PLAN.md` 阶段推进，先跑通「连接 → 打字 → resize → 断开」
+
+## 当前状态（2026-12-25）
+
+- 构建机就绪，`cargo build --release -p russh` 实测通过（1m18s，含 aws-lc-rs）
+- 仓库只有文档，`engine/`、`app/` 骨架待建（Phase 0）

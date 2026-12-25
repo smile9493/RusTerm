@@ -1,0 +1,59 @@
+# RusTerm 规划
+
+架构：方案 B —— 独立 Rust 引擎进程（russh）+ Electron/TypeScript 前端（xterm.js）。
+
+## 里程碑
+
+### Phase 0 — 工程骨架
+- [ ] `engine/`：Cargo 项目（依赖 russh v0.67.1，edition 2024，toolchain 1.91.0）
+- [ ] `app/`：Electron + TypeScript + xterm.js 最小窗口
+- [ ] `docs/PROTOCOL.md`：引擎 ↔ 前端 WebSocket 协议 v0 定义
+- [ ] 远程构建脚本：一条命令完成 同步 → 编译 → 拉回产物
+
+### Phase 1 — 引擎核心
+- [ ] 启动本地 WebSocket 服务（127.0.0.1 随机端口，stdout 输出端口）
+- [ ] SSH 连接：密码 + 公钥（ed25519/rsa），known_hosts 校验与首次确认
+- [ ] 会话：`session.open` / `session.write` / `session.resize` / `session.close`
+- [ ] PTY 双向数据（二进制帧）、退出码上报、断线/错误事件
+- [ ] 多会话并发管理（会话 id 复用、资源回收）
+
+### Phase 2 — Electron 前端
+- [ ] 主进程拉起/守护引擎子进程，转发渲染进程连接
+- [ ] 连接管理：主机/端口/用户/认证方式，凭据安全存储（系统钥匙串）
+- [ ] xterm.js 终端：渲染、键盘输入、resize 自适应、复制粘贴、滚屏
+- [ ] 标签页多会话、断线重连提示
+- [ ] 主机密钥指纹确认对话框
+
+### Phase 3 — 体验增强
+- [ ] 主题/字体/配色方案、终端搜索
+- [ ] 分屏、会话恢复、快捷命令
+- [ ] 端口转发 / SFTP（视需要）
+
+### Phase 4 — 打包发布
+- [ ] 构建机交叉编译 Windows 引擎：`cargo xwin build --release --target x86_64-pc-windows-msvc`
+- [ ] electron-builder 打包（纯 JS 侧，本地/构建机均可）
+- [ ] 版本号、更新说明
+
+## 协议草案（v0）
+
+传输：WebSocket（JSON 文本帧做控制，二进制帧做 PTY 数据）。
+
+控制消息（客户端 → 引擎）：
+- `session.open {id, host, port, username, auth: {password | privateKey}, cols, rows}`
+- `session.write {id, data}`（小数据；大数据走二进制帧）
+- `session.resize {id, cols, rows}`
+- `session.close {id}`
+- `hostkey.respond {id, accept}`
+
+事件（引擎 → 客户端）：
+- `session.opened {id}`、`session.data {id, data}`（或二进制帧）、`session.exit {id, code}`、`session.error {id, message}`
+- `hostkey.verify {id, host, fingerprint}`
+
+## 关键决策
+
+| 决策 | 结论 | 日期 |
+|---|---|---|
+| 内核 | Eugeny/russh v0.67.1（commit 44cdd087） | 2026-12-25 |
+| 架构 | B：独立 Rust 引擎 + Electron/TS 前端 | 2026-12-25 |
+| 编译环境 | LAN 构建机 192.168.2.227，本地不装 Rust | 2026-12-25 |
+| 加密后端 | russh 默认 aws-lc-rs（构建机已装 cmake/gcc） | 2026-12-25 |
