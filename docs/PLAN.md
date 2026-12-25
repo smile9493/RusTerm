@@ -21,12 +21,15 @@
 - [x] 多会话管理（按连接维护会话表 + 通道号；WS 断开自动回收会话）
 - [x] 构建机本机 sshd 端到端测试通过（未知主机确认 / 密码 / 密钥 / resize / exit / 错误密码 / 已知主机 / 无效会话）
 
-### Phase 2 — Electron 前端
-- [ ] 主进程拉起/守护引擎子进程，转发渲染进程连接
-- [ ] 连接管理：主机/端口/用户/认证方式，凭据安全存储（系统钥匙串）
-- [ ] xterm.js 终端：渲染、键盘输入、resize 自适应、复制粘贴、滚屏
-- [ ] 标签页多会话、断线重连提示
-- [ ] 主机密钥指纹确认对话框
+### Phase 2 — Electron 前端（功能完成 2026-12-25，界面设计待用户重做）
+- [x] 主进程拉起/守护引擎子进程（异常退出自动重启），端口经 IPC 下发
+- [x] 连接管理：主机/端口/用户/认证方式表单 + 标签页多会话 + 空状态
+- [x] 凭据安全存储：`safeStorage`（Windows DPAPI）加密落盘 `connections.json`，连接时按名称解密
+- [x] xterm.js 终端：键盘输入 → `session.write`、`onResize` → `session.resize`、二进制帧 → `term.write`、滚屏与复制粘贴
+- [x] 主机密钥指纹确认对话框（含 `changed` 密钥变更告警）
+- [x] `session.exit` 后标签页显示退出码并提供「重新连接」
+- [ ] 界面视觉与交互设计（由用户负责，见「分工」）
+- 已知界面问题（留给设计）：xterm 辅助输入框在左上角可见、连接首行出现 `zzzz` 残影
 
 ### Phase 3 — 体验增强
 - [ ] 主题/字体/配色方案、终端搜索
@@ -52,6 +55,13 @@
 事件（引擎 → 客户端）：
 - `session.opened {id}`、`session.data {id, data}`（或二进制帧）、`session.exit {id, code}`、`session.error {id, message}`
 - `hostkey.verify {id, host, fingerprint}`
+
+## 分工
+
+- 助手：引擎、协议、前端功能接线、构建与自动化验证
+- 用户：界面视觉与交互设计（配色、布局、标签页样式、弹窗设计、字体等）
+
+改样式前先看 `app/src/styles.css` 现有实现，按用户设计稿替换即可；功能逻辑集中在 `app/src/renderer.ts`、`app/src/session-view.ts`，与样式解耦。
 
 ## 关键决策
 

@@ -1,0 +1,234 @@
+html,
+body {
+  margin: 0;
+  height: 100%;
+  background: #111318;
+  color: #e6e6e6;
+  font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+  font-size: 13px;
+}
+
+/* 组件级 display 规则会盖掉 [hidden] 的 UA 样式，这里统一强制生效 */
+[hidden] {
+  display: none !important;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+#tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  background: #171b22;
+  border-bottom: 1px solid #262b36;
+  flex-wrap: wrap;
+  min-height: 34px;
+}
+
+.tab {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: #212734;
+  border: 1px solid #2e3646;
+  cursor: pointer;
+  user-select: none;
+}
+
+.tab.active {
+  background: #2b3547;
+  border-color: #4b8bf4;
+}
+
+.tab.closed {
+  opacity: 0.65;
+}
+
+.tab-close {
+  border: none;
+  background: transparent;
+  color: #9aa4b2;
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 2px;
+}
+
+.tab-close:hover {
+  color: #ff6b6b;
+}
+
+.tab-add,
+.tab-retry {
+  border: 1px solid #3a4356;
+  background: #1c2230;
+  color: #cfd8e3;
+  border-radius: 6px;
+  padding: 4px 10px;
+  cursor: pointer;
+}
+
+.tab-retry {
+  border-color: #4b8bf4;
+}
+
+#terminal-host {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+}
+
+.term-wrap {
+  position: absolute;
+  inset: 0;
+  padding: 6px;
+}
+
+#empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  color: #77808f;
+}
+
+#empty button {
+  padding: 8px 16px;
+  border-radius: 8px;
+  border: 1px solid #4b8bf4;
+  background: #1c2230;
+  color: #e6e6e6;
+  cursor: pointer;
+}
+
+#status {
+  height: 26px;
+  line-height: 26px;
+  padding: 0 10px;
+  font-size: 12px;
+  color: #9aa4b2;
+  background: #181c24;
+  border-top: 1px solid #262b36;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+dialog {
+  border: 1px solid #33405a;
+  border-radius: 10px;
+  background: #171b22;
+  color: #e6e6e6;
+  padding: 18px 20px;
+  width: 420px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
+}
+
+dialog::backdrop {
+  background: rgba(0, 0, 0, 0.55);
+}
+
+dialog h3 {
+  margin: 0 0 12px;
+  font-size: 15px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 10px;
+}
+
+.field label {
+  color: #9aa4b2;
+  font-size: 12px;
+}
+
+.field input,
+.field select {
+  background: #10141a;
+  border: 1px solid #2e3646;
+  border-radius: 6px;
+  color: #e6e6e6;
+  padding: 7px 8px;
+  font-size: 13px;
+  font-family: inherit;
+}
+
+.field input:focus,
+.field select:focus {
+  outline: none;
+  border-color: #4b8bf4;
+}
+
+.row {
+  display: flex;
+  gap: 10px;
+}
+
+.row .field {
+  flex: 1;
+}
+
+.checkbox {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+  color: #9aa4b2;
+}
+
+.hint {
+  min-height: 16px;
+  color: #ffb454;
+  font-size: 12px;
+  margin-bottom: 10px;
+}
+
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.dialog-actions button {
+  padding: 7px 14px;
+  border-radius: 6px;
+  border: 1px solid #3a4356;
+  background: #212734;
+  color: #e6e6e6;
+  cursor: pointer;
+}
+
+.dialog-actions button.primary {
+  border-color: #4b8bf4;
+  background: #24406b;
+}
+
+pre#hk-detail {
+  background: #10141a;
+  border: 1px solid #2e3646;
+  border-radius: 6px;
+  padding: 10px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  font-family: "Cascadia Mono", Consolas, monospace;
+  margin: 0 0 12px;
+}
+
+#hk-changed {
+  display: block;
+  color: #ff6b6b;
+  margin-bottom: 10px;
+}

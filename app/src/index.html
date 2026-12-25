@@ -2,40 +2,99 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ws://127.0.0.1:*"
+    />
     <title>RusTerm</title>
     <link rel="stylesheet" href="../dist/renderer.css" />
-    <style>
-      html,
-      body {
-        margin: 0;
-        height: 100%;
-        background: #111318;
-        color: #e6e6e6;
-        font-family: "Segoe UI", sans-serif;
-      }
-      body {
-        display: flex;
-        flex-direction: column;
-      }
-      #terminal {
-        flex: 1;
-        min-height: 0;
-        padding: 4px;
-      }
-      #status {
-        height: 24px;
-        line-height: 24px;
-        padding: 0 10px;
-        font-size: 12px;
-        color: #9aa4b2;
-        background: #181c24;
-        border-top: 1px solid #262b36;
-      }
-    </style>
   </head>
   <body>
-    <div id="terminal"></div>
+    <div id="tabs"></div>
+
+    <div id="terminal-host">
+      <div id="empty">
+        <div>没有活动会话</div>
+        <button id="empty-new">+ 新建连接</button>
+      </div>
+    </div>
+
     <div id="status">starting ...</div>
+
+    <dialog id="connect-dialog">
+      <form id="connect-form">
+        <h3>新建 SSH 连接</h3>
+
+        <div class="field">
+          <label for="f-saved">已保存的连接</label>
+          <select id="f-saved"></select>
+        </div>
+        <div class="dialog-actions" style="justify-content: flex-end; margin-bottom: 12px">
+          <button type="button" id="f-delete">删除所选</button>
+        </div>
+
+        <div class="row">
+          <div class="field">
+            <label for="f-name">名称</label>
+            <input id="f-name" placeholder="我的服务器" />
+          </div>
+          <div class="field">
+            <label for="f-port">端口</label>
+            <input id="f-port" type="number" value="22" />
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="f-host">主机</label>
+          <input id="f-host" placeholder="192.168.2.227" />
+        </div>
+
+        <div class="field">
+          <label for="f-username">用户名</label>
+          <input id="f-username" placeholder="root" />
+        </div>
+
+        <div class="field">
+          <label for="f-auth-kind">认证方式</label>
+          <select id="f-auth-kind">
+            <option value="password">密码</option>
+            <option value="key">私钥文件</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label id="f-secret-label" for="f-secret">密码 / 口令</label>
+          <input id="f-secret" type="password" autocomplete="off" />
+          <label id="f-key-label" for="f-key-path" hidden>私钥路径</label>
+          <input id="f-key-path" hidden placeholder="C:\Users\me\.ssh\id_ed25519" />
+        </div>
+
+        <div class="checkbox">
+          <input id="f-save" type="checkbox" />
+          <label for="f-save">保存连接（凭据用系统加密存储）</label>
+        </div>
+
+        <div class="hint" id="f-hint"></div>
+
+        <div class="dialog-actions">
+          <button type="button" id="f-cancel">取消</button>
+          <button type="submit" class="primary" id="f-submit">连接</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="hostkey-dialog">
+      <h3 id="hk-title">确认主机密钥</h3>
+      <span id="hk-changed" hidden
+        >该主机的密钥与已记录的不一致，可能存在中间人风险。请核对后再决定是否接受。</span
+      >
+      <pre id="hk-detail"></pre>
+      <div class="dialog-actions">
+        <button type="button" id="hk-reject">拒绝</button>
+        <button type="button" class="primary" id="hk-accept">接受并连接</button>
+      </div>
+    </dialog>
+
     <script src="../dist/renderer.js"></script>
   </body>
 </html>

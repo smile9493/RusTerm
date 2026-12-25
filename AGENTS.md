@@ -38,7 +38,22 @@ SSH="ssh -i ~/.ssh/rterm_1panel -o IdentitiesOnly=yes -o BatchMode=yes root@192.
 $SSH 'cd /root/work/RusTerm && git pull && cd engine && cargo build --release'
 ```
 
-Windows 目标交叉编译（待 Phase 4 配置）：构建机 `cargo xwin build --release --target x86_64-pc-windows-msvc`。
+Windows 目标交叉编译（已配置可用）：
+
+```bash
+# 一次性环境准备（构建机）
+rustup target add x86_64-pc-windows-msvc        # 必须在 engine/ 目录内执行，才会装到 1.91.0
+apt-get install -y clang lld llvm nasm          # cc-rs 需要 llvm-ar，aws-lc-sys 需要 nasm
+cargo install cargo-xwin
+
+# 每次构建（首次会自动下载 MSVC CRT/SDK 到 ~/.cache/xwin）
+cd /root/work/RusTerm/engine && cargo xwin build --release --target x86_64-pc-windows-msvc
+
+# 拉回本机（dist/ 已在 .gitignore 中，主进程按此路径查找）
+scp -i ~/.ssh/rterm_1panel root@192.168.2.227:/root/work/RusTerm/engine/target/x86_64-pc-windows-msvc/release/rus-term-engine.exe dist/
+```
+
+坑位记录：`rustup target add` 在仓库外执行只会装进默认工具链（stable），而 `engine/rust-toolchain.toml` 固定 1.91.0，缺失 std 会报 `E0463 can't find crate for core`。
 
 ## 约定
 
@@ -54,4 +69,6 @@ Windows 目标交叉编译（待 Phase 4 配置）：构建机 `cargo xwin build
 - 构建机就绪，`cargo build --release -p russh` 实测通过（1m18s，含 aws-lc-rs）
 - Phase 0 完成：`engine/` 骨架（WS 服务 + engine.ping）、`app/` 最小窗口（Electron + xterm.js）、`docs/PROTOCOL.md`、`scripts/build-engine.sh`
 - Phase 1 完成：`session.open/write/resize/close`、`hostkey.verify/respond`、密码+公钥认证、二进制帧输出、`session.exit/error` 事件；构建机本机 sshd E2E 测试全部通过
-- 下一步 Phase 2：Electron 前端接入引擎（连接管理、xterm 输入输出、主机密钥确认 UI）
+- Phase 2 功能完成：Electron 前端已接引擎（连接表单、标签页、xterm 输入输出、resize、主机密钥确认弹窗、safeStorage 凭据保管）；Windows 引擎经 cargo-xwin 产出并在本机实测通过
+- **界面视觉与交互设计由用户负责**，助手只做功能实现与验证，不再自行调整样式
+- 下一步 Phase 3：体验增强（主题、搜索、分屏、会话恢复）
