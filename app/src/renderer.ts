@@ -45,10 +45,16 @@ let api: BridgeApi | null = null;
 let client: EngineClient | null = null;
 const sessionRtt = new Map<string, number>();
 const sessions = new Map<string, SessionView>();
+const sessionSecrets = new Map<string, string>();
+const resumeAfterHeal = new Set<string>();
 let activeId: string | null = null;
 let seq = 0;
 let authKind: AuthKind = "password";
 let savedProfiles: ConnectionProfile[] = [];
+let latestEnginePort: number | null = null;
+let boundPort: number | null = null;
+let engineWork: Promise<void> = Promise.resolve();
+let silentAuth = false;
 
 function setEngineStatus(text: string): void {
   statusEngineEl.textContent = text;
@@ -68,34 +74,175 @@ function refreshSizeStatus(): void {
   statusSizeEl.textContent = rtt === undefined ? `${view.size.cols} × ${view.size.rows}` : `${view.size.cols} × ${view.size.rows} · ${rtt} ms`;
 }
 
-async function ensureClient(): Promise<EngineClient> {
-  if (client?.connected) return client;
-  api = window.rusTerm ?? null;
-  if (!api) throw new Error("preload 桥接不可用");
+function enqueueEngineWork(work: () => Promise<void>): Promise<void> {
+  const run = engineWork.then(work, work);
+  engineWork = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
 
+async function waitForEnginePort(): Promise<number> {
+  if (!api) throw new Error("preload 桥接不可用");
   let port = await api.getEnginePort();
   if (port === null) {
     const deadline = Date.now() + 10_000;
     while (port === null && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 300));
-      port = await api.getEnginePort();
+      port = (await api.getEnginePort()) ?? latestEnginePort;
     }
   }
   if (port === null) throw new Error("引擎未运行（构建产物缺失或未启动）");
+  latestEnginePort = port;
+  return port;
+}
 
+function dropClient(): void {
+  const old = client;
+  client = null;
+  boundPort = null;
+  old?.close();
+}
+
+function onEngineSocketClosed(closed: EngineClient): void {
+  if (client !== closed) return;
+  client = null;
+  boundPort = null;
+  if (latestEnginePort === closed.listenPort) latestEnginePort = null;
+  setEngineStatus("与引擎连接断开");
+  sessions.forEach((view) => {
+    if (resumeAfterHeal.has(view.id)) view.markEngineLost();
+  });
+  renderTabs();
+  refreshSizeStatus();
+}
+
+async function connectEngine(port: number): Promise<EngineClient> {
+  dropClient();
   const next = new EngineClient(port);
-  await next.connect();
   next.onEvent(handleEvent);
-  next.onClose(() => {
-    setEngineStatus("与引擎连接断开");
-    client = null;
-    sessions.forEach((view) => view.markClosed(null));
+  next.onClose(() => onEngineSocketClosed(next));
+  await next.connect();
+  client = next;
+  boundPort = port;
+  latestEnginePort = port;
+  setEngineStatus(`引擎就绪  127.0.0.1:${port}`);
+  sessions.forEach((view) => view.setClient(next));
+  return next;
+}
+
+async function ensureClient(): Promise<EngineClient> {
+  if (client?.connected) return client;
+  api = window.rusTerm ?? null;
+  if (!api) throw new Error("preload 桥接不可用");
+
+  await enqueueEngineWork(async () => {
+    if (client?.connected) return;
+    const port = await waitForEnginePort();
+    if (client?.connected && boundPort === port) return;
+    await connectEngine(port);
+  });
+  if (!client?.connected) throw new Error("引擎未运行（构建产物缺失或未启动）");
+  return client;
+}
+
+async function resolveSecret(view: SessionView, allowVault: boolean): Promise<string | null> {
+  const cached = sessionSecrets.get(view.id);
+  if (cached) return cached;
+  if (allowVault && api) {
+    const fromVault = (await api.revealSecret(view.profile.name)) ?? "";
+    if (fromVault) {
+      sessionSecrets.set(view.id, fromVault);
+      return fromVault;
+    }
+  }
+  if (view.profile.authKind === "password") return null;
+  return cached ?? "";
+}
+
+function rememberSecret(id: string, secret: string): void {
+  if (secret) sessionSecrets.set(id, secret);
+  else if (!sessionSecrets.has(id)) sessionSecrets.set(id, "");
+}
+
+async function openOnView(view: SessionView, secret: string, silent: boolean): Promise<boolean> {
+  const c = client;
+  if (!c?.connected) {
+    view.fail("引擎连接未就绪");
+    return false;
+  }
+  view.setClient(c);
+  const { cols, rows } = view.size;
+  const profile = view.profile;
+  const params: OpenSessionParams = {
+    id: view.id,
+    host: profile.host,
+    cols,
+    rows,
+    auth: buildAuth(profile, secret),
+    ...(profile.port ? { port: profile.port } : {}),
+    ...(profile.username ? { username: profile.username } : {}),
+    ...(profile.proxyJump ? { proxyJump: profile.proxyJump } : {}),
+  };
+
+  const previousSilent = silentAuth;
+  silentAuth = silent;
+  try {
+    const result = await c.request<OpenSessionResult>("session.open", { ...params });
+    view.attach(result.channel);
+    resumeAfterHeal.add(view.id);
+    if (view.id === activeId) setSessionStatus(result.target ?? targetLabel(profile));
+    return true;
+  } catch (err) {
+    view.fail(String(err));
+    if (view.id === activeId) setSessionStatus(`${profile.name} 连接失败: ${String(err)}`);
+    return false;
+  } finally {
+    silentAuth = previousSilent;
     renderTabs();
     refreshSizeStatus();
-  });
-  client = next;
-  setEngineStatus(`引擎就绪  127.0.0.1:${port}`);
-  return next;
+  }
+}
+
+async function healEngine(port: number): Promise<void> {
+  if (client?.connected && boundPort === port) return;
+
+  const resumeIds = [...resumeAfterHeal];
+  const restarting = resumeIds.length > 0 || boundPort !== null;
+  if (restarting) setEngineStatus("引擎已重启，正在重新连接…");
+  try {
+    await connectEngine(port);
+    if (!restarting) return;
+    for (const id of resumeIds) {
+      const view = sessions.get(id);
+      if (!view) continue;
+      view.prepareEngineRestart("引擎已重启，正在重新连接…");
+      const secret = await resolveSecret(view, true);
+      if (secret === null) {
+        view.awaitCredentials();
+        if (view.id === activeId) setSessionStatus(`${view.profile.name || view.profile.host} 缺少凭据，请点击重新连接`);
+        continue;
+      }
+      await openOnView(view, secret, true);
+    }
+    const focused = activeId ? sessions.get(activeId) : undefined;
+    if (focused?.state === "open") {
+      focused.focus();
+      setSessionStatus(targetLabel(focused.profile));
+    }
+    // 当前界面尚未接入 SFTP / 监控；隧道按计划不自动重放。
+  } catch (err) {
+    setEngineStatus(String(err));
+  } finally {
+    renderTabs();
+    refreshSizeStatus();
+  }
+}
+
+function onEnginePort(port: number): void {
+  latestEnginePort = port;
+  void enqueueEngineWork(() => healEngine(port));
 }
 
 function handleEvent(evt: EngineEvent): void {
@@ -124,7 +271,9 @@ function handleEvent(evt: EngineEvent): void {
     return;
   }
   if (evt.event === "session.exit") {
-    const view = sessions.get(String(evt.data.id));
+    const id = String(evt.data.id);
+    const view = sessions.get(id);
+    resumeAfterHeal.delete(id);
     if (view) {
       const code = typeof evt.data.code === "number" ? evt.data.code : null;
       view.markClosed(code);
@@ -234,13 +383,22 @@ function promptKbd(data: Record<string, unknown>): Promise<void> {
 }
 
 function promptPass(data: Record<string, unknown>): Promise<void> {
+  if (silentAuth) {
+    const id = String(data.id ?? "");
+    return (client?.request("auth.passphrase.respond", { id, passphrase: null }) ?? Promise.resolve()).then(
+      () => undefined,
+      () => undefined,
+    );
+  }
   return new Promise((resolve) => {
     const id = String(data.id ?? "");
     el("pass-prompt").textContent = String(data.prompt || "请输入私钥口令");
     const input = el<HTMLInputElement>("pass-input");
     input.value = "";
+    const sessionId = String(data.sessionId ?? "");
     const done = async (value: string | null) => {
       passDialog.close();
+      if (value && sessionId) rememberSecret(sessionId, value);
       try {
         await client?.request("auth.passphrase.respond", { id, passphrase: value });
       } catch (err) {
@@ -479,33 +637,13 @@ async function startSession(profile: ConnectionProfile, secret: string): Promise
   view.onRetry = () => void reconnect(view);
   view.onCloseRequest = () => void closeSession(id);
   sessions.set(id, view);
+  rememberSecret(id, secret);
+  resumeAfterHeal.add(id);
   activate(id);
   renderTabs();
   emptyEl.hidden = true;
   setSessionStatus(`正在连接 ${targetLabel(profile)} ...`);
-
-  const { cols, rows } = view.size;
-  const params: OpenSessionParams = {
-    id,
-    host: profile.host,
-    cols,
-    rows,
-    auth: buildAuth(profile, secret),
-    ...(profile.port ? { port: profile.port } : {}),
-    ...(profile.username ? { username: profile.username } : {}),
-    ...(profile.proxyJump ? { proxyJump: profile.proxyJump } : {}),
-  };
-
-  try {
-    const result = await c.request<OpenSessionResult>("session.open", { ...params });
-    view.attach(result.channel);
-    setSessionStatus(result.target ?? targetLabel(profile));
-  } catch (err) {
-    view.fail(String(err));
-    setSessionStatus(`${profile.name} 连接失败: ${String(err)}`);
-  }
-  renderTabs();
-  refreshSizeStatus();
+  await openOnView(view, secret, false);
 }
 
 function activate(id: string): void {
@@ -554,9 +692,24 @@ function renderTabs(): void {
 }
 
 async function reconnect(view: SessionView): Promise<void> {
-  const secret = api ? ((await api.revealSecret(view.profile.name)) ?? "") : "";
-  await startSession(view.profile, secret);
-  void closeSession(view.id, false);
+  try {
+    await ensureClient();
+  } catch (err) {
+    setEngineStatus(String(err));
+    return;
+  }
+  const secret = await resolveSecret(view, true);
+  if (secret === null) {
+    view.awaitCredentials();
+    openDialog(view.profile);
+    f.hint.textContent = "请输入口令后连接。";
+    return;
+  }
+  rememberSecret(view.id, secret);
+  resumeAfterHeal.add(view.id);
+  view.prepareEngineRestart("正在重新连接…");
+  setSessionStatus(`正在连接 ${targetLabel(view.profile)} ...`);
+  await openOnView(view, secret, false);
 }
 
 async function closeSession(id: string, notifyEngine = true): Promise<void> {
@@ -565,6 +718,9 @@ async function closeSession(id: string, notifyEngine = true): Promise<void> {
   if (notifyEngine && view.state === "open") client?.notify("session.close", { id });
   view.dispose();
   sessions.delete(id);
+  sessionSecrets.delete(id);
+  resumeAfterHeal.delete(id);
+  sessionRtt.delete(id);
   if (activeId === id) {
     const nextId = [...sessions.keys()].at(-1) ?? null;
     if (nextId) {
@@ -683,6 +839,7 @@ window.addEventListener("resize", () => {
 void (async () => {
   setEngineStatus("等待引擎启动 ...");
   api = window.rusTerm ?? null;
+  api?.onEnginePort(onEnginePort);
   try {
     await ensureClient();
   } catch (err) {
