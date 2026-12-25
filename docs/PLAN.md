@@ -51,14 +51,21 @@
 - [x] 本机可附加外部引擎：`RUS_TERM_ENGINE_PORT` + `scripts/remote-engine.sh`
 
 ### Phase 3 — 体验增强
-- [ ] 主题/字体/配色方案、终端搜索
-- [ ] 分屏、会话恢复、快捷命令
+- [ ] 主题/字体/配色方案、终端搜索（浅色 / 深色目前只跟随系统；侧栏可筛选已保存连接）
+- [ ] 分屏、快捷命令（会话恢复改在 Phase 4 以工作区还原落地；当前仍是一标签一窗格）
 - [ ] 端口转发 / SFTP（视需要）
+- [x] 已有快捷键：Ctrl+T 新建、Ctrl+W 关闭、Ctrl+Tab 切换标签
 
-### Phase 4 — 打包发布
-- [ ] 构建机交叉编译 Windows 引擎：`cargo xwin build --release --target x86_64-pc-windows-msvc`
-- [ ] electron-builder 打包（纯 JS 侧，本地/构建机均可）
-- [ ] 版本号、更新说明
+### Phase 4 — 可安装、可恢复（0.2.0）
+- [x] 构建机交叉编译 Windows 引擎：`cargo xwin build --release --target x86_64-pc-windows-msvc`（Phase 2 已产出；打包时放入 `dist/rus-term-engine.exe`）
+- [x] 打包态从 `process.resourcesPath/rus-term-engine.exe` 拉起引擎；开发态仍走 `RUS_TERM_ENGINE` / `dist/` / cargo 产物
+- [x] 引擎崩溃后主进程约 1s 重启；渲染进程重连 WS，保留标签与窗格，按原配置重新 `session.open`（旧 PTY 不能续上）
+- [x] 退出后写入 `userData/workspace.json`（标签 + 布局，不含口令）；再启动恢复标签数与窗格数。已保存连接走 vault 重登；未保存的密码连接停在「重新连接」
+- [x] electron-builder：Windows x64 NSIS 安装包 + 便携版；`scripts/pack-win.ps1`；产物在 `app/release/`
+- [x] 版本号 0.2.0 与更新说明（见 README）
+- [x] UI E2E：`scripts/e2e-ui.cjs`（引擎被杀后窗口保留并重新登录；同一 userData 恢复标签/窗格；打包冒烟确认 resources 引擎与状态栏端口）
+
+恢复范围：保留标签与分屏树（当前界面一标签一窗格），按原连接配置重新登录。不保留终端回滚，不自动重放隧道。
 
 ## 协议草案（v0）
 
