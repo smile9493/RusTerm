@@ -14,10 +14,16 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::handler::{HostKeyDecision, HostKeyWaiters, KbdWaiters, PassWaiters};
 use crate::protocol::{self, Request as RpcRequest};
-use crate::session::{self, OpenParams, SessionCmd, Sessions, SessionHandle};
+use crate::session::{self, OpenParams, SessionCmd, SessionHandle, Sessions};
+use crate::sftp::{self, SftpConnectParams, Sftps, TransferParams};
+use crate::stats::{self, StatMonitors};
+use crate::tunnels::{self, TunnelStartParams, Tunnels};
 
 struct ConnectionState {
     sessions: Sessions,
+    sftps: Sftps,
+    tunnels: Tunnels,
+    stats_monitors: StatMonitors,
     hostkey_waiters: HostKeyWaiters,
     kbd_waiters: KbdWaiters,
     pass_waiters: PassWaiters,
@@ -88,6 +94,9 @@ pub async fn handle_connection(stream: TcpStream, token: Arc<String>) -> anyhow:
 
     let state = Arc::new(ConnectionState {
         sessions: Arc::new(Mutex::new(HashMap::new())),
+        sftps: Arc::new(Mutex::new(HashMap::new())),
+        tunnels: Arc::new(Mutex::new(HashMap::new())),
+        stats_monitors: Arc::new(Mutex::new(HashMap::new())),
         hostkey_waiters: Arc::new(Mutex::new(HashMap::new())),
         kbd_waiters: Arc::new(Mutex::new(HashMap::new())),
         pass_waiters: Arc::new(Mutex::new(HashMap::new())),
@@ -132,6 +141,9 @@ pub async fn handle_connection(stream: TcpStream, token: Arc<String>) -> anyhow:
     for handle in handles {
         let _ = handle.cmd_tx.send(SessionCmd::Close);
     }
+    tunnels::close_all(&state.tunnels).await;
+    sftp::close_all(&state.sftps).await;
+    stats::stop_all(&state.stats_monitors).await;
     drop(out_tx);
     writer.abort();
     Ok(())
@@ -177,6 +189,7 @@ async fn dispatch(state: &Arc<ConnectionState>, text: &str) {
                     params,
                     st.out_tx.clone(),
                     st.sessions.clone(),
+                    st.tunnels.clone(),
                     st.hostkey_waiters.clone(),
                     st.kbd_waiters.clone(),
                     st.pass_waiters.clone(),
@@ -397,6 +410,265 @@ async fn dispatch(state: &Arc<ConnectionState>, text: &str) {
                     protocol::INVALID_PARAMS,
                     &format!("invalid auth.passphrase.respond params: {err}"),
                 )),
+            }
+        }
+
+        "session.exec" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P {
+                id: String,
+                command: String,
+                #[serde(default = "default_exec_timeout")]
+                timeout_secs: u64,
+            }
+            fn default_exec_timeout() -> u64 {
+                15
+            }
+            match serde_json::from_value::<P>(req.params) {
+                Ok(p) => {
+                    let st = state.clone();
+                    tokio::spawn(async move {
+                        match session::exec_for_session(&st.sessions, &p.id, &p.command, p.timeout_secs).await {
+                            Ok(result) => st.send(protocol::ok_response(req.id, result)),
+                            Err(message) => st.send(protocol::error_response(req.id, protocol::SESSION_ERROR, &message)),
+                        }
+                    });
+                }
+                Err(err) => state.send(protocol::error_response(req.id, protocol::INVALID_PARAMS, &format!("invalid session.exec params: {err}"))),
+            }
+        }
+
+        "sftp.connect" => {
+            let params: SftpConnectParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => {
+                    state.send(protocol::error_response(req.id, protocol::INVALID_PARAMS, &format!("invalid sftp.connect params: {err}")));
+                    return;
+                }
+            };
+            let st = state.clone();
+            tokio::spawn(async move {
+                match sftp::connect(
+                    params,
+                    st.out_tx.clone(),
+                    &st.sessions,
+                    st.sftps.clone(),
+                    st.hostkey_waiters.clone(),
+                    st.kbd_waiters.clone(),
+                    st.pass_waiters.clone(),
+                ).await {
+                    Ok(result) => st.send(protocol::ok_response(req.id, result)),
+                    Err(message) => st.send(protocol::error_response(req.id, protocol::SESSION_ERROR, &message)),
+                }
+            });
+        }
+
+        "sftp.disconnect" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P { id: String }
+            match serde_json::from_value::<P>(req.params) {
+                Ok(p) => match sftp::disconnect(&state.sftps, &p.id).await {
+                    Ok(()) => state.send(protocol::ok_response(req.id, json!({}))),
+                    Err(e) => state.send(protocol::error_response(req.id, protocol::SESSION_ERROR, &e)),
+                },
+                Err(err) => state.send(protocol::error_response(req.id, protocol::INVALID_PARAMS, &format!("invalid params: {err}"))),
+            }
+        }
+
+        "sftp.list" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P { id: String, path: String }
+            match serde_json::from_value::<P>(req.params) {
+                Ok(p) => match sftp::list(&state.sftps, &p.id, &p.path).await {
+                    Ok(result) => state.send(protocol::ok_response(req.id, result)),
+                    Err(e) => state.send(protocol::error_response(req.id, protocol::SESSION_ERROR, &e)),
+                },
+                Err(err) => state.send(protocol::error_response(req.id, protocol::INVALID_PARAMS, &format!("invalid params: {err}"))),
+            }
+        }
+
+        "sftp.mkdir" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P { id: String, path: String }
+            match serde_json::from_value::<P>(req.params) {
+                Ok(p) => match sftp::mkdir(&state.sftps, &p.id, &p.path).await {
+                    Ok(result) => state.send(protocol::ok_response(req.id, result)),
+                    Err(e) => state.send(protocol::error_response(req.id, protocol::SESSION_ERROR, &e)),
+                },
+                Err(err) => state.send(protocol::error_response(req.id, protocol::INVALID_PARAMS, &format!("invalid params: {err}"))),
+            }
+        }
+
+        "sftp.rename" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P { id: String, old_path: String, new_path: String }
+            match serde_json::from_value::<P>(req.params) {
+                Ok(p) => match sftp::rename(&state.sftps, &p.id, &p.old_path, &p.new_path).await {
+                    Ok(result) => state.send(protocol::ok_response(req.id, result)),
+                    Err(e) => state.send(protocol::error_response(req.id, protocol::SESSION_ERROR, &e)),
+                },
+                Err(err) => state.send(protocol::error_response(req.id, protocol::INVALID_PARAMS, &format!("invalid params: {err}"))),
+            }
+        }
+
+        "sftp.remove" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P { id: String, path: String, #[serde(default)] is_dir: bool }
+            match serde_json::from_value::<P>(req.params) {
+                Ok(p) => match sftp::remove(&state.sftps, &p.id, &p.path, p.is_dir).await {
+                    Ok(result) => state.send(protocol::ok_response(req.id, result)),
+                    Err(e) => state.send(protocol::error_response(req.id, protocol::SESSION_ERROR, &e)),
+                },
+                Err(err) => state.send(protocol::error_response(req.id, protocol::INVALID_PARAMS, &format!("invalid params: {err}"))),
+            }
+        }
+
+        "sftp.chmod" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P { id: String, path: String, mode: u32 }
+            match serde_json::from_value::<P>(req.params) {
+                Ok(p) => match sftp::chmod(&state.sftps, &p.id, &p.path, p.mode).await {
+                    Ok(result) => state.send(protocol::ok_response(req.id, result)),
+                    Err(e) => state.send(protocol::error_response(req.id, protocol::SESSION_ERROR, &e)),
+                },
+                Err(err) => state.send(protocol::error_response(req.id, protocol::INVALID_PARAMS, &format!("invalid params: {err}"))),
+            }
+        }
+
+        "sftp.upload" | "sftp.download" => {
+            let is_upload = req.method == "sftp.upload";
+            let params: TransferParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => {
+                    state.send(protocol::error_response(req.id, protocol::INVALID_PARAMS, &format!("invalid transfer params: {err}")));
+                    return;
+                }
+            };
+            let result = if is_upload {
+                sftp::upload(params, state.sftps.clone(), state.out_tx.clone()).await
+            } else {
+                sftp::download(params, state.sftps.clone(), state.out_tx.clone()).await
+            };
+            match result {
+                Ok(r) => state.send(protocol::ok_response(req.id, r)),
+                Err(e) => state.send(protocol::error_response(req.id, protocol::SESSION_ERROR, &e)),
+            }
+        }
+
+        "sftp.cancel" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P { id: String }
+            match serde_json::from_value::<P>(req.params) {
+                Ok(p) => match sftp::cancel_transfer(&state.sftps, &p.id).await {
+                    Ok(()) => state.send(protocol::ok_response(req.id, json!({}))),
+                    Err(e) => state.send(protocol::error_response(req.id, protocol::SESSION_ERROR, &e)),
+                },
+                Err(err) => state.send(protocol::error_response(req.id, protocol::INVALID_PARAMS, &format!("invalid params: {err}"))),
+            }
+        }
+
+        "tunnel.start" => {
+            let params: TunnelStartParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => {
+                    state.send(protocol::error_response(req.id, protocol::INVALID_PARAMS, &format!("invalid tunnel.start params: {err}")));
+                    return;
+                }
+            };
+            let st = state.clone();
+            tokio::spawn(async move {
+                match tunnels::start(
+                    params,
+                    st.out_tx.clone(),
+                    st.sessions.clone(),
+                    st.tunnels.clone(),
+                    st.hostkey_waiters.clone(),
+                    st.kbd_waiters.clone(),
+                    st.pass_waiters.clone(),
+                ).await {
+                    Ok(result) => st.send(protocol::ok_response(req.id, result)),
+                    Err(message) => st.send(protocol::error_response(req.id, protocol::SESSION_ERROR, &message)),
+                }
+            });
+        }
+
+        "tunnel.stop" => {
+            #[derive(Deserialize)]
+            struct P { id: String }
+            match serde_json::from_value::<P>(req.params) {
+                Ok(p) => match tunnels::stop(&state.tunnels, &p.id).await {
+                    Ok(()) => state.send(protocol::ok_response(req.id, json!({}))),
+                    Err(e) => state.send(protocol::error_response(req.id, protocol::SESSION_ERROR, &e)),
+                },
+                Err(err) => state.send(protocol::error_response(req.id, protocol::INVALID_PARAMS, &format!("invalid params: {err}"))),
+            }
+        }
+
+        "tunnel.list" => {
+            let list: Vec<crate::tunnels::TunnelInfo> = state
+                .tunnels
+                .lock()
+                .await
+                .values()
+                .map(|h| h.info.clone())
+                .collect();
+            state.send(protocol::ok_response(req.id, json!({ "tunnels": list })));
+        }
+
+        "stats.start" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P {
+                id: String,
+                #[serde(default = "default_stats_interval")]
+                interval_secs: u64,
+            }
+            fn default_stats_interval() -> u64 { 5 }
+            match serde_json::from_value::<P>(req.params) {
+                Ok(p) => {
+                    match stats::start_monitor(&p.id, p.interval_secs, state.sessions.clone(), state.stats_monitors.clone(), state.out_tx.clone()).await {
+                        Ok(()) => state.send(protocol::ok_response(req.id, json!({}))),
+                        Err(e) => state.send(protocol::error_response(req.id, protocol::SESSION_ERROR, &e)),
+                    }
+                }
+                Err(err) => state.send(protocol::error_response(req.id, protocol::INVALID_PARAMS, &format!("invalid stats.start params: {err}"))),
+            }
+        }
+
+        "stats.now" => {
+            #[derive(Deserialize)]
+            struct P { id: String }
+            match serde_json::from_value::<P>(req.params) {
+                Ok(p) => {
+                    let st = state.clone();
+                    tokio::spawn(async move {
+                        match stats::sample_once(&st.sessions, &p.id).await {
+                            Ok(result) => st.send(protocol::ok_response(req.id, result)),
+                            Err(e) => st.send(protocol::error_response(req.id, protocol::SESSION_ERROR, &e)),
+                        }
+                    });
+                }
+                Err(err) => state.send(protocol::error_response(req.id, protocol::INVALID_PARAMS, &format!("invalid params: {err}"))),
+            }
+        }
+
+        "stats.stop" => {
+            #[derive(Deserialize)]
+            struct P { id: String }
+            match serde_json::from_value::<P>(req.params) {
+                Ok(p) => {
+                    let _ = stats::stop_monitor(&state.stats_monitors, &p.id).await;
+                    state.send(protocol::ok_response(req.id, json!({})));
+                }
+                Err(err) => state.send(protocol::error_response(req.id, protocol::INVALID_PARAMS, &format!("invalid params: {err}"))),
             }
         }
 

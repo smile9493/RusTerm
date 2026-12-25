@@ -102,6 +102,7 @@ fn make_handler(
     hostkey_waiters: &HostKeyWaiters,
     kbd_waiters: &KbdWaiters,
     pass_waiters: &PassWaiters,
+    remote_forwards: crate::tunnels::ForwardTable,
 ) -> SessionHandler {
     SessionHandler {
         prompter: Prompter {
@@ -115,6 +116,7 @@ fn make_handler(
         port: spec.port,
         strict_host_key: spec.strict_host_key,
         known_hosts_path: spec.known_hosts_path.clone(),
+        remote_forwards,
     }
 }
 
@@ -162,6 +164,8 @@ pub struct Established {
     pub handle: client::Handle<SessionHandler>,
     /// 上游跳板会话句柄，必须在会话存活期间保留，drop 会断开隧道
     pub upstream: Vec<client::Handle<SessionHandler>>,
+    /// 远端 tcpip_forward / streamlocal_forward 的回调目标映射
+    pub remote_forwards: crate::tunnels::ForwardTable,
 }
 
 /// 建立到目标机的会话连接，按配置自动串接 ProxyJump 跳板链或 ProxyCommand。
@@ -181,10 +185,20 @@ pub async fn establish(
     }
 
     let mut upstream: Vec<client::Handle<SessionHandler>> = Vec::new();
+    let remote_forwards: crate::tunnels::ForwardTable =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
 
     // 依次连接跳板（前 total-1 个元素）
     for (idx, hop) in hops[..total - 1].iter().enumerate() {
-        let handler = make_handler(hop, session_id, out_tx, hostkey_waiters, kbd_waiters, pass_waiters);
+        let handler = make_handler(
+            hop,
+            session_id,
+            out_tx,
+            hostkey_waiters,
+            kbd_waiters,
+            pass_waiters,
+            remote_forwards.clone(),
+        );
         let mut handle = if let Some(cmd) = &hop.proxy_command {
             let stream = proxy_command_stream(cmd, &hop.username, &hop.host, hop.port).await?;
             client::connect_stream(base_config(), stream, handler)
@@ -218,7 +232,15 @@ pub async fn establish(
 
     // 目标机
     let last = &hops[total - 1];
-    let handler = make_handler(last, session_id, out_tx, hostkey_waiters, kbd_waiters, pass_waiters);
+    let handler = make_handler(
+        last,
+        session_id,
+        out_tx,
+        hostkey_waiters,
+        kbd_waiters,
+        pass_waiters,
+        remote_forwards.clone(),
+    );
     let mut handle = if let Some(cmd) = &last.proxy_command {
         let stream = proxy_command_stream(cmd, &last.username, &last.host, last.port).await?;
         client::connect_stream(base_config(), stream, handler)
@@ -243,6 +265,7 @@ pub async fn establish(
     Ok(Established {
         handle,
         upstream,
+        remote_forwards,
     })
 }
 

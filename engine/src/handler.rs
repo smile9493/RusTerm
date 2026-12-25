@@ -144,10 +144,63 @@ pub struct SessionHandler {
     pub strict_host_key: bool,
     /// UserKnownHostsFile；None 用引擎默认 ~/.ssh/known_hosts
     pub known_hosts_path: Option<PathBuf>,
+    /// 远端转发端口 → 本地目标映射（键：`tcp:<port>` / `unix:<path>`）
+    pub remote_forwards: crate::tunnels::ForwardTable,
 }
 
 impl Handler for SessionHandler {
     type Error = russh::Error;
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<russh::client::Msg>,
+        _connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: russh::client::ChannelOpenHandle,
+        _session: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
+        let target = self
+            .remote_forwards
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&format!("tcp:{connected_port}")).cloned());
+        match target {
+            Some(target) => {
+                reply.accept().await;
+                crate::tunnels::handle_forwarded_channel(channel, target);
+            }
+            None => {
+                reply.reject(russh::ChannelOpenFailure::AdministrativelyProhibited).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn server_channel_open_forwarded_streamlocal(
+        &mut self,
+        channel: russh::Channel<russh::client::Msg>,
+        socket_path: &str,
+        reply: russh::client::ChannelOpenHandle,
+        _session: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
+        let target = self
+            .remote_forwards
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&format!("unix:{socket_path}")).cloned());
+        match target {
+            Some(target) => {
+                reply.accept().await;
+                crate::tunnels::handle_forwarded_channel(channel, target);
+            }
+            None => {
+                reply.reject(russh::ChannelOpenFailure::AdministrativelyProhibited).await;
+            }
+        }
+        Ok(())
+    }
 
     async fn check_server_key(
         &mut self,

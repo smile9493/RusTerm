@@ -4,7 +4,10 @@ mod hostkeys;
 mod protocol;
 mod server;
 mod session;
+mod sftp;
 mod ssh;
+mod stats;
+mod tunnels;
 
 use std::io::Write;
 use std::sync::Arc;

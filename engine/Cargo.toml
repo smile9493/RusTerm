@@ -14,10 +14,12 @@ getrandom = "0.4"
 hmac = "0.13"
 russh = { git = "https://github.com/Eugeny/russh.git", rev = "44cdd087752f990b02e32ed6558c39050d3bc715" }
 russh-config = { git = "https://github.com/Eugeny/russh.git", rev = "44cdd087752f990b02e32ed6558c39050d3bc715" }
+russh-sftp = "4"
+bytes = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.11"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "io-util", "io-std", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "io-util", "io-std", "time", "fs", "process"] }
 tokio-tungstenite = "0.30"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
