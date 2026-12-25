@@ -8,6 +8,10 @@ type Pending = {
 export type BinaryListener = (channel: number, data: Uint8Array) => void;
 export type EventListener = (evt: EngineEvent) => void;
 
+/** 二进制帧类型，与引擎侧 session.rs 保持一致 */
+export const FRAME_OUTPUT = 1;
+export const FRAME_INPUT = 2;
+
 let nextId = 1;
 
 /** 引擎 WebSocket 客户端：JSON-RPC 请求 + 事件 + 二进制帧按 channel 分发 */
@@ -16,20 +20,28 @@ export class EngineClient {
   private pending = new Map<string, Pending>();
   private binary = new Set<BinaryListener>();
   private events = new Set<EventListener>();
-  private openWait: Promise<void> | null = null;
 
   constructor(private readonly port: number) {}
 
-  connect(): Promise<void> {
-    if (this.ws && this.ws.readyState <= WebSocket.OPEN) return Promise.resolve();
-    this.openWait = new Promise((resolve, reject) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${this.port}`);
+  /** 令牌由主进程注入引擎，渲染进程通过 preload 桥取回；浏览器 WebSocket 不能带自定义头，故走 query */
+  private async resolveToken(): Promise<string> {
+    const bridge = (
+      window as unknown as { rusTerm?: { getEngineToken?: () => Promise<string | null> } }
+    ).rusTerm;
+    return (await bridge?.getEngineToken?.()) ?? "";
+  }
+
+  async connect(): Promise<void> {
+    if (this.ws && this.ws.readyState <= WebSocket.OPEN) return;
+    const token = await this.resolveToken();
+    return new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${this.port}/?token=${encodeURIComponent(token)}`);
       ws.binaryType = "arraybuffer";
       ws.onopen = () => {
         this.ws = ws;
         resolve();
       };
-      ws.onerror = () => reject(new Error(`无法连接引擎端口 ${this.port}`));
+      ws.onerror = () => reject(new Error(`无法连接引擎端口 ${this.port}（令牌无效或引擎未启动）`));
       ws.onclose = () => {
         this.ws = null;
         for (const p of this.pending.values()) p.reject(new Error("连接引擎失败"));
@@ -38,16 +50,16 @@ export class EngineClient {
       };
       ws.onmessage = (event) => this.handle(event.data);
     });
-    return this.openWait;
   }
 
   private handle(data: unknown): void {
     if (data instanceof ArrayBuffer) {
-      const bytes = new Uint8Array(data);
-      if (bytes.byteLength < 4) return;
+      // 帧头 5 字节：[u8 类型][u32 通道 BE]，类型 1 = PTY 输出
+      if (data.byteLength < 5) return;
       const view = new DataView(data);
-      const channel = view.getUint32(0, false);
-      const payload = bytes.subarray(4);
+      if (view.getUint8(0) !== FRAME_OUTPUT) return;
+      const channel = view.getUint32(1, false);
+      const payload = new Uint8Array(data, 5);
       this.binary.forEach((listener) => listener(channel, payload));
       return;
     }
@@ -94,6 +106,11 @@ export class EngineClient {
   notify(method: string, params: Record<string, unknown>): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     this.ws.send(JSON.stringify({ method, params }));
+  }
+
+  sendBinary(frame: Uint8Array): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    this.ws.send(frame);
   }
 
   onBinary(listener: BinaryListener): () => void {

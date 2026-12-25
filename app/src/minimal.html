@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ws://127.0.0.1:*"
+    />
+    <title>RusTerm · 最小闭环</title>
+    <link rel="stylesheet" href="../dist/minimal.css" />
+  </head>
+  <body>
+    <form id="bar">
+      <input id="host" placeholder="192.168.2.227" value="192.168.2.227" />
+      <input id="port" type="number" value="22" style="width: 70px" />
+      <input id="user" placeholder="root" value="root" />
+      <input id="pass" type="password" placeholder="password" style="width: 140px" />
+      <button id="go" type="submit">连接</button>
+      <span id="status">未连接</span>
+    </form>
+    <div id="terminal"></div>
+    <script src="../dist/minimal.js"></script>
+  </body>
+</html>

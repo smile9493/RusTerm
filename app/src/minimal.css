@@ -1,0 +1,52 @@
+html,
+body {
+  margin: 0;
+  height: 100%;
+  background: #111318;
+  color: #e6e6e6;
+  font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+  font-size: 13px;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+#bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px;
+  background: #181c24;
+  border-bottom: 1px solid #262b36;
+}
+
+#bar input {
+  background: #10141a;
+  border: 1px solid #2e3646;
+  border-radius: 6px;
+  color: #e6e6e6;
+  padding: 6px 8px;
+}
+
+#bar button {
+  padding: 6px 14px;
+  border-radius: 6px;
+  border: 1px solid #4b8bf4;
+  background: #24406b;
+  color: #fff;
+  cursor: pointer;
+}
+
+#status {
+  color: #9aa4b2;
+  margin-left: auto;
+}
+
+#terminal {
+  flex: 1;
+  min-height: 0;
+  padding: 6px;
+}

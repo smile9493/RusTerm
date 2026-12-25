@@ -11,6 +11,7 @@ export type ConnectionProfile = {
 
 export type BridgeApi = {
   getEnginePort: () => Promise<number | null>;
+  getEngineToken: () => Promise<string | null>;
   onEnginePort: (cb: (port: number) => void) => void;
   listConnections: () => Promise<ConnectionProfile[]>;
   saveConnection: (

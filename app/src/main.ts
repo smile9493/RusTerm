@@ -1,4 +1,5 @@
 import { app, BrowserWindow, ipcMain, Menu, nativeTheme, safeStorage } from "electron";
+import { randomBytes } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
@@ -10,6 +11,7 @@ type StoredProfile = ConnectionProfile & { secretEnc?: string };
 let mainWindow: BrowserWindow | null = null;
 let engine: ChildProcess | null = null;
 let enginePort: number | null = null;
+let engineToken: string | null = null;
 let quitting = false;
 
 function engineCandidates(): string[] {
@@ -38,6 +40,7 @@ function startEngine(): void {
   const external = externalEnginePort();
   if (external) {
     enginePort = external;
+    engineToken = process.env.RUS_TERM_ENGINE_TOKEN ?? null;
     console.log(`[engine] attaching to external engine on 127.0.0.1:${external}`);
     return;
   }
@@ -48,13 +51,19 @@ function startEngine(): void {
     return;
   }
 
+  engineToken = randomBytes(32).toString("hex");
   console.log(`[engine] spawning ${enginePath}`);
-  engine = spawn(enginePath, [], { stdio: ["ignore", "pipe", "pipe"] });
+  // stdin 必须是 pipe：引擎靠 stdin EOF 判断父进程是否已退出
+  engine = spawn(enginePath, [], {
+    stdio: ["pipe", "pipe", "pipe"],
+    env: { ...process.env, RUS_TERM_AUTH_TOKEN: engineToken },
+  });
   engine.stderr?.on("data", (chunk: Buffer) => process.stderr.write(`[engine] ${chunk}`));
   engine.on("exit", (code, signal) => {
     console.warn(`[engine] exited code=${code} signal=${signal}`);
     engine = null;
     enginePort = null;
+    engineToken = null;
     if (!quitting) setTimeout(startEngine, 1000);
   });
 
@@ -62,9 +71,10 @@ function startEngine(): void {
     const lines = createInterface({ input: engine.stdout });
     lines.on("line", (line) => {
       try {
-        const msg = JSON.parse(line) as { event?: string; port?: number };
+        const msg = JSON.parse(line) as { event?: string; port?: number; token?: string };
         if (msg.event === "listening" && typeof msg.port === "number") {
           enginePort = msg.port;
+          if (typeof msg.token === "string" && msg.token) engineToken = msg.token;
           console.log(`[engine] listening on 127.0.0.1:${enginePort}`);
           mainWindow?.webContents.send("engine:port", enginePort);
         }
@@ -164,7 +174,8 @@ function createWindow(): void {
       nodeIntegration: false,
     },
   });
-  mainWindow.loadFile(path.join(__dirname, "..", "src", "index.html"));
+  const minimal = process.env.RUS_TERM_MINIMAL === "1" || process.argv.includes("--minimal");
+  mainWindow.loadFile(path.join(__dirname, "..", "src", minimal ? "minimal.html" : "index.html"));
   mainWindow.on("closed", () => {
     mainWindow = null;
   });
@@ -174,6 +185,7 @@ function createWindow(): void {
 app.whenReady().then(() => {
   Menu.setApplicationMenu(null);
   ipcMain.handle("engine:get-port", () => enginePort);
+  ipcMain.handle("engine:get-token", () => engineToken);
   registerVaultIpc();
   startEngine();
   createWindow();

@@ -3,6 +3,7 @@ import type { BridgeApi, ConnectionProfile } from "./shared";
 
 const api: BridgeApi = {
   getEnginePort: () => ipcRenderer.invoke("engine:get-port"),
+  getEngineToken: () => ipcRenderer.invoke("engine:get-token"),
   onEnginePort: (cb) => {
     ipcRenderer.on("engine:port", (_event, port: number) => cb(port));
   },
