@@ -4,6 +4,7 @@ dist/
 dist-ssr/
 target/
 *.local
+app/release/
 
 # logs
 npm-debug.log*

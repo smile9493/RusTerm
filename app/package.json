@@ -1,8 +1,10 @@
 {
   "name": "rus-term-app",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
+  "productName": "RusTerm",
   "description": "RusTerm desktop shell (Electron + TypeScript + xterm.js)",
+  "author": "RusTerm",
   "main": "dist/main.js",
   "scripts": {
     "build": "npm run build:main && npm run build:renderer && npm run build:minimal",
@@ -11,7 +13,57 @@
     "build:minimal": "esbuild src/minimal.ts --bundle --outfile=dist/minimal.js --format=iife --sourcemap --loader:.css=css",
     "start": "electron .",
     "dev": "npm run build && electron .",
-    "start:minimal": "npm run build && electron . --minimal"
+    "start:minimal": "npm run build && electron . --minimal",
+    "pack:win": "electron-builder --win nsis portable"
+  },
+  "build": {
+    "appId": "com.rusterm.app",
+    "productName": "RusTerm",
+    "forceCodeSigning": false,
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**",
+      "src/index.html",
+      "src/minimal.html",
+      "package.json",
+      "!node_modules/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "../dist/rus-term-engine.exe",
+        "to": "rus-term-engine.exe"
+      }
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "createStartMenuShortcut": true,
+      "shortcutName": "RusTerm",
+      "artifactName": "${productName}-Setup-${version}.${ext}"
+    },
+    "portable": {
+      "artifactName": "${productName}-${version}-portable.${ext}"
+    }
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.10.0",
@@ -20,6 +72,7 @@
   "devDependencies": {
     "@types/node": "^24.0.0",
     "electron": "^38.0.0",
+    "electron-builder": "^26.0.12",
     "esbuild": "^0.25.0",
     "playwright-core": "^1.66.1",
     "typescript": "^5.7.0"
