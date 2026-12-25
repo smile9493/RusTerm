@@ -95,20 +95,43 @@ fn drop_host_lines(path: &Path, host: &str, port: u16) -> io::Result<usize> {
     Ok(removed)
 }
 
+/// 检查指定（或默认）known_hosts：返回 (known, changed)
+pub fn check_at(
+    path: Option<&Path>,
+    host: &str,
+    port: u16,
+    key: &PublicKey,
+) -> (bool, bool) {
+    match path {
+        Some(p) => match russh::keys::check_known_hosts_path(host, port, key, p) {
+            Ok(true) => (true, false),
+            Ok(false) => (false, false),
+            Err(russh::keys::Error::KeyChanged { .. }) => (false, true),
+            Err(_) => (false, false),
+        },
+        None => match russh::keys::check_known_hosts(host, port, key) {
+            Ok(true) => (true, false),
+            Ok(false) => (false, false),
+            Err(russh::keys::Error::KeyChanged { .. }) => (false, true),
+            Err(_) => (false, false),
+        },
+    }
+}
+
 /// 把主机密钥写入 known_hosts；`replace = true` 用于密钥变更，先删旧条目再写，
-/// 否则旧行会让后续每次连接都判定为 KeyChanged。
-pub fn remember(
+/// 否则旧行会让后续每次连接都判定为 KeyChanged。`path` 为 None 用默认路径。
+pub fn remember_at(
+    path: &Path,
     host: &str,
     port: u16,
     key: &PublicKey,
     replace: bool,
 ) -> anyhow::Result<usize> {
-    let path = known_hosts_path()?;
     let mut removed = 0usize;
     if replace && path.exists() {
-        removed = drop_host_lines(&path, host, port)?;
+        removed = drop_host_lines(path, host, port)?;
     }
-    learn_known_hosts_path(host, port, key, &path)
+    learn_known_hosts_path(host, port, key, path)
         .map_err(|err| anyhow::anyhow!("写入 known_hosts 失败: {err}"))?;
     tracing::info!(host, port, removed, path = %path.display(), "host key recorded");
     Ok(removed)

@@ -72,6 +72,9 @@
   "port": 22,
   "username": "root",
   "auth": {"type": "password", "password": "..."},
+  "useSshConfig": true,
+  "keepaliveSecs": 30,
+  "proxyJump": "user@jump:22",
   "cols": 120,
   "rows": 32,
   "term": "xterm-256color"
@@ -79,17 +82,24 @@
 ```
 
 - `id`：前端指定的会话字符串 id，同一连接内唯一；为空或重复返回 `-32000`。
-- `port` 默认 22，`cols` 默认 80，`rows` 默认 24，`term` 默认 `xterm-256color`。
-- `auth.type = "password"`：`{type, password}`。
-- `auth.type = "key"`：`{type, privateKeyPath, passphrase?}` 或 `{type, privateKey, passphrase?}`（`privateKey` 为 OpenSSH/PEM 私钥文本）。
+- `host`：可填 IP、主机名，或 `~/.ssh/config` 里的 Host **别名**（`useSshConfig` 默认 `true`，引擎用 `russh-config` 解析 `~/.ssh/config` 的 `HostName / User / Port / IdentityFile / ProxyJump / ProxyCommand / UserKnownHostsFile / StrictHostKeyChecking`；显式给的 `port`/`username`/`proxyJump` 覆盖 config，`port` 不传时取 config 值再回退 22）。
+- `cols` 默认 80，`rows` 默认 24，`term` 默认 `xterm-256color`。
+- `auth`（省略或 `{"type":"auto"}` 时按 Agent → IdentityFile / 默认私钥 → 键盘交互自动尝试）：
+  - `{"type":"password","password":"..."}`
+  - `{"type":"key","privateKeyPath":"..."}`（或 `"privateKey":"..."` PEM 文本），`passphrase?` 可选；加密私钥没给或口令错误时引擎发 **`auth.passphrase`** 事件弹窗要口令，最多 4 次
+  - `{"type":"agent","fingerprint"?: "SHA256:..."}`：读取 SSH Agent 密钥签名认证。Windows 先试 OpenSSH Agent 命名管道（`\\.\pipe\openssh-ssh-agent`），再试 **Pageant**；Linux 用 `SSH_AUTH_SOCK`
+  - `{"type":"keyboard-interactive"}`：键盘交互 / 2FA，走 **`auth.kbdinteractive`** 事件（多轮）
+- `proxyJump`：显式指定跳板（`user@host:22`，多跳逗号分隔如 `hop1,hop2`）；优先级高于 ssh config。空字符串 `""` 表示不使用跳板（即使 config 里写了）。
+- `proxy_command`（来自 ssh config `ProxyCommand`）也会被支持（支持 `%h %p %u` 展开）。
+- `keepaliveSecs`：默认 30，`0` 关闭。开启时引擎周期发 `send_ping` 并上报 `session.latency`（RTT）。
 
 成功结果：
 
 ```json
-{"id": 2, "result": {"id": "s1", "channel": 1}}
+{"id": 2, "result": {"id": "s1", "channel": 1, "target": "root@192.168.2.10:22"}}
 ```
 
-`channel` 为引擎分配的 u32 通道号（用于二进制帧）。失败返回 `-32000`（`message` 说明 connect / auth / pty 哪一步失败）。
+`channel` 为引擎分配的 u32 通道号（用于二进制帧，从 1 开始递增）。失败返回 `-32000`（`message` 说明 connect / auth / pty 哪一步失败）。
 
 ### session.write
 
@@ -105,11 +115,20 @@
 
 ### hostkey.respond
 
-回应主机密钥确认：`{"id": "s1", "accept": true, "remember": true}` → `result: {}`；没有待确认请求时返回 `-32000`。
+回应主机密钥确认：`{"id": "<promptId>", "accept": true, "remember": true}` → `result: {}`；没有待确认请求时返回 `-32000`。`id` 填 `hostkey.verify` 事件里的 `data.id`（每个弹窗唯一；`sessionId` 字段才是会话 id）。
 
-- `remember` 可省略，**默认 `true`**：接受的同时写入 `~/.ssh/known_hosts`。
+- `remember` 可省略，**默认 `true`**：接受的同时写入 `known_hosts`（遵循 ssh config 的 `UserKnownHostsFile`）。
 - `remember: false`：仅本次信任，不写盘，下次连接仍会询问。
 - `remember: true` 与 `changed: true`（密钥变更）同时出现时，引擎会先**删除该主机的旧条目**再写入新公钥，避免旧条目导致后续每次连接都判定为变更。删除同时覆盖 `|1|` 哈希形式的旧条目（按 OpenSSH 的 HMAC-SHA1 方式比对主机名）。
+- 若 ssh config `StrictHostKeyChecking no`，该目标不校验主机密钥。
+
+### auth.kbdinteractive.respond
+
+回应 2FA / 键盘交互表单：`{"id": "<promptId>", "responses": ["654321"]}` → `result: {}`；用户取消传 `{"id": "<promptId>", "responses": null}`（引擎中止认证并报错）。
+
+### auth.passphrase.respond
+
+回应加密私钥口令：`{"id": "<promptId>", "passphrase": "..."}` → `result: {}`；取消传 `passphrase: null`。
 
 ## 事件
 
@@ -117,7 +136,7 @@
 
 ```json
 {"event": "hostkey.verify", "data": {
-  "id": "s1", "host": "192.168.2.10", "port": 22,
+  "id": "s1:hk:1", "sessionId": "s1", "host": "192.168.2.10", "port": 22,
   "fingerprint": "SHA256:...", "algorithm": "ssh-ed25519",
   "known": false, "changed": false
 }}
@@ -125,10 +144,11 @@
 
 主机密钥流程：
 
-1. 引擎用**引擎进程所在机器**的 `~/.ssh/known_hosts` 校验。
+1. 引擎用**引擎进程所在机器**的 `~/.ssh/known_hosts`（或 ssh config 指定的 `UserKnownHostsFile`）校验。
 2. 已知且一致 → 自动接受，不发事件（记住过的主机会走到这里）。
 3. 未知（`known:false, changed:false`）或已变更（`known:false, changed:true`）→ 引擎暂停握手，推送 `hostkey.verify`，等待 `hostkey.respond`；`accept:false` 或 120s 超时 → 握手失败，`session.open` 返回 `-32000`。
-4. 写入失败（如目录不可写）只记引擎日志，不阻断已确认的连接。
+4. `id` 是**本次弹窗的唯一 promptId**（多级 ProxyJump 时同一 `sessionId` 会有多次不同 promptId 的确认），回复时 `hostkey.respond` 的 `id` 原样传它。
+5. 写入失败（如目录不可写）只记引擎日志，不阻断已确认的连接。
 
 ### session.exit
 
@@ -137,6 +157,40 @@
 ```
 
 远端 shell 退出、通道关闭或前端 `session.close` 后触发。`code` 为退出码，未拿到退出状态时为 `null`。
+
+### auth.kbdinteractive
+
+```json
+{"event": "auth.kbdinteractive", "data": {
+  "id": "s1:kbd:1", "sessionId": "s1",
+  "name": "Demo 2FA", "instructions": "enter otp then pin",
+  "prompts": [{"prompt": "OTP code: ", "echo": false}]
+}}
+```
+
+多轮时引擎发一轮、等一轮应答后再发下一轮。`echo: false` 时前端应以密码框隐藏输入。挂起超时 180s。
+
+### auth.passphrase
+
+```json
+{"event": "auth.passphrase", "data": {"id": "s1:pass:2", "sessionId": "s1", "prompt": "输入私钥口令（...）"}}
+```
+
+### session.latency
+
+```json
+{"event": "session.latency", "data": {"id": "s1", "rttMs": 4}}
+```
+
+按 `keepaliveSecs` 周期产生，`rttMs` 为 SSH `ping` 往返毫秒数。
+
+### session.disconnected
+
+```json
+{"event": "session.disconnected", "data": {"id": "s1", "reason": "transport closed", "rttMs": 4}}
+```
+
+非主动关闭（未收到退出状态且非 `session.close`）断开时发送，前端据此提示重连；随后仍会发送 `session.exit`。
 
 ### session.error
 

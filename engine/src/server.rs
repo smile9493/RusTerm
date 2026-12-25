@@ -12,12 +12,15 @@ use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, 
 use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::handler::{HostKeyDecision, HostKeyWaiters, KbdWaiters, PassWaiters};
 use crate::protocol::{self, Request as RpcRequest};
-use crate::session::{self, HostKeyWaiters, OpenParams, SessionCmd, Sessions, SessionHandle};
+use crate::session::{self, OpenParams, SessionCmd, Sessions, SessionHandle};
 
 struct ConnectionState {
     sessions: Sessions,
-    waiters: HostKeyWaiters,
+    hostkey_waiters: HostKeyWaiters,
+    kbd_waiters: KbdWaiters,
+    pass_waiters: PassWaiters,
     next_channel: AtomicU32,
     out_tx: mpsc::UnboundedSender<Message>,
 }
@@ -85,7 +88,9 @@ pub async fn handle_connection(stream: TcpStream, token: Arc<String>) -> anyhow:
 
     let state = Arc::new(ConnectionState {
         sessions: Arc::new(Mutex::new(HashMap::new())),
-        waiters: Arc::new(Mutex::new(HashMap::new())),
+        hostkey_waiters: Arc::new(Mutex::new(HashMap::new())),
+        kbd_waiters: Arc::new(Mutex::new(HashMap::new())),
+        pass_waiters: Arc::new(Mutex::new(HashMap::new())),
         next_channel: AtomicU32::new(1),
         out_tx: out_tx.clone(),
     });
@@ -172,7 +177,9 @@ async fn dispatch(state: &Arc<ConnectionState>, text: &str) {
                     params,
                     st.out_tx.clone(),
                     st.sessions.clone(),
-                    st.waiters.clone(),
+                    st.hostkey_waiters.clone(),
+                    st.kbd_waiters.clone(),
+                    st.pass_waiters.clone(),
                     &st.next_channel,
                 )
                 .await
@@ -301,10 +308,10 @@ async fn dispatch(state: &Arc<ConnectionState>, text: &str) {
             }
             match serde_json::from_value::<P>(req.params) {
                 Ok(p) => {
-                    let waiter = state.waiters.lock().await.remove(&p.id);
+                    let waiter = state.hostkey_waiters.lock().await.remove(&p.id);
                     match waiter {
                         Some(tx) => {
-                            let decision = session::HostKeyDecision {
+                            let decision = HostKeyDecision {
                                 accept: p.accept,
                                 remember: p.remember,
                             };
@@ -329,6 +336,66 @@ async fn dispatch(state: &Arc<ConnectionState>, text: &str) {
                     req.id,
                     protocol::INVALID_PARAMS,
                     &format!("invalid hostkey.respond params: {err}"),
+                )),
+            }
+        }
+
+        "auth.kbdinteractive.respond" => {
+            #[derive(Deserialize)]
+            struct P {
+                id: String,
+                #[serde(default)]
+                responses: Option<Vec<String>>,
+            }
+            match serde_json::from_value::<P>(req.params) {
+                Ok(p) => {
+                    let waiter = state.kbd_waiters.lock().await.remove(&p.id);
+                    match waiter {
+                        Some(tx) => {
+                            let _ = tx.send(p.responses);
+                            state.send(protocol::ok_response(req.id, json!({})));
+                        }
+                        None => state.send(protocol::error_response(
+                            req.id,
+                            protocol::SESSION_ERROR,
+                            &format!("no pending keyboard-interactive prompt: {}", p.id),
+                        )),
+                    }
+                }
+                Err(err) => state.send(protocol::error_response(
+                    req.id,
+                    protocol::INVALID_PARAMS,
+                    &format!("invalid auth.kbdinteractive.respond params: {err}"),
+                )),
+            }
+        }
+
+        "auth.passphrase.respond" => {
+            #[derive(Deserialize)]
+            struct P {
+                id: String,
+                #[serde(default)]
+                passphrase: Option<String>,
+            }
+            match serde_json::from_value::<P>(req.params) {
+                Ok(p) => {
+                    let waiter = state.pass_waiters.lock().await.remove(&p.id);
+                    match waiter {
+                        Some(tx) => {
+                            let _ = tx.send(p.passphrase);
+                            state.send(protocol::ok_response(req.id, json!({})));
+                        }
+                        None => state.send(protocol::error_response(
+                            req.id,
+                            protocol::SESSION_ERROR,
+                            &format!("no pending passphrase prompt: {}", p.id),
+                        )),
+                    }
+                }
+                Err(err) => state.send(protocol::error_response(
+                    req.id,
+                    protocol::INVALID_PARAMS,
+                    &format!("invalid auth.passphrase.respond params: {err}"),
                 )),
             }
         }

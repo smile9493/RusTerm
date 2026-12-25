@@ -1,7 +1,10 @@
+mod auth;
+mod handler;
 mod hostkeys;
 mod protocol;
 mod server;
 mod session;
+mod ssh;
 
 use std::io::Write;
 use std::sync::Arc;

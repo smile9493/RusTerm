@@ -1,27 +1,19 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use russh::client::{self, Handler};
-use russh::keys::{self, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
-use russh::{ChannelMsg, Disconnect};
+use russh::ChannelMsg;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::hostkeys;
+use crate::auth::AuthParams;
+use crate::handler::{HostKeyWaiters, KbdWaiters, PassWaiters};
 use crate::protocol;
+use crate::ssh::{self, TargetSpec};
 
 pub type Sessions = Arc<Mutex<HashMap<String, SessionHandle>>>;
-
-#[derive(Debug, Clone, Copy)]
-pub struct HostKeyDecision {
-    pub accept: bool,
-    pub remember: bool,
-}
-
-pub type HostKeyWaiters = Arc<Mutex<HashMap<String, oneshot::Sender<HostKeyDecision>>>>;
 
 /// 二进制帧类型（帧头第 1 字节），0x04..0xFF 保留
 pub const FRAME_STDIN: u8 = 0x01;
@@ -39,8 +31,11 @@ pub enum SessionCmd {
     Close,
 }
 
-fn default_port() -> u16 {
-    22
+fn default_true() -> bool {
+    true
+}
+fn default_keepalive() -> u64 {
+    30
 }
 fn default_cols() -> u32 {
     80
@@ -55,12 +50,26 @@ fn default_term() -> String {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenParams {
+    /// 前端指定的会话字符串 id，同一连接内唯一
     pub id: String,
+    /// IP、主机名，或 ~/.ssh/config 里的 Host 别名
     pub host: String,
-    #[serde(default = "default_port")]
-    pub port: u16,
-    pub username: String,
-    pub auth: AuthParams,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub username: Option<String>,
+    /// 省略或为 {"type":"auto"} 时：Agent → IdentityFile/默认私钥 → 键盘交互
+    #[serde(default)]
+    pub auth: Option<AuthParams>,
+    /// 默认 true：解析本机 ~/.ssh/config（含 User/Port/IdentityFile/ProxyJump/UserKnownHostsFile）
+    #[serde(default = "default_true")]
+    pub use_ssh_config: bool,
+    /// 秒；0 表示关闭 keepalive。开启时周期 send_ping 并上报 session.latency（rttMs）
+    #[serde(default = "default_keepalive")]
+    pub keepalive_secs: u64,
+    /// 显式指定 ProxyJump（如 "user@jump:22"），优先于 ssh config；空字符串表示不用跳板
+    #[serde(default)]
+    pub proxy_jump: Option<String>,
     #[serde(default = "default_cols")]
     pub cols: u32,
     #[serde(default = "default_rows")]
@@ -69,93 +78,14 @@ pub struct OpenParams {
     pub term: String,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase", rename_all_fields = "camelCase")]
-pub enum AuthParams {
-    Password {
-        password: String,
-    },
-    Key {
-        #[serde(default)]
-        private_key: Option<String>,
-        #[serde(default)]
-        private_key_path: Option<String>,
-        #[serde(default)]
-        passphrase: Option<String>,
-    },
-}
-
-struct SessionHandler {
-    session_id: String,
-    host: String,
-    port: u16,
-    out_tx: mpsc::UnboundedSender<Message>,
-    waiters: HostKeyWaiters,
-}
-
-impl Handler for SessionHandler {
-    type Error = russh::Error;
-
-    async fn check_server_key(
-        &mut self,
-        server_public_key: &PublicKeyOrCertificate,
-    ) -> Result<bool, Self::Error> {
-        let key = server_public_key.public_key();
-        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
-        let algorithm = key.algorithm().as_str().to_string();
-
-        let (known, changed) = match keys::check_known_hosts(&self.host, self.port, &key) {
-            Ok(true) => (true, false),
-            Ok(false) => (false, false),
-            Err(keys::Error::KeyChanged { .. }) => (false, true),
-            Err(_) => (false, false),
-        };
-        if known {
-            return Ok(true);
-        }
-
-        let (tx, rx) = oneshot::channel();
-        self.waiters.lock().await.insert(self.session_id.clone(), tx);
-
-        let evt = protocol::event(
-            "hostkey.verify",
-            json!({
-                "id": self.session_id.as_str(),
-                "host": self.host.as_str(),
-                "port": self.port,
-                "fingerprint": fingerprint,
-                "algorithm": algorithm,
-                "known": known,
-                "changed": changed,
-            }),
-        );
-        let _ = self.out_tx.send(Message::Text(evt.into()));
-
-        match tokio::time::timeout(Duration::from_secs(120), rx).await {
-            Ok(Ok(decision)) => {
-                if decision.accept && decision.remember {
-                    // 落盘失败只记警告，不阻断已确认的连接
-                    if let Err(err) =
-                        hostkeys::remember(&self.host, self.port, &key, changed)
-                    {
-                        tracing::warn!(error = %err, host = %self.host, "记录主机密钥失败");
-                    }
-                }
-                Ok(decision.accept)
-            }
-            _ => {
-                self.waiters.lock().await.remove(&self.session_id);
-                Ok(false)
-            }
-        }
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 pub async fn open(
     params: OpenParams,
     out_tx: mpsc::UnboundedSender<Message>,
     sessions: Sessions,
-    waiters: HostKeyWaiters,
+    hostkey_waiters: HostKeyWaiters,
+    kbd_waiters: KbdWaiters,
+    pass_waiters: PassWaiters,
     next_channel: &std::sync::atomic::AtomicU32,
 ) -> Result<Value, String> {
     if params.id.is_empty() {
@@ -165,59 +95,27 @@ pub async fn open(
         return Err(format!("session id already exists: {}", params.id));
     }
 
-    let mut config = client::Config::default();
-    config.inactivity_timeout = None;
-    let config = Arc::new(config);
-    let handler = SessionHandler {
-        session_id: params.id.clone(),
-        host: params.host.clone(),
-        port: params.port,
-        out_tx: out_tx.clone(),
-        waiters: waiters.clone(),
-    };
-    let mut handle = client::connect(config, (params.host.as_str(), params.port), handler)
-        .await
-        .map_err(|err| format!("connect {}:{} failed: {err}", params.host, params.port))?;
-
-    let auth_result = match &params.auth {
-        AuthParams::Password { password } => handle
-            .authenticate_password(params.username.clone(), password.clone())
-            .await
-            .map_err(|err| format!("authenticate: {err}"))?,
-        AuthParams::Key {
-            private_key,
-            private_key_path,
-            passphrase,
-        } => {
-            let key = if let Some(pem) = private_key {
-                keys::decode_secret_key(pem, passphrase.as_deref())
-                    .map_err(|err| format!("invalid private key: {err}"))?
-            } else if let Some(path) = private_key_path {
-                keys::load_secret_key(path, passphrase.as_deref())
-                    .map_err(|err| format!("load private key {path}: {err}"))?
-            } else {
-                return Err("auth: privateKey or privateKeyPath required".into());
-            };
-            let hash_alg = handle
-                .best_supported_rsa_hash()
-                .await
-                .map_err(|err| format!("rsa hash probe: {err}"))?
-                .flatten();
-            handle
-                .authenticate_publickey(
-                    params.username.clone(),
-                    PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg),
-                )
-                .await
-                .map_err(|err| format!("authenticate: {err}"))?
-        }
-    };
-    if !auth_result.success() {
-        let _ = handle
-            .disconnect(Disconnect::ByApplication, "authentication failed", "en")
-            .await;
-        return Err("authentication rejected by server".into());
+    let mut spec: TargetSpec = ssh::resolve_target(
+        &params.host,
+        params.port,
+        params.username.as_deref(),
+        params.use_ssh_config,
+    );
+    if let Some(jump) = &params.proxy_jump {
+        spec.proxy_jump = if jump.trim().is_empty() { None } else { Some(jump.trim().to_string()) };
     }
+
+    let established = ssh::establish(
+        &spec,
+        params.auth.as_ref(),
+        &params.id,
+        &out_tx,
+        &hostkey_waiters,
+        &kbd_waiters,
+        &pass_waiters,
+    )
+    .await?;
+    let handle = established.handle;
 
     let channel = handle
         .channel_open_session()
@@ -239,18 +137,12 @@ pub async fn open(
         if map.contains_key(&params.id) {
             false
         } else {
-            map.insert(
-                params.id.clone(),
-                SessionHandle {
-                    channel: channel_num,
-                    cmd_tx,
-                },
-            );
+            map.insert(params.id.clone(), SessionHandle { channel: channel_num, cmd_tx });
             true
         }
     };
     if !inserted {
-        let _ = handle.disconnect(Disconnect::ByApplication, "", "").await;
+        let _ = handle.disconnect(russh::Disconnect::ByApplication, "duplicate session", "en").await;
         return Err(format!("session id already exists: {}", params.id));
     }
 
@@ -259,24 +151,40 @@ pub async fn open(
         channel_num,
         channel,
         handle,
+        established.upstream,
+        params.keepalive_secs,
         cmd_rx,
         out_tx,
         sessions,
     ));
 
-    Ok(json!({"id": params.id, "channel": channel_num}))
+    Ok(json!({
+        "id": params.id,
+        "channel": channel_num,
+        "target": format!("{}@{}:{}", spec.username, spec.host, spec.port),
+    }))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn session_task(
     id: String,
     channel_num: u32,
     mut channel: russh::Channel<russh::client::Msg>,
-    handle: client::Handle<SessionHandler>,
+    handle: russh::client::Handle<crate::handler::SessionHandler>,
+    upstream: Vec<russh::client::Handle<crate::handler::SessionHandler>>,
+    keepalive_secs: u64,
     mut cmd_rx: mpsc::UnboundedReceiver<SessionCmd>,
     out_tx: mpsc::UnboundedSender<Message>,
     sessions: Sessions,
 ) {
     let mut exit_code: Option<u32> = None;
+    let mut clean_close = false;
+    let mut last_rtt: Option<u64> = None;
+
+    let mut keepalive_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(keepalive_secs.max(1)),
+        Duration::from_secs(keepalive_secs.max(1)),
+    );
 
     loop {
         tokio::select! {
@@ -293,6 +201,7 @@ async fn session_task(
                     }
                 }
                 Some(SessionCmd::Close) | None => {
+                    clean_close = true;
                     let _ = channel.eof().await;
                     let _ = channel.close().await;
                     break;
@@ -303,21 +212,50 @@ async fn session_task(
                     send_binary(&out_tx, channel_num, FRAME_STDOUT, &data);
                 }
                 Some(ChannelMsg::ExtendedData { data, ext }) => {
-                    // SSH 里 ext=1 表示 stderr，其余按 stdout 处理
                     let kind = if ext == 1 { FRAME_STDERR } else { FRAME_STDOUT };
                     send_binary(&out_tx, channel_num, kind, &data);
                 }
                 Some(ChannelMsg::ExitStatus { exit_status }) => {
                     exit_code = Some(exit_status);
+                    clean_close = true;
                 }
                 Some(ChannelMsg::Close) | None => break,
                 Some(_) => {}
+            },
+            _ = keepalive_tick.tick(), if keepalive_secs > 0 => {
+                let t0 = Instant::now();
+                match handle.send_ping().await {
+                    Ok(()) => {
+                        let rtt_ms = t0.elapsed().as_millis() as u64;
+                        last_rtt = Some(rtt_ms);
+                        let _ = out_tx.send(Message::Text(protocol::event("session.latency", json!({
+                            "id": id, "rttMs": rtt_ms,
+                        })).into()));
+                    }
+                    Err(err) => {
+                        send_error(&out_tx, &id, &format!("keepalive 失败，连接已断开: {err}"));
+                        break;
+                    }
+                }
             }
         }
     }
 
     sessions.lock().await.remove(&id);
-    let _ = handle.disconnect(Disconnect::ByApplication, "", "").await;
+    for up in &upstream {
+        let _ = up.disconnect(russh::Disconnect::ByApplication, "", "").await;
+    }
+    let _ = handle.disconnect(russh::Disconnect::ByApplication, "", "").await;
+
+    if !clean_close {
+        let _ = out_tx.send(Message::Text(
+            protocol::event("session.disconnected", json!({
+                "id": id,
+                "reason": if exit_code.is_some() { "remote closed" } else { "transport closed" },
+                "rttMs": last_rtt,
+            })).into(),
+        ));
+    }
     let _ = out_tx.send(Message::Text(
         protocol::event("session.exit", json!({"id": id, "code": exit_code})).into(),
     ));
@@ -340,3 +278,4 @@ fn send_error(out_tx: &mpsc::UnboundedSender<Message>, id: &str, message: &str) 
         protocol::event("session.error", json!({"id": id, "message": message})).into(),
     ));
 }
+
