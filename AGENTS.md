@@ -77,4 +77,5 @@ scp -i ~/.ssh/rterm_1panel root@192.168.2.227:/root/work/RusTerm/engine/target/x
 - 引擎 WS 鉴权已做：主进程注入 `RUS_TERM_AUTH_TOKEN`，WS 握手需带 `?token=`，不符返回 401；引擎监听 stdin EOF 自动退出
 - 主机密钥持久化已做：接受（`hostkey.respond` 的 `remember` 默认 `true`）会写回 `~/.ssh/known_hosts`；`scripts/test-engine.sh` 可在构建机一键编译并跑 `tests/e2e/`（known_hosts 与 Phase 1 回归）
 - 阶段 2 核心能力已做：2FA keyboard-interactive 多轮弹窗、加密私钥口令弹窗、`russh-config` 读取 `~/.ssh/config` 别名/IdentityFile/ProxyJump/ProxyCommand、Agent（Windows 命名管道 + Pageant，Linux SSH_AUTH_SOCK）、多跳 ProxyJump 隧道、keepalive RTT 显示、断线事件与重连提示
-- 下一步 Phase 3：体验增强（主题切换控件、搜索、分屏、会话恢复）。浅色 / 深色目前只跟随系统，没有应用内开关
+- Phase 4 完成（0.2.0）：打包态从 `resources/rus-term-engine.exe` 拉起引擎；引擎崩溃后自动重连并按原配置重新登录各窗格；退出后用 `userData/workspace.json` 恢复标签与布局（不含口令、不保留回滚、不重放隧道）；`electron-builder` 产出未签名 NSIS 安装包与便携版（`scripts/pack-win.ps1`）；`scripts/e2e-ui.cjs` 覆盖引擎被杀重登、工作区恢复与打包冒烟
+- Phase 3 仍待做：应用内主题/字体切换、终端搜索、分屏、快捷命令、端口转发 / SFTP。浅色 / 深色目前只跟随系统，没有应用内开关。会话恢复已由 Phase 4 工作区还原覆盖
