@@ -1233,10 +1233,14 @@ name = "rus-term-engine"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "data-encoding",
  "futures-util",
+ "getrandom",
+ "hmac",
  "russh",
  "serde",
  "serde_json",
+ "sha1",
  "tokio",
  "tokio-tungstenite",
  "tracing",

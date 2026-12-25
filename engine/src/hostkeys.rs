@@ -3,8 +3,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use data_encoding::BASE64_MIME;
+use hmac::{Hmac, KeyInit, Mac};
 use russh::keys::known_hosts::learn_known_hosts_path;
 use russh::keys::PublicKey;
+use sha1::Sha1;
 
 /// 与 russh 内部 std::env::home_dir() 完全一致：Windows 用 USERPROFILE，Unix 用 HOME。
 /// 写错目录会导致下次校验读的还是旧文件，持久化「看似不生效」。
@@ -42,19 +45,44 @@ fn line_hostspec(line: &str) -> Option<&str> {
     }
 }
 
-/// 删除该主机的明文条目，返回删除行数。
-/// `|1|` 哈希条目无法在不引入 HMAC 依赖的情况下匹配，故不触碰。
+fn hash_matches(entry: &str, target: &str) -> bool {
+    // 与 russh 的 match_hostname 一致：|1|<base64 salt>|<base64 hmac_sha1(salt, host_port)>，host_port 为 22 时裸主机名、否则 [host]:port
+    let Some(rest) = entry.strip_prefix("|1|") else {
+        return false;
+    };
+    let Some((salt_b64, hash_b64)) = rest.split_once('|') else {
+        return false;
+    };
+    let (Ok(salt), Ok(hash)) = (BASE64_MIME.decode(salt_b64.as_bytes()), BASE64_MIME.decode(hash_b64.as_bytes())) else {
+        return false;
+    };
+    Hmac::<Sha1>::new_from_slice(&salt)
+        .map(|mut h| {
+            h.update(target.as_bytes());
+            h.verify_slice(&hash).is_ok()
+        })
+        .unwrap_or(false)
+}
+
+/// 该 hostspec（可能逗号分隔多个条目，含 |1| 哈希形式）是否匹配这台主机
+fn spec_matches_host(spec: &str, host: &str, port: u16) -> bool {
+    let target = if port == 22 {
+        host.to_string()
+    } else {
+        format!("[{host}]:{port}")
+    };
+    spec.split(',')
+        .any(|entry| entry == target || hash_matches(entry, &target))
+}
+
+/// 删除该主机的全部条目（明文与 `|1|` 哈希形式都删），返回删除行数。
 fn drop_host_lines(path: &Path, host: &str, port: u16) -> io::Result<usize> {
     let content = fs::read_to_string(path)?;
-    let bracketed = format!("[{host}]:{port}");
     let mut kept = String::with_capacity(content.len());
     let mut removed = 0usize;
 
     for line in content.lines() {
-        let matched = line_hostspec(line).is_some_and(|spec| {
-            spec.split(',')
-                .any(|entry| entry == host || entry == bracketed)
-        });
+        let matched = line_hostspec(line).is_some_and(|spec| spec_matches_host(spec, host, port));
         if matched {
             removed += 1;
             continue;
@@ -103,5 +131,41 @@ mod tests {
         );
         assert_eq!(line_hostspec("# comment"), None);
         assert_eq!(line_hostspec("   "), None);
+    }
+
+    #[test]
+    fn matches_hashed_entries_like_openssh() {
+        // 用真实 HMAC-SHA1 生成 |1| 条目，确认能识别且不误判别的 host/端口
+        let salt = b"0123456789abcdefghij";
+        let target = "192.168.2.227";
+        let mut h = Hmac::<Sha1>::new_from_slice(salt).unwrap();
+        h.update(target.as_bytes());
+        let mac = h.finalize().into_bytes();
+        let entry = format!(
+            "|1|{}|{}",
+            BASE64_MIME.encode(salt),
+            BASE64_MIME.encode(&mac)
+        );
+
+        assert!(spec_matches_host(&entry, "192.168.2.227", 22));
+        assert!(!spec_matches_host(&entry, "192.168.2.228", 22));
+        assert!(!spec_matches_host(&entry, "192.168.2.227", 2222));
+    }
+
+    #[test]
+    fn matches_non_default_port_hashed_entry() {
+        let salt = b"salty-value-for-test";
+        let target = "[192.168.2.227]:2222";
+        let mut h = Hmac::<Sha1>::new_from_slice(salt).unwrap();
+        h.update(target.as_bytes());
+        let mac = h.finalize().into_bytes();
+        let entry = format!(
+            "|1|{}|{}",
+            BASE64_MIME.encode(salt),
+            BASE64_MIME.encode(&mac)
+        );
+
+        assert!(spec_matches_host(&entry, "192.168.2.227", 2222));
+        assert!(!spec_matches_host(&entry, "192.168.2.227", 22));
     }
 }

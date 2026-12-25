@@ -3,6 +3,9 @@
 用法：python3 test_hostkey.py <engine_bin>
 前提：Linux 本机 127.0.0.1:22 有 sshd；脚本临时改动 ~/.ssh/known_hosts 并备份还原。
 """
+import base64
+import hashlib
+import hmac
 import os
 import shutil
 import subprocess
@@ -45,6 +48,14 @@ class KnownHosts:
     def append_fake_entry(self, fake_pub):
         with open(self.path, "a") as f:
             f.write(f"{HOST} {fake_pub}\n")
+
+    def append_hashed_fake_entry(self, fake_pub):
+        salt = os.urandom(20)
+        digest = hmac.new(salt, HOST.encode(), hashlib.sha1).digest()
+        hashed = f"|1|{base64.b64encode(salt).decode()}|{base64.b64encode(digest).decode()}"
+        with open(self.path, "a") as f:
+            f.write(f"{hashed} {fake_pub}\n")
+        return hashed
 
     def real_keyscan(self):
         out = subprocess.run(
@@ -124,6 +135,20 @@ def main():
             st = open_and_close(c, 40, "D", key_path, False)
             assert st["hk"] is not None and kh.host_lines() == [], f"不该写入: {kh.host_lines()}"
             print("OK D 不记住 → known_hosts 未被写入")
+
+            # E) 哈希形式的旧条目（|1|...）在密钥变更时也要被删掉
+            kh.remove_host()
+            hashed = kh.append_hashed_fake_entry(key.pub)
+            st = open_and_close(c, 50, "E", key_path, True)
+            assert st["hk"] is not None and st["hk"]["changed"] is True, \
+                f"哈希条目应触发变更: {st['hk']}"
+            content = open(kh.path).read()
+            assert hashed not in content, "旧哈希条目未被删除"
+            hl = kh.host_lines()
+            assert len(hl) == 1 and hl[0].split(None, 2)[2] == kh.real_keyscan(), f"替换结果异常: {hl}"
+            st = open_and_close(c, 55, "E2", key_path, True)
+            assert st["hk"] is None, "替换哈希条目后仍弹确认"
+            print("OK E 哈希条目(|1|)旧行已删 + 换明文新 key，再连免确认")
 
             c.close()
             print("ALL HOSTKEY PERSISTENCE TESTS PASSED")
