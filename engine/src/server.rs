@@ -8,9 +8,11 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, mpsc};
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::protocol::{self, Request};
+use crate::protocol::{self, Request as RpcRequest};
 use crate::session::{self, HostKeyWaiters, OpenParams, SessionCmd, Sessions, SessionHandle};
 
 struct ConnectionState {
@@ -26,8 +28,48 @@ impl ConnectionState {
     }
 }
 
-pub async fn handle_connection(stream: TcpStream) -> anyhow::Result<()> {
-    let ws = tokio_tungstenite::accept_async(stream)
+/// 只接受带正确令牌的握手；浏览器 WebSocket 无法自定义请求头，故走 query 参数
+fn query_token(request: &Request) -> Option<&str> {
+    let query = request.uri().path_and_query()?.query()?;
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=')?;
+        if key == "token" {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn token_matches(provided: &str, expected: &str) -> bool {
+    let (a, b) = (provided.as_bytes(), expected.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    // 避免逐字节短路，降低本机时序探测面
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn reject() -> ErrorResponse {
+    tokio_tungstenite::tungstenite::http::Response::builder()
+        .status(StatusCode::UNAUTHORIZED)
+        .body(Some("invalid engine token".to_owned()))
+        .unwrap_or_else(|_| tokio_tungstenite::tungstenite::http::Response::new(Some("unauthorized".to_owned())))
+}
+
+pub async fn handle_connection(stream: TcpStream, token: Arc<String>) -> anyhow::Result<()> {
+    let expected = token.clone();
+    let callback = move |request: &Request, response: Response| -> Result<Response, ErrorResponse> {
+        match query_token(request) {
+            Some(provided) if token_matches(provided, &expected) => Ok(response),
+            _ => Err(reject()),
+        }
+    };
+
+    let ws = tokio_tungstenite::accept_hdr_async(stream, callback)
         .await
         .context("websocket handshake")?;
     let (mut sink, mut incoming) = ws.split();
@@ -52,8 +94,22 @@ pub async fn handle_connection(stream: TcpStream) -> anyhow::Result<()> {
         let msg = msg.context("websocket recv")?;
         match msg {
             Message::Text(text) => dispatch(&state, text.as_str()).await,
-            // 客户端 → 引擎二进制帧暂未启用（输入走 session.write）
-            Message::Binary(_) => {}
+            Message::Binary(bytes) => {
+                // 前端可用二进制帧送 PTY 输入：[2][channel BE][数据]
+                if bytes.len() < 5 || bytes[0] != session::FRAME_INPUT {
+                    continue;
+                }
+                let header: [u8; 4] = match bytes[1..5].try_into() {
+                    Ok(header) => header,
+                    Err(_) => continue,
+                };
+                let channel = u32::from_be_bytes(header);
+                let payload = bytes[5..].to_vec();
+                let sessions = state.sessions.lock().await;
+                if let Some(handle) = sessions.values().find(|h| h.channel == channel) {
+                    let _ = handle.cmd_tx.send(SessionCmd::Data(payload));
+                }
+            }
             Message::Close(_) => break,
             _ => {}
         }
@@ -69,7 +125,7 @@ pub async fn handle_connection(stream: TcpStream) -> anyhow::Result<()> {
 }
 
 async fn dispatch(state: &Arc<ConnectionState>, text: &str) {
-    let req: Request = match serde_json::from_str(text) {
+    let req: RpcRequest = match serde_json::from_str(text) {
         Ok(req) => req,
         Err(err) => {
             state.send(protocol::error_response(

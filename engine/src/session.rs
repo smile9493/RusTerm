@@ -15,7 +15,12 @@ use crate::protocol;
 pub type Sessions = Arc<Mutex<HashMap<String, SessionHandle>>>;
 pub type HostKeyWaiters = Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>;
 
+/// 二进制帧类型（帧头第 1 字节）
+pub const FRAME_OUTPUT: u8 = 1;
+pub const FRAME_INPUT: u8 = 2;
+
 pub struct SessionHandle {
+    pub channel: u32,
     pub cmd_tx: mpsc::UnboundedSender<SessionCmd>,
 }
 
@@ -215,7 +220,13 @@ pub async fn open(
         if map.contains_key(&params.id) {
             false
         } else {
-            map.insert(params.id.clone(), SessionHandle { cmd_tx });
+            map.insert(
+                params.id.clone(),
+                SessionHandle {
+                    channel: channel_num,
+                    cmd_tx,
+                },
+            );
             true
         }
     };
@@ -289,8 +300,10 @@ async fn session_task(
     ));
 }
 
+/// 帧格式：`[u8 kind][u32 channel BE][payload]`，共 5 字节帧头
 fn send_binary(out_tx: &mpsc::UnboundedSender<Message>, channel: u32, data: &[u8]) {
-    let mut frame = Vec::with_capacity(4 + data.len());
+    let mut frame = Vec::with_capacity(5 + data.len());
+    frame.push(FRAME_OUTPUT);
     frame.extend_from_slice(&channel.to_be_bytes());
     frame.extend_from_slice(data);
     let _ = out_tx.send(Message::Binary(frame.into()));

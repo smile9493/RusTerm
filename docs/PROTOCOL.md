@@ -5,15 +5,17 @@
 ## 传输
 
 - 引擎启动后在 `127.0.0.1` 上监听**随机端口**的 WebSocket（仅回环，不对外）。
-- 端口告知：引擎启动时向 **stdout** 打印一行 JSON（stderr 只打日志）：
+- 端口与令牌告知：引擎启动时向 **stdout** 打印一行 JSON（stderr 只打日志）：
 
 ```json
-{"event":"listening","port":54321}
+{"event":"listening","port":54321,"token":"3f2a…"}
 ```
 
+- **握手鉴权**：令牌来自环境变量 `RUS_TERM_AUTH_TOKEN`（Electron 主进程随机生成并注入），未设置时引擎自生成。浏览器 WebSocket 不能自定义请求头，故令牌走 query：`ws://127.0.0.1:<port>/?token=<token>`。令牌不符直接以 **HTTP 401 拒绝握手**，不进入 WebSocket。
+- **进程生命周期**：引擎监听 stdin，父进程关闭 stdin（Electron 退出/被杀）即自动退出，不留孤儿进程。因此主进程必须以 `pipe` 方式接管 stdin，不能用 `ignore`。
 - 一条 WebSocket 连接可承载多个会话。
 - **文本帧**：JSON 控制消息（请求/响应/事件）。
-- **二进制帧**：PTY 输出数据流，格式见「二进制帧」。
+- **二进制帧**：PTY 字节流，格式见「二进制帧」。
 
 ## 控制消息（JSON）
 
@@ -141,17 +143,20 @@
 
 ## 二进制帧
 
-方向：引擎 → 前端。仅承载 PTY 输出（`Data` 与 `ExtendedData` 均转发）。
+方向：**双向**。帧头固定 5 字节。
 
 ```
-+------------------+------------------+
-| channel (4B)     | payload (N B)    |
-+------------------+------------------+
++--------+------------------+------------------+
+| kind   | channel (4B)     | payload (N B)    |
+| 1B     | big-endian u32   |                  |
++--------+------------------+------------------+
 ```
 
-- channel：`session.open` 结果中的 `channel`，大端 u32。
-- payload：PTY 原始字节。
-- 前端 → 引擎的输入目前统一走 `session.write`（UTF-8 文本）。
+- `kind = 1`（引擎 → 前端）：PTY 输出，payload 为远端原始字节（`Data` 与 `ExtendedData` 都按此转发）。
+- `kind = 2`（前端 → 引擎）：PTY 输入，等价于 `session.write`，用于避免粘贴/输入法大段文本时的 JSON 转义与体积开销。
+- `channel`：`session.open` 结果中的 `channel`。
+- 未知 kind 或长度不足 5 字节的帧直接丢弃。
+- 输入仍可用文本帧 `session.write`，两条路等价。
 
 ## 版本
 
