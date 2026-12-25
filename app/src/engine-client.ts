@@ -8,9 +8,10 @@ type Pending = {
 export type BinaryListener = (channel: number, data: Uint8Array) => void;
 export type EventListener = (evt: EngineEvent) => void;
 
-/** 二进制帧类型，与引擎侧 session.rs 保持一致 */
-export const FRAME_OUTPUT = 1;
-export const FRAME_INPUT = 2;
+/** 二进制帧类型，与引擎侧 session.rs 一致；0x04..0xFF 保留 */
+export const FRAME_STDIN = 0x01;
+export const FRAME_STDOUT = 0x02;
+export const FRAME_STDERR = 0x03;
 
 let nextId = 1;
 
@@ -54,12 +55,14 @@ export class EngineClient {
 
   private handle(data: unknown): void {
     if (data instanceof ArrayBuffer) {
-      // 帧头 5 字节：[u8 类型][u32 通道 BE]，类型 1 = PTY 输出
+      // 帧头 5 字节：[u8 类型][u32 通道 BE]；stdout 与 stderr 都送进终端
       if (data.byteLength < 5) return;
       const view = new DataView(data);
-      if (view.getUint8(0) !== FRAME_OUTPUT) return;
+      const kind = view.getUint8(0);
+      if (kind !== FRAME_STDOUT && kind !== FRAME_STDERR) return;
       const channel = view.getUint32(1, false);
       const payload = new Uint8Array(data, 5);
+      if (payload.byteLength === 0) return;
       this.binary.forEach((listener) => listener(channel, payload));
       return;
     }

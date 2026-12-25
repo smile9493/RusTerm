@@ -143,20 +143,18 @@
 
 ## 二进制帧
 
-方向：**双向**。帧头固定 5 字节。
+方向：**双向**。5 字节定长帧头，Big-Endian。
 
-```
-+--------+------------------+------------------+
-| kind   | channel (4B)     | payload (N B)    |
-| 1B     | big-endian u32   |                  |
-+--------+------------------+------------------+
-```
+| 偏移 | 长度 | 字段 | 类型 | 说明 |
+|---|---|---|---|---|
+| `0` | 1 B | `frame_type` | `u8` | `0x01` PTY_STDIN（TS→Rust）、`0x02` PTY_STDOUT（Rust→TS）、`0x03` PTY_STDERR（Rust→TS），`0x04..0xFF` 保留 |
+| `1..5` | 4 B | `channel_id` | `u32` (BE) | 引擎分配的通道 ID，从 `1` 开始递增，`0` 保留 |
+| `5..` | N B | `payload` | `[u8]` | 原始终端字节流（不做 UTF-8 校验；长度由 WS 帧边界决定，无需额外 length 字段） |
 
-- `kind = 1`（引擎 → 前端）：PTY 输出，payload 为远端原始字节（`Data` 与 `ExtendedData` 都按此转发）。
-- `kind = 2`（前端 → 引擎）：PTY 输入，等价于 `session.write`，用于避免粘贴/输入法大段文本时的 JSON 转义与体积开销。
-- `channel`：`session.open` 结果中的 `channel`。
-- 未知 kind 或长度不足 5 字节的帧直接丢弃。
-- 输入仍可用文本帧 `session.write`，两条路等价。
+- 帧总长度 `< 5` 视为协议错误：引擎记 warn 后丢弃该帧，不关闭连接。
+- 收到未定义的 `frame_type` 或空 `payload` 直接忽略。
+- 远端 `ExtendedData` 中 `ext == 1`（stderr）发 `0x03`，其余发 `0x02`。
+- 输入也可继续用文本帧 `session.write`，两条路等价。
 
 ## 版本
 

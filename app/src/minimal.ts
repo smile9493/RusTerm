@@ -1,6 +1,6 @@
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
-import { EngineClient, FRAME_INPUT } from "./engine-client";
+import { EngineClient, FRAME_STDIN } from "./engine-client";
 import "@xterm/xterm/css/xterm.css";
 import "./minimal.css";
 
@@ -62,13 +62,13 @@ async function connect(): Promise<void> {
   term.focus();
 }
 
-// 输入走二进制帧：[FRAME_INPUT][channel BE][utf8]
+// 输入走二进制帧：[FRAME_STDIN][channel BE][utf8]
 const encoder = new TextEncoder();
 term.onData((data) => {
   if (!client) return;
   const bytes = encoder.encode(data);
   const frame = new Uint8Array(5 + bytes.length);
-  frame[0] = FRAME_INPUT;
+  frame[0] = FRAME_STDIN;
   new DataView(frame.buffer).setUint32(1, channel, false);
   frame.set(bytes, 5);
   client.sendBinary(frame);

@@ -15,9 +15,10 @@ use crate::protocol;
 pub type Sessions = Arc<Mutex<HashMap<String, SessionHandle>>>;
 pub type HostKeyWaiters = Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>;
 
-/// 二进制帧类型（帧头第 1 字节）
-pub const FRAME_OUTPUT: u8 = 1;
-pub const FRAME_INPUT: u8 = 2;
+/// 二进制帧类型（帧头第 1 字节），0x04..0xFF 保留
+pub const FRAME_STDIN: u8 = 0x01;
+pub const FRAME_STDOUT: u8 = 0x02;
+pub const FRAME_STDERR: u8 = 0x03;
 
 pub struct SessionHandle {
     pub channel: u32,
@@ -280,9 +281,13 @@ async fn session_task(
                 }
             },
             msg = channel.wait() => match msg {
-                Some(ChannelMsg::Data { data })
-                | Some(ChannelMsg::ExtendedData { data, .. }) => {
-                    send_binary(&out_tx, channel_num, &data);
+                Some(ChannelMsg::Data { data }) => {
+                    send_binary(&out_tx, channel_num, FRAME_STDOUT, &data);
+                }
+                Some(ChannelMsg::ExtendedData { data, ext }) => {
+                    // SSH 里 ext=1 表示 stderr，其余按 stdout 处理
+                    let kind = if ext == 1 { FRAME_STDERR } else { FRAME_STDOUT };
+                    send_binary(&out_tx, channel_num, kind, &data);
                 }
                 Some(ChannelMsg::ExitStatus { exit_status }) => {
                     exit_code = Some(exit_status);
@@ -300,10 +305,13 @@ async fn session_task(
     ));
 }
 
-/// 帧格式：`[u8 kind][u32 channel BE][payload]`，共 5 字节帧头
-fn send_binary(out_tx: &mpsc::UnboundedSender<Message>, channel: u32, data: &[u8]) {
+/// 帧格式：`[u8 frame_type][u32 channel_id BE][payload]`，共 5 字节帧头
+fn send_binary(out_tx: &mpsc::UnboundedSender<Message>, channel: u32, kind: u8, data: &[u8]) {
+    if data.is_empty() {
+        return;
+    }
     let mut frame = Vec::with_capacity(5 + data.len());
-    frame.push(FRAME_OUTPUT);
+    frame.push(kind);
     frame.extend_from_slice(&channel.to_be_bytes());
     frame.extend_from_slice(data);
     let _ = out_tx.send(Message::Binary(frame.into()));

@@ -95,19 +95,27 @@ pub async fn handle_connection(stream: TcpStream, token: Arc<String>) -> anyhow:
         match msg {
             Message::Text(text) => dispatch(&state, text.as_str()).await,
             Message::Binary(bytes) => {
-                // 前端可用二进制帧送 PTY 输入：[2][channel BE][数据]
-                if bytes.len() < 5 || bytes[0] != session::FRAME_INPUT {
+                // 前端 PTY 输入帧：[0x01][channel BE][数据]
+                if bytes.len() < 5 {
+                    tracing::warn!("binary frame shorter than 5-byte header, dropped");
+                    continue;
+                }
+                if bytes[0] != session::FRAME_STDIN {
                     continue;
                 }
                 let header: [u8; 4] = match bytes[1..5].try_into() {
                     Ok(header) => header,
                     Err(_) => continue,
                 };
+                let payload = &bytes[5..];
+                if payload.is_empty() {
+                    continue;
+                }
                 let channel = u32::from_be_bytes(header);
-                let payload = bytes[5..].to_vec();
+                let data = payload.to_vec();
                 let sessions = state.sessions.lock().await;
                 if let Some(handle) = sessions.values().find(|h| h.channel == channel) {
-                    let _ = handle.cmd_tx.send(SessionCmd::Data(payload));
+                    let _ = handle.cmd_tx.send(SessionCmd::Data(data));
                 }
             }
             Message::Close(_) => break,
