@@ -28,3 +28,7 @@ Thumbs.db
 
 # temp
 .tmp/
+
+# python tests
+__pycache__/
+*.pyc
