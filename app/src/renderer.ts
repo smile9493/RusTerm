@@ -1,6 +1,17 @@
 import { EngineClient, type EngineEvent, type OpenSessionParams, type OpenSessionResult } from "./engine-client";
 import { SessionView } from "./session-view";
-import type { AuthKind, BridgeApi, ConnectionProfile } from "./shared";
+import {
+  emptyWorkspace,
+  layoutPaneKeys,
+  paneLayout,
+  sanitizeProfile,
+  sanitizeWorkspace,
+  type AuthKind,
+  type BridgeApi,
+  type ConnectionProfile,
+  type WorkspaceState,
+  type WorkspaceTab,
+} from "./shared";
 import "./styles.css";
 
 declare global {
@@ -55,6 +66,11 @@ let latestEnginePort: number | null = null;
 let boundPort: number | null = null;
 let engineWork: Promise<void> = Promise.resolve();
 let silentAuth = false;
+let persistEnabled = false;
+let persistTimer: number | null = null;
+let workspaceRestored = false;
+let workspaceRestoring = false;
+let pendingWorkspace: WorkspaceState | null = null;
 
 function setEngineStatus(text: string): void {
   statusEngineEl.textContent = text;
@@ -213,6 +229,7 @@ async function healEngine(port: number): Promise<void> {
   if (restarting) setEngineStatus("引擎已重启，正在重新连接…");
   try {
     await connectEngine(port);
+    await maybeRestoreWorkspace();
     if (!restarting) return;
     for (const id of resumeIds) {
       const view = sessions.get(id);
@@ -643,6 +660,7 @@ async function startSession(profile: ConnectionProfile, secret: string): Promise
   renderTabs();
   emptyEl.hidden = true;
   setSessionStatus(`正在连接 ${targetLabel(profile)} ...`);
+  schedulePersist();
   await openOnView(view, secret, false);
 }
 
@@ -654,9 +672,12 @@ function activate(id: string): void {
   if (view.state === "open") {
     setSessionStatus(targetLabel(view.profile));
     view.focus();
+  } else if (view.state === "closed") {
+    setSessionStatus(`${view.profile.name || view.profile.host} 已断开，请点击重新连接`);
   }
   renderTabs();
   refreshSizeStatus();
+  schedulePersist();
 }
 
 function renderTabs(): void {
@@ -735,6 +756,7 @@ async function closeSession(id: string, notifyEngine = true): Promise<void> {
   } else {
     renderTabs();
   }
+  schedulePersist();
 }
 
 function hideTermMenu(): void {
@@ -836,6 +858,153 @@ window.addEventListener("resize", () => {
   refreshSizeStatus();
 });
 
+function isSavedProfile(profile: ConnectionProfile): boolean {
+  return savedProfiles.some((item) => item.name === profile.name);
+}
+
+function snapshotWorkspace(): WorkspaceState {
+  const tabs: WorkspaceTab[] = [];
+  for (const view of sessions.values()) {
+    const profile = sanitizeProfile(view.profile);
+    if (!profile) continue;
+    tabs.push({
+      profile,
+      layout: paneLayout(view.id),
+      activePaneKey: view.id,
+    });
+  }
+  const ids = [...sessions.keys()];
+  const activeTabIndex = Math.max(0, ids.indexOf(activeId ?? ""));
+  return {
+    version: emptyWorkspace().version,
+    activeTabIndex: ids.length ? activeTabIndex : 0,
+    tabs,
+  };
+}
+
+function schedulePersist(): void {
+  if (!persistEnabled || !api) return;
+  if (persistTimer !== null) window.clearTimeout(persistTimer);
+  persistTimer = window.setTimeout(() => {
+    persistTimer = null;
+    void persistWorkspace();
+  }, 400);
+}
+
+async function persistWorkspace(): Promise<void> {
+  if (!persistEnabled || !api) return;
+  await api.saveWorkspace(snapshotWorkspace());
+}
+
+async function flushWorkspace(): Promise<void> {
+  if (persistTimer !== null) {
+    window.clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  await persistWorkspace();
+}
+
+function createRestoredView(profile: ConnectionProfile, clientForView: EngineClient): SessionView {
+  const id = `s${++seq}`;
+  const view = new SessionView(id, profile, clientForView, hostEl);
+  view.onRetry = () => void reconnect(view);
+  view.onCloseRequest = () => void closeSession(id);
+  sessions.set(id, view);
+  return view;
+}
+
+async function restorePane(profile: ConnectionProfile, clientForView: EngineClient): Promise<void> {
+  const view = createRestoredView(profile, clientForView);
+  const saved = isSavedProfile(profile);
+  if (saved) {
+    const secret = api ? ((await api.revealSecret(profile.name)) ?? "") : "";
+    rememberSecret(view.id, secret);
+    if (profile.authKind === "password" && !secret) {
+      view.markRestoredDisconnected();
+      return;
+    }
+    resumeAfterHeal.add(view.id);
+    await openOnView(view, secret, false);
+    return;
+  }
+  if (profile.authKind === "password") {
+    rememberSecret(view.id, "");
+    view.markRestoredDisconnected();
+    return;
+  }
+  rememberSecret(view.id, "");
+  resumeAfterHeal.add(view.id);
+  await openOnView(view, "", false);
+}
+
+async function rebuildFromWorkspace(workspace: WorkspaceState): Promise<void> {
+  if (!workspace.tabs.length) return;
+  let engine: EngineClient;
+  try {
+    engine = await ensureClient();
+  } catch (err) {
+    setEngineStatus(String(err));
+    return;
+  }
+
+  emptyEl.hidden = true;
+  const restoredIds: string[] = [];
+  for (const tab of workspace.tabs) {
+    const profile = sanitizeProfile(tab.profile);
+    if (!profile) continue;
+    const paneKeys = layoutPaneKeys(tab.layout);
+    const panes = paneKeys.length ? paneKeys : [tab.activePaneKey];
+    // 当前界面仍是一标签一窗格：按布局中的窗格逐个恢复；多余窗格会成为独立标签，直到分屏落地。
+    for (const _paneKey of panes) {
+      const before = sessions.size;
+      await restorePane(profile, engine);
+      const created = [...sessions.keys()].at(-1);
+      if (created && sessions.size > before) restoredIds.push(created);
+    }
+  }
+
+  if (!restoredIds.length) {
+    emptyEl.hidden = sessions.size === 0;
+    return;
+  }
+  const index = Math.min(Math.max(workspace.activeTabIndex, 0), restoredIds.length - 1);
+  activate(restoredIds[index] ?? restoredIds[0]!);
+}
+
+async function maybeRestoreWorkspace(): Promise<void> {
+  if (workspaceRestored || workspaceRestoring || !api) return;
+  workspaceRestoring = true;
+  try {
+    await refreshSaved();
+    const workspace = pendingWorkspace ?? sanitizeWorkspace(await api.getWorkspace());
+    pendingWorkspace = workspace;
+    if (!workspace.tabs.length) {
+      workspaceRestored = true;
+      persistEnabled = true;
+      pendingWorkspace = null;
+      return;
+    }
+    if (!client?.connected) return;
+    await rebuildFromWorkspace(workspace);
+    workspaceRestored = true;
+    persistEnabled = true;
+    pendingWorkspace = null;
+    schedulePersist();
+  } finally {
+    workspaceRestoring = false;
+  }
+}
+
+(window as unknown as { rusTermFlushWorkspace?: () => Promise<void> }).rusTermFlushWorkspace = flushWorkspace;
+
+window.addEventListener("pagehide", () => {
+  void flushWorkspace();
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") void flushWorkspace();
+});
+
 void (async () => {
   setEngineStatus("等待引擎启动 ...");
   api = window.rusTerm ?? null;
@@ -846,4 +1015,5 @@ void (async () => {
     setEngineStatus(String(err));
   }
   await refreshSaved();
+  await maybeRestoreWorkspace();
 })();

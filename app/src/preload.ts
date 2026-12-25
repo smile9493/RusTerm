@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from "electron";
-import type { BridgeApi, ConnectionProfile } from "./shared";
+import type { BridgeApi, ConnectionProfile, WorkspaceState } from "./shared";
 
 const api: BridgeApi = {
   getEnginePort: () => ipcRenderer.invoke("engine:get-port"),
@@ -12,6 +12,8 @@ const api: BridgeApi = {
     ipcRenderer.invoke("vault:save", { profile, secret }),
   revealSecret: (name: string) => ipcRenderer.invoke("vault:reveal", name),
   deleteConnection: (name: string) => ipcRenderer.invoke("vault:delete", name),
+  getWorkspace: () => ipcRenderer.invoke("workspace:get"),
+  saveWorkspace: (state: WorkspaceState) => ipcRenderer.invoke("workspace:save", state),
 };
 
 contextBridge.exposeInMainWorld("rusTerm", api);
