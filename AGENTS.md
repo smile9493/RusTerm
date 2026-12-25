@@ -74,6 +74,6 @@ scp -i ~/.ssh/rterm_1panel root@192.168.2.227:/root/work/RusTerm/engine/target/x
 - 界面已按 Argus 应用风格重做：侧栏连接列表、标签指示条、空状态、对话框与状态栏；浅色 / 深色跟随系统。细则见 `docs/STYLE.md`
 - 已修：补上 xterm.css，辅助输入框不再露在左上角；连接首行不再出现 `zzzz` 残影
 - 本机无 Windows 引擎时，可用 `scripts/remote-engine.sh` + `RUS_TERM_ENGINE_PORT` 附加构建机引擎
-- 引擎 WebSocket 启动 token 鉴权尚未做，仍按用户此前决定往后放
+- 引擎 WS 鉴权已做：主进程注入 `RUS_TERM_AUTH_TOKEN`，WS 握手需带 `?token=`，不符返回 401；引擎监听 stdin EOF 自动退出
 - 主机密钥持久化已做：接受（`hostkey.respond` 的 `remember` 默认 `true`）会写回 `~/.ssh/known_hosts`；`scripts/test-engine.sh` 可在构建机一键编译并跑 `tests/e2e/`（known_hosts 与 Phase 1 回归）
 - 下一步 Phase 3：体验增强（主题切换控件、搜索、分屏、会话恢复）。浅色 / 深色目前只跟随系统，没有应用内开关
