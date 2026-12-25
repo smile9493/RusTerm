@@ -128,7 +128,9 @@ export type OpenSessionParams = {
   host: string;
   port: number;
   username: string;
-  auth: { type: "password"; password: string } | { type: "key"; privateKeyPath: string; passphrase?: string };
+  auth:
+    | { type: "password"; password: string }
+    | { type: "key"; privateKeyPath: string; passphrase?: string };
   cols: number;
   rows: number;
 };

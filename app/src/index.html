@@ -10,27 +10,46 @@
     <link rel="stylesheet" href="../dist/renderer.css" />
   </head>
   <body>
-    <div id="tabs"></div>
+    <header id="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-name">RusTerm</span>
+      </div>
+      <div id="tabs" role="tablist"></div>
+      <button type="button" class="icon-btn" id="tab-add" title="新建连接 (Ctrl+T)">+</button>
+    </header>
 
-    <div id="terminal-host">
-      <div id="empty">
-        <div>没有活动会话</div>
-        <button id="empty-new">+ 新建连接</button>
+    <div id="workspace">
+      <aside id="sidebar">
+        <div class="sidebar-head">
+          <span>连接</span>
+          <button type="button" class="text-btn" id="sidebar-new">新建</button>
+        </div>
+        <input id="sidebar-filter" type="search" placeholder="筛选连接" autocomplete="off" />
+        <div id="conn-list"></div>
+      </aside>
+
+      <div id="terminal-host">
+        <div id="empty">
+          <div class="empty-mark" aria-hidden="true"></div>
+          <h1>还没有打开的会话</h1>
+          <p>从左侧选择已保存的连接，或新建一条 SSH 会话。</p>
+          <button type="button" class="primary-btn" id="empty-new">新建连接</button>
+        </div>
       </div>
     </div>
 
-    <div id="status">starting ...</div>
+    <footer id="status">
+      <span id="status-engine">正在启动引擎 ...</span>
+      <span id="status-session"></span>
+      <span id="status-size"></span>
+    </footer>
 
     <dialog id="connect-dialog">
       <form id="connect-form">
-        <h3>新建 SSH 连接</h3>
-
-        <div class="field">
-          <label for="f-saved">已保存的连接</label>
-          <select id="f-saved"></select>
-        </div>
-        <div class="dialog-actions" style="justify-content: flex-end; margin-bottom: 12px">
-          <button type="button" id="f-delete">删除所选</button>
+        <div class="dialog-head">
+          <h3>新建 SSH 连接</h3>
+          <p>填写主机信息后即可连接。勾选保存后，口令会用系统加密存储。</p>
         </div>
 
         <div class="row">
@@ -38,41 +57,50 @@
             <label for="f-name">名称</label>
             <input id="f-name" placeholder="我的服务器" />
           </div>
-          <div class="field">
+          <div class="field field-port">
             <label for="f-port">端口</label>
-            <input id="f-port" type="number" value="22" />
+            <input id="f-port" type="number" value="22" min="1" max="65535" />
           </div>
         </div>
 
         <div class="field">
           <label for="f-host">主机</label>
-          <input id="f-host" placeholder="192.168.2.227" />
+          <input id="f-host" placeholder="192.168.2.10" autocomplete="off" />
         </div>
 
         <div class="field">
           <label for="f-username">用户名</label>
-          <input id="f-username" placeholder="root" />
+          <input id="f-username" placeholder="root" autocomplete="username" />
         </div>
 
         <div class="field">
-          <label for="f-auth-kind">认证方式</label>
-          <select id="f-auth-kind">
-            <option value="password">密码</option>
-            <option value="key">私钥文件</option>
-          </select>
+          <span class="field-label">认证方式</span>
+          <div class="seg" id="f-auth-kind" role="radiogroup" aria-label="认证方式">
+            <button type="button" data-value="password" class="active">密码</button>
+            <button type="button" data-value="key">私钥</button>
+          </div>
         </div>
 
-        <div class="field">
-          <label id="f-secret-label" for="f-secret">密码 / 口令</label>
+        <div class="field" id="auth-password">
+          <label for="f-secret">密码</label>
           <input id="f-secret" type="password" autocomplete="off" />
-          <label id="f-key-label" for="f-key-path" hidden>私钥路径</label>
-          <input id="f-key-path" hidden placeholder="C:\Users\me\.ssh\id_ed25519" />
         </div>
 
-        <div class="checkbox">
-          <input id="f-save" type="checkbox" />
-          <label for="f-save">保存连接（凭据用系统加密存储）</label>
+        <div id="auth-key" hidden>
+          <div class="field">
+            <label for="f-key-path">私钥路径</label>
+            <input id="f-key-path" placeholder="C:\Users\me\.ssh\id_ed25519" autocomplete="off" />
+          </div>
+          <div class="field">
+            <label for="f-passphrase">私钥口令（可选）</label>
+            <input id="f-passphrase" type="password" autocomplete="off" />
+          </div>
         </div>
+
+        <label class="checkbox">
+          <input id="f-save" type="checkbox" />
+          <span>保存连接（凭据用系统加密存储）</span>
+        </label>
 
         <div class="hint" id="f-hint"></div>
 
@@ -84,16 +112,34 @@
     </dialog>
 
     <dialog id="hostkey-dialog">
-      <h3 id="hk-title">确认主机密钥</h3>
-      <span id="hk-changed" hidden
-        >该主机的密钥与已记录的不一致，可能存在中间人风险。请核对后再决定是否接受。</span
-      >
+      <div class="dialog-head">
+        <h3 id="hk-title">确认主机密钥</h3>
+        <p id="hk-lead">这台主机第一次连接。请核对指纹后再接受。</p>
+      </div>
+      <div id="hk-changed" hidden>
+        该主机的密钥与已记录的不一致，可能存在中间人风险。请核对后再决定是否接受。
+      </div>
+      <dl class="hk-meta">
+        <div>
+          <dt>主机</dt>
+          <dd id="hk-host"></dd>
+        </div>
+        <div>
+          <dt>算法</dt>
+          <dd id="hk-alg"></dd>
+        </div>
+      </dl>
       <pre id="hk-detail"></pre>
       <div class="dialog-actions">
         <button type="button" id="hk-reject">拒绝</button>
         <button type="button" class="primary" id="hk-accept">接受并连接</button>
       </div>
     </dialog>
+
+    <div id="term-menu" hidden>
+      <button type="button" data-action="copy">复制</button>
+      <button type="button" data-action="paste">粘贴</button>
+    </div>
 
     <script src="../dist/renderer.js"></script>
   </body>
