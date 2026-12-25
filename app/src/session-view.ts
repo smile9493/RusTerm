@@ -1,75 +1,26 @@
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
+import { SearchAddon } from "@xterm/addon-search";
 import "@xterm/xterm/css/xterm.css";
 import type { EngineClient } from "./engine-client";
-import type { ConnectionProfile } from "./shared";
+import type { AppSettings, ConnectionProfile } from "./shared";
+import { resolveThemeMode, termPalette } from "./theme";
 
 export type SessionState = "connecting" | "open" | "closed";
 
-const TERM_THEME_LIGHT = {
-  background: "#f3f3f3",
-  foreground: "#1b1c22",
-  cursor: "#0067c0",
-  cursorAccent: "#f3f3f3",
-  selectionBackground: "#c5ddf2",
-  black: "#1b1c22",
-  red: "#c42b1c",
-  green: "#1f9d55",
-  yellow: "#c27a00",
-  blue: "#0067c0",
-  magenta: "#6a52ec",
-  cyan: "#0a8bbd",
-  white: "#5b5f6d",
-  brightBlack: "#8e92a0",
-  brightRed: "#d4655a",
-  brightGreen: "#3d9140",
-  brightYellow: "#a36b00",
-  brightBlue: "#1975c5",
-  brightMagenta: "#7b68ee",
-  brightCyan: "#0a8bbd",
-  brightWhite: "#1b1c22",
-};
-
-const TERM_THEME_DARK = {
-  background: "#202020",
-  foreground: "#f1f2f6",
-  cursor: "#4cc2ff",
-  cursorAccent: "#202020",
-  selectionBackground: "#1d4a66",
-  black: "#2b2b2b",
-  red: "#ff6a5c",
-  green: "#4fd18b",
-  yellow: "#f4b446",
-  blue: "#4cc2ff",
-  magenta: "#9b8cff",
-  cyan: "#46cff4",
-  white: "#a9adbb",
-  brightBlack: "#6f7384",
-  brightRed: "#ff8b80",
-  brightGreen: "#93dd8f",
-  brightYellow: "#f4b446",
-  brightBlue: "#6ccdff",
-  brightMagenta: "#b3a6ff",
-  brightCyan: "#46cff4",
-  brightWhite: "#f1f2f6",
-};
-
-function currentTermTheme() {
-  return window.matchMedia("(prefers-color-scheme: dark)").matches ? TERM_THEME_DARK : TERM_THEME_LIGHT;
-}
-
-/** 一个标签页对应的终端会话 */
+/** 一个终端会话视图，可被放进标签页或分屏格子 */
 export class SessionView {
   readonly el: HTMLDivElement;
   private term: Terminal;
+  private search: SearchAddon;
   private fit = new FitAddon();
   private channel: number | null = null;
   private detachBinary: (() => void) | null = null;
   private observer: ResizeObserver | null = null;
-  private themeMedia = window.matchMedia("(prefers-color-scheme: dark)");
-  private onThemeChange = (): void => {
-    this.term.options.theme = currentTermTheme();
-  };
+  private searchBar!: HTMLDivElement;
+  private searchInput!: HTMLInputElement;
+  private searchCount!: HTMLSpanElement;
+  private settings: AppSettings;
   private mask: HTMLDivElement;
   private maskText: HTMLParagraphElement;
   private retryBtn: HTMLButtonElement;
@@ -77,28 +28,52 @@ export class SessionView {
   exitCode: number | null = null;
   onRetry: (() => void) | null = null;
   onCloseRequest: (() => void) | null = null;
+  /** 分屏格获得焦点时回调（用于高亮当前格子） */
+  onActivate: (() => void) | null = null;
+  /** 自定义关闭文案 */
+  customCloseNotice = true;
 
   constructor(
     readonly id: string,
     public profile: ConnectionProfile,
     private client: EngineClient,
     container: HTMLElement,
+    settings: AppSettings,
   ) {
+    this.settings = { ...settings };
     this.el = document.createElement("div");
     this.el.className = "term-wrap";
+    this.el.dataset.sessionViewId = id;
     container.appendChild(this.el);
 
     this.term = new Terminal({
       cursorBlink: true,
-      fontSize: 13,
-      fontFamily: "Cascadia Mono, Cascadia Code, Consolas, monospace",
-      theme: currentTermTheme(),
+      fontSize: settings.fontSize,
+      fontFamily: settings.fontFamily,
+      theme: termPalette(resolveThemeMode(settings.themeMode), settings.themeName),
       scrollback: 5000,
       allowProposedApi: false,
     });
     this.term.loadAddon(this.fit);
+    this.search = new SearchAddon();
+    this.term.loadAddon(this.search);
     // 必须在可见容器里 open，否则 xterm 量到 0 尺寸会渲染出错行
     this.term.open(this.el);
+
+    this.term.attachCustomKeyEventHandler((ev) => {
+      if (ev.ctrlKey && !ev.shiftKey && ev.key.toLowerCase() === "f") {
+        ev.preventDefault();
+        this.showSearch();
+        return false;
+      }
+      if (ev.key === "Escape" && !this.searchBar.hidden) {
+        this.hideSearch();
+        return false;
+      }
+      return true;
+    });
+
+    this.buildSearchBar();
 
     this.mask = document.createElement("div");
     this.mask.className = "session-mask";
@@ -125,15 +100,93 @@ export class SessionView {
 
     this.el.hidden = true;
 
-    this.term.onData((data) => this.client.notify("session.write", { id: this.id, data }));
-    this.term.onResize(({ cols, rows }) =>
-      this.client.notify("session.resize", { id: this.id, cols, rows }),
-    );
+    this.term.onData((data) => {
+      if (this.state === "open") this.client.notify("session.write", { id: this.id, data });
+    });
+    this.term.onResize(({ cols, rows }) => {
+      if (this.state === "open") this.client.notify("session.resize", { id: this.id, cols, rows });
+    });
+    this.el.addEventListener("mousedown", () => this.onActivate?.());
 
     this.observer = new ResizeObserver(() => this.fitNow());
     this.observer.observe(this.el);
-    this.themeMedia.addEventListener("change", this.onThemeChange);
     void document.fonts.ready.then(() => this.fitNow());
+  }
+
+  private buildSearchBar(): void {
+    this.searchBar = document.createElement("div");
+    this.searchBar.className = "term-search";
+    this.searchBar.hidden = true;
+
+    this.searchInput = document.createElement("input");
+    this.searchInput.type = "search";
+    this.searchInput.placeholder = "在终端中查找 (Enter 下一个, Shift+Enter 上一个)";
+    this.searchCount = document.createElement("span");
+    this.searchCount.className = "term-search-count";
+
+    const prev = document.createElement("button");
+    prev.type = "button";
+    prev.textContent = "↑";
+    prev.title = "上一个";
+    prev.onclick = () => this.search.findPrevious(this.searchInput.value);
+
+    const next = document.createElement("button");
+    next.type = "button";
+    next.textContent = "↓";
+    next.title = "下一个";
+    next.onclick = () => this.search.findNext(this.searchInput.value);
+
+    const close = document.createElement("button");
+    close.type = "button";
+    close.textContent = "×";
+    close.title = "关闭搜索 (Esc)";
+    close.onclick = () => this.hideSearch();
+
+    this.searchInput.addEventListener("input", () => {
+      if (!this.searchInput.value) {
+        this.search.clearDecorations();
+        this.searchCount.textContent = "";
+      } else {
+        this.search.findNext(this.searchInput.value, { incremental: true });
+      }
+    });
+    this.searchInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        if (ev.shiftKey) this.search.findPrevious(this.searchInput.value);
+        else this.search.findNext(this.searchInput.value);
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        this.hideSearch();
+      }
+    });
+    this.search.onDidChangeResults((res) => {
+      this.searchCount.textContent =
+        res.resultCount > 0 || res.resultIndex >= 0 ? `${res.resultIndex + 1}/${res.resultCount}` : "0/0";
+    });
+
+    this.searchBar.append(this.searchInput, this.searchCount, prev, next, close);
+    this.el.appendChild(this.searchBar);
+  }
+
+  showSearch(): void {
+    this.searchBar.hidden = false;
+    this.searchInput.focus();
+    this.searchInput.select();
+  }
+
+  hideSearch(): void {
+    this.searchBar.hidden = true;
+    this.search.clearDecorations();
+    this.term.focus();
+  }
+
+  applySettings(settings: AppSettings): void {
+    this.settings = { ...settings };
+    this.term.options.theme = termPalette(resolveThemeMode(settings.themeMode), settings.themeName);
+    this.term.options.fontFamily = settings.fontFamily;
+    this.term.options.fontSize = settings.fontSize;
+    this.fitNow();
   }
 
   fitNow(): void {
@@ -149,6 +202,12 @@ export class SessionView {
     return { cols: this.term.cols, rows: this.term.rows };
   }
 
+  sendCommand(text: string): void {
+    if (this.state !== "open") return;
+    this.client.notify("session.write", { id: this.id, data: text });
+    this.focus();
+  }
+
   notice(text: string): void {
     this.term.write(`\r\n\x1b[90m${text}\x1b[0m\r\n`);
   }
@@ -157,6 +216,7 @@ export class SessionView {
     this.channel = channel;
     this.state = "open";
     this.mask.hidden = true;
+    this.detachBinary?.();
     this.detachBinary = this.client.onBinary((chan, data) => {
       if (chan === this.channel) this.term.write(data);
     });
@@ -172,11 +232,12 @@ export class SessionView {
   }
 
   markClosed(code: number | null): void {
+    if (this.state === "closed") return;
     this.state = "closed";
     this.exitCode = code;
     this.detachBinary?.();
     this.detachBinary = null;
-    this.term.write("\r\n\x1b[90m[会话已结束]\x1b[0m\r\n");
+    if (this.customCloseNotice) this.term.write("\r\n\x1b[90m[会话已结束]\x1b[0m\r\n");
     const suffix = code === null ? "" : `，退出码 ${code}`;
     this.showMask(`会话已结束${suffix}`, true);
   }
@@ -216,7 +277,6 @@ export class SessionView {
   dispose(): void {
     this.detachBinary?.();
     this.observer?.disconnect();
-    this.themeMedia.removeEventListener("change", this.onThemeChange);
     this.term.dispose();
     this.el.remove();
   }

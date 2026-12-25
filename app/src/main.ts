@@ -1,12 +1,21 @@
-import { app, BrowserWindow, ipcMain, Menu, nativeTheme, safeStorage } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, safeStorage, shell } from "electron";
 import { randomBytes } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import path from "node:path";
-import type { ConnectionProfile } from "./shared";
+import type { AppSettings, ConnectionProfile, Snippet } from "./shared";
 
-type StoredProfile = ConnectionProfile & { secretEnc?: string };
+type StoredProfile = ConnectionProfile & { secretEnc?: string; passphraseEnc?: string };
+
+const DEFAULT_SETTINGS: AppSettings = {
+  themeMode: "system",
+  themeName: "argus",
+  fontFamily: '"Cascadia Mono", "Cascadia Code", Consolas, monospace',
+  fontSize: 13,
+  statsEnabled: true,
+  statsIntervalSec: 5,
+};
 
 let mainWindow: BrowserWindow | null = null;
 let engine: ChildProcess | null = null;
@@ -130,8 +139,10 @@ function registerVaultIpc(): void {
       if (!profile.name?.trim() || !profile.host?.trim()) {
         return { ok: false, error: "名称和主机不能为空" };
       }
+      const old = readVault().find((item) => item.name === profile.name);
       const list = readVault().filter((item) => item.name !== profile.name);
       const stored: StoredProfile = { ...profile };
+      if (old?.passphraseEnc) stored.passphraseEnc = old.passphraseEnc;
       let storedSecret = false;
       if (secret) {
         const enc = encryptSecret(secret);
@@ -155,6 +166,126 @@ function registerVaultIpc(): void {
     writeVault(readVault().filter((item) => item.name !== name));
     return { ok: true };
   });
+
+  ipcMain.handle("vault:save-passphrase", (_event, name: string, passphrase: string | null) => {
+    const list = readVault();
+    const item = list.find((p) => p.name === name);
+    if (!item) return { ok: false };
+    delete item.passphraseEnc;
+    if (passphrase) {
+      const enc = encryptSecret(passphrase);
+      if (enc) item.passphraseEnc = enc;
+    }
+    writeVault(list);
+    return { ok: true };
+  });
+
+  ipcMain.handle("vault:reveal-passphrase", (_event, name: string): string | null => {
+    const item = readVault().find((p) => p.name === name);
+    return item?.passphraseEnc ? decryptSecret(item.passphraseEnc) : null;
+  });
+
+  const settingsFile = () => path.join(app.getPath("userData"), "settings.json");
+  ipcMain.handle("settings:get", (): AppSettings => {
+    try {
+      const raw = JSON.parse(readFileSync(settingsFile(), "utf8")) as Partial<AppSettings>;
+      return {
+        themeMode: raw.themeMode === "light" || raw.themeMode === "dark" ? raw.themeMode : "system",
+        themeName: raw.themeName === "onedark" || raw.themeName === "solarized" ? raw.themeName : "argus",
+        fontFamily: typeof raw.fontFamily === "string" && raw.fontFamily.trim() ? raw.fontFamily : DEFAULT_SETTINGS.fontFamily,
+        fontSize: typeof raw.fontSize === "number" ? Math.min(24, Math.max(10, raw.fontSize)) : DEFAULT_SETTINGS.fontSize,
+        statsEnabled: raw.statsEnabled !== false,
+        statsIntervalSec: typeof raw.statsIntervalSec === "number" ? Math.min(60, Math.max(2, raw.statsIntervalSec)) : 5,
+      };
+    } catch {
+      return { ...DEFAULT_SETTINGS };
+    }
+  });
+  ipcMain.handle("settings:save", (_event, next: AppSettings): AppSettings => {
+    const clean: AppSettings = {
+      themeMode: next.themeMode === "light" || next.themeMode === "dark" ? next.themeMode : "system",
+      themeName: next.themeName === "onedark" || next.themeName === "solarized" ? next.themeName : "argus",
+      fontFamily: String(next.fontFamily || DEFAULT_SETTINGS.fontFamily),
+      fontSize: Math.min(24, Math.max(10, Number(next.fontSize) || 13)),
+      statsEnabled: Boolean(next.statsEnabled),
+      statsIntervalSec: Math.min(60, Math.max(2, Number(next.statsIntervalSec) || 5)),
+    };
+    mkdirSync(path.dirname(settingsFile()), { recursive: true });
+    writeFileSync(settingsFile(), JSON.stringify(clean, null, 2), "utf8");
+    nativeTheme.themeSource = clean.themeMode;
+    mainWindow?.setBackgroundColor(nativeTheme.shouldUseDarkColors ? "#202020" : "#f3f3f3");
+    return clean;
+  });
+
+  const snippetsFile = () => path.join(app.getPath("userData"), "snippets.json");
+  const readSnippets = (): Snippet[] => {
+    try {
+      const parsed = JSON.parse(readFileSync(snippetsFile(), "utf8")) as unknown;
+      if (!Array.isArray(parsed)) return defaultSnippets();
+      return parsed.filter((s): s is Snippet => Boolean(s && typeof s.id === "string" && typeof s.command === "string"));
+    } catch {
+      return defaultSnippets();
+    }
+  };
+  const writeSnippets = (list: Snippet[]): void => {
+    mkdirSync(path.dirname(snippetsFile()), { recursive: true });
+    writeFileSync(snippetsFile(), JSON.stringify(list, null, 2), "utf8");
+  };
+  ipcMain.handle("snippets:list", (): Snippet[] => readSnippets());
+  ipcMain.handle("snippets:save", (_event, snippet: Snippet): Snippet[] => {
+    const list = readSnippets().filter((s) => s.id !== snippet.id);
+    list.push({ ...snippet, id: snippet.id || `snip-${Date.now()}` });
+    writeSnippets(list);
+    return list;
+  });
+  ipcMain.handle("snippets:delete", (_event, id: string): Snippet[] => {
+    const list = readSnippets().filter((s) => s.id !== id);
+    writeSnippets(list);
+    return list;
+  });
+
+  ipcMain.handle("dialog:pick-files", async (): Promise<string[]> => {
+    if (process.env.RUS_TERM_E2E_PICK_FILES) return process.env.RUS_TERM_E2E_PICK_FILES.split(path.delimiter);
+    if (!mainWindow) return [];
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: "选择要上传的文件",
+      properties: ["openFile", "multiSelections"],
+    });
+    return res.canceled ? [] : res.filePaths;
+  });
+
+  ipcMain.handle("dialog:pick-save", async (_event, defaultName?: string): Promise<string | null> => {
+    if (process.env.RUS_TERM_E2E_SAVE_DIR) return path.join(process.env.RUS_TERM_E2E_SAVE_DIR, defaultName || "download.bin");
+    if (!mainWindow) return null;
+    const res = await dialog.showSaveDialog(mainWindow, {
+      title: "保存到本地",
+      defaultPath: defaultName || undefined,
+    });
+    return res.canceled || !res.filePath ? null : res.filePath;
+  });
+
+  ipcMain.handle("dialog:pick-key", async (): Promise<string | null> => {
+    if (!mainWindow) return null;
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: "选择私钥文件",
+      defaultPath: app.getPath("home"),
+      properties: ["openFile"],
+    });
+    return res.canceled || !res.filePaths[0] ? null : res.filePaths[0];
+  });
+
+  ipcMain.handle("shell:open-path", async (_event, p: string) => {
+    if (p && typeof p === "string") await shell.openPath(p);
+  });
+}
+
+function defaultSnippets(): Snippet[] {
+  return [
+    { id: "snip-sys", name: "系统负载与内存", command: "uptime && free -h" },
+    { id: "snip-disk", name: "磁盘占用概览", command: "df -hT" },
+    { id: "snip-top", name: "查看最耗内存进程", command: "ps aux --sort=-%mem | head -n 10" },
+    { id: "snip-ports", name: "监听端口列表", command: "ss -tulnp" },
+  ];
 }
 
 // ---------- 窗口 ----------
@@ -179,11 +310,23 @@ function createWindow(): void {
   mainWindow.on("closed", () => {
     mainWindow = null;
   });
+  nativeTheme.on("updated", () => {
+    mainWindow?.webContents.send("native-theme:changed", nativeTheme.shouldUseDarkColors);
+    mainWindow?.setBackgroundColor(nativeTheme.shouldUseDarkColors ? "#202020" : "#f3f3f3");
+  });
   if (process.env.RUS_TERM_DEVTOOLS === "1") mainWindow.webContents.openDevTools();
 }
 
 app.whenReady().then(() => {
   Menu.setApplicationMenu(null);
+  try {
+    const saved = JSON.parse(readFileSync(path.join(app.getPath("userData"), "settings.json"), "utf8")) as { themeMode?: string };
+    if (saved.themeMode === "light" || saved.themeMode === "dark" || saved.themeMode === "system") {
+      nativeTheme.themeSource = saved.themeMode;
+    }
+  } catch {
+    // 首次启动用系统默认
+  }
   ipcMain.handle("engine:get-port", () => enginePort);
   ipcMain.handle("engine:get-token", () => engineToken);
   registerVaultIpc();

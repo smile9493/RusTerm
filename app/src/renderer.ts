@@ -1,6 +1,19 @@
 import { EngineClient, type EngineEvent, type OpenSessionParams, type OpenSessionResult } from "./engine-client";
 import { SessionView } from "./session-view";
-import type { AuthKind, BridgeApi, ConnectionProfile } from "./shared";
+import {
+  collectLeaves,
+  containsSession,
+  removeLeaf,
+  renderLayout,
+  splitLeaf,
+  type LayoutNode,
+} from "./split-layout";
+import { SftpPanel } from "./sftp-panel";
+import { SnippetsPanel } from "./snippets-panel";
+import { StatsPanel } from "./stats-panel";
+import { TunnelPanel } from "./tunnel-panel";
+import { applyUiTheme } from "./theme";
+import type { AppSettings, AuthKind, BridgeApi, ConnectionProfile, ThemeMode, ThemeName } from "./shared";
 import "./styles.css";
 
 declare global {
@@ -9,8 +22,15 @@ declare global {
   }
 }
 
+type TabState = {
+  id: string;
+  profile: ConnectionProfile;
+  layout: LayoutNode;
+  activePaneId: string;
+};
+
 const tabsEl = document.getElementById("tabs") as HTMLDivElement;
-const hostEl = document.getElementById("terminal-host") as HTMLDivElement;
+const tabsHostEl = document.getElementById("tabs-host") as HTMLDivElement;
 const emptyEl = document.getElementById("empty") as HTMLDivElement;
 const connListEl = document.getElementById("conn-list") as HTMLDivElement;
 const filterEl = document.getElementById("sidebar-filter") as HTMLInputElement;
@@ -18,11 +38,13 @@ const statusEngineEl = document.getElementById("status-engine") as HTMLSpanEleme
 const statusSessionEl = document.getElementById("status-session") as HTMLSpanElement;
 const statusSizeEl = document.getElementById("status-size") as HTMLSpanElement;
 const connectDialog = document.getElementById("connect-dialog") as HTMLDialogElement;
+const settingsDialog = document.getElementById("settings-dialog") as HTMLDialogElement;
 const hostkeyDialog = document.getElementById("hostkey-dialog") as HTMLDialogElement;
 const kbdDialog = document.getElementById("kbd-dialog") as HTMLDialogElement;
 const passDialog = document.getElementById("pass-dialog") as HTMLDialogElement;
 const termMenu = document.getElementById("term-menu") as HTMLDivElement;
 const authKindEl = document.getElementById("f-auth-kind") as HTMLDivElement;
+const rightSidebarEl = document.getElementById("right-sidebar") as HTMLElement;
 
 const f = {
   name: el<HTMLInputElement>("f-name"),
@@ -45,10 +67,26 @@ let api: BridgeApi | null = null;
 let client: EngineClient | null = null;
 const sessionRtt = new Map<string, number>();
 const sessions = new Map<string, SessionView>();
-let activeId: string | null = null;
+const tabs = new Map<string, TabState>();
+let activeTabId: string | null = null;
 let seq = 0;
+let tabSeq = 0;
 let authKind: AuthKind = "password";
 let savedProfiles: ConnectionProfile[] = [];
+let settings: AppSettings = {
+  themeMode: "system",
+  themeName: "argus",
+  fontFamily: '"Cascadia Mono", "Cascadia Code", Consolas, monospace',
+  fontSize: 13,
+  statsEnabled: true,
+  statsIntervalSec: 5,
+};
+let settingsDraftMode: ThemeMode = "system";
+
+let sftpPanel: SftpPanel;
+let tunnelPanel: TunnelPanel;
+let statsPanel: StatsPanel;
+let snippetsPanel: SnippetsPanel;
 
 function setEngineStatus(text: string): void {
   statusEngineEl.textContent = text;
@@ -58,14 +96,30 @@ function setSessionStatus(text: string): void {
   statusSessionEl.textContent = text;
 }
 
+function activeTab(): TabState | undefined {
+  return activeTabId ? tabs.get(activeTabId) : undefined;
+}
+
+function activeSessionId(): string | null {
+  return activeTab()?.activePaneId ?? null;
+}
+
+function activeSessionView(): SessionView | undefined {
+  const id = activeSessionId();
+  return id ? sessions.get(id) : undefined;
+}
+
 function refreshSizeStatus(): void {
-  const view = activeId ? sessions.get(activeId) : undefined;
+  const view = activeSessionView();
   if (!view) {
     statusSizeEl.textContent = "";
     return;
   }
   const rtt = sessionRtt.get(view.id);
-  statusSizeEl.textContent = rtt === undefined ? `${view.size.cols} × ${view.size.rows}` : `${view.size.cols} × ${view.size.rows} · ${rtt} ms`;
+  const layout = activeTab()?.layout;
+  const panes = layout ? collectLeaves(layout).length : 1;
+  const base = `${view.size.cols} × ${view.size.rows}`;
+  statusSizeEl.textContent = `${base}${panes > 1 ? ` · ${panes} 窗格` : ""}${rtt === undefined ? "" : ` · ${rtt} ms`}`;
 }
 
 async function ensureClient(): Promise<EngineClient> {
@@ -114,17 +168,17 @@ function handleEvent(evt: EngineEvent): void {
   if (evt.event === "session.latency") {
     const id = String(evt.data.id);
     if (typeof evt.data.rttMs === "number") sessionRtt.set(id, evt.data.rttMs);
-    if (id === activeId) refreshSizeStatus();
+    if (id === activeSessionId()) refreshSizeStatus();
     return;
   }
   if (evt.event === "session.disconnected") {
     const view = sessions.get(String(evt.data.id));
     const name = view?.profile.name || view?.profile.host || "会话";
     setSessionStatus(`${name} 连接已断开，可点击「重新连接」恢复`);
-    return;
   }
   if (evt.event === "session.exit") {
-    const view = sessions.get(String(evt.data.id));
+    const id = String(evt.data.id);
+    const view = sessions.get(id);
     if (view) {
       const code = typeof evt.data.code === "number" ? evt.data.code : null;
       view.markClosed(code);
@@ -133,7 +187,6 @@ function handleEvent(evt: EngineEvent): void {
       );
       renderTabs();
     }
-    return;
   }
   if (evt.event === "session.error") {
     const view = sessions.get(String(evt.data.id));
@@ -141,10 +194,15 @@ function handleEvent(evt: EngineEvent): void {
     view?.notice(message);
     setSessionStatus(message);
   }
+
+  sftpPanel?.handleEvent(evt);
+  tunnelPanel?.handleEvent(evt);
+  statsPanel?.handleEvent(evt);
 }
 
 type HostKeyRequest = {
   id: string;
+  sessionId?: string;
   host: string;
   port: number;
   fingerprint: string;
@@ -155,7 +213,7 @@ type HostKeyRequest = {
 
 function promptHostKey(req: HostKeyRequest): Promise<void> {
   return new Promise((resolve) => {
-    const view = sessions.get(req.id);
+    const view = sessions.get(req.sessionId ?? req.id);
     const title = el("hk-title");
     const lead = el("hk-lead");
     title.textContent = req.changed ? "主机密钥已变更" : "确认主机密钥";
@@ -190,7 +248,6 @@ function promptHostKey(req: HostKeyRequest): Promise<void> {
   });
 }
 
-/** keyboard-interactive / 2FA 动态表单：echo=false 的项渲染为密码框 */
 function promptKbd(data: Record<string, unknown>): Promise<void> {
   return new Promise((resolve) => {
     const id = String(data.id ?? "");
@@ -259,6 +316,8 @@ function promptPass(data: Record<string, unknown>): Promise<void> {
   });
 }
 
+// ---------- 已保存连接与加密凭据 ----------
+
 async function refreshSaved(): Promise<void> {
   if (!api) return;
   savedProfiles = await api.listConnections();
@@ -308,6 +367,16 @@ function renderConnections(): void {
     const actions = document.createElement("div");
     actions.className = "conn-actions";
 
+    const sftpBtn = document.createElement("button");
+    sftpBtn.type = "button";
+    sftpBtn.className = "conn-action";
+    sftpBtn.title = "连接并打开 SFTP 文件管理";
+    sftpBtn.textContent = "F";
+    sftpBtn.onclick = (event) => {
+      event.stopPropagation();
+      void connectSaved(profile, true);
+    };
+
     const edit = document.createElement("button");
     edit.type = "button";
     edit.className = "conn-action";
@@ -315,7 +384,7 @@ function renderConnections(): void {
     edit.textContent = "✎";
     edit.onclick = (event) => {
       event.stopPropagation();
-      openDialog(profile);
+      void openDialog(profile);
     };
 
     const del = document.createElement("button");
@@ -329,9 +398,9 @@ function renderConnections(): void {
       void api.deleteConnection(profile.name).then(refreshSaved);
     };
 
-    actions.append(edit, del);
+    actions.append(sftpBtn, edit, del);
     item.append(body, actions);
-    item.onclick = () => void connectSaved(profile);
+    item.onclick = () => void connectSaved(profile, false);
     connListEl.appendChild(item);
   }
 }
@@ -378,12 +447,16 @@ function fillForm(profile: ConnectionProfile): void {
   setAuthKind(profile.authKind);
 }
 
-function openDialog(profile?: ConnectionProfile): void {
+async function openDialog(profile?: ConnectionProfile): Promise<void> {
   resetForm();
   if (profile) {
     fillForm(profile);
+    if (profile.authKind === "key" && api) {
+      f.passphrase.value = (await api.revealPassphrase(profile.name)) ?? "";
+    }
     f.hint.textContent = "已载入保存的连接；口令留空则使用已加密保存的凭据。";
   }
+  el("connect-dialog-title").textContent = profile ? `编辑连接：${profile.name}` : "新建 SSH 连接";
   connectDialog.showModal();
   if (!profile) f.host.focus();
   else if (profile.authKind === "password") f.secret.focus();
@@ -391,20 +464,26 @@ function openDialog(profile?: ConnectionProfile): void {
   else f.host.focus();
 }
 
-async function connectSaved(profile: ConnectionProfile): Promise<void> {
+async function connectSaved(profile: ConnectionProfile, openSftp: boolean): Promise<void> {
   const secret = api ? ((await api.revealSecret(profile.name)) ?? "") : "";
   if (profile.authKind === "password" && !secret) {
-    openDialog(profile);
+    await openDialog(profile);
     f.hint.textContent = "这条连接没有保存密码，请输入后再连。";
     return;
   }
-  if (profile.authKind === "key" && !profile.privateKeyPath) {
-    openDialog(profile);
-    f.hint.textContent = "请填写私钥路径。";
-    return;
+  if (profile.authKind === "key") {
+    if (!profile.privateKeyPath) {
+      await openDialog(profile);
+      f.hint.textContent = "请填写私钥路径。";
+      return;
+    }
+    const pass = (await api?.revealPassphrase(profile.name)) ?? "";
+    if (pass) secretPassCache.set(profile.name, pass);
   }
-  await startSession(profile, secret);
+  await startSession(profile, secret, { newTab: true, openSftp });
 }
+
+const secretPassCache = new Map<string, string>();
 
 async function submitConnect(): Promise<void> {
   const profile: ConnectionProfile = {
@@ -425,10 +504,15 @@ async function submitConnect(): Promise<void> {
     return;
   }
 
-  let secret = profile.authKind === "password" ? f.secret.value : profile.authKind === "key" ? f.passphrase.value : "";
-  if (!secret && (profile.authKind === "password" || profile.authKind === "key") && api) {
+  let secret = profile.authKind === "password" ? f.secret.value : "";
+  if (!secret && profile.authKind === "password" && api) {
     secret = (await api.revealSecret(profile.name)) ?? "";
   }
+  let pass = profile.authKind === "key" ? f.passphrase.value : "";
+  if (!pass && profile.authKind === "key" && api) {
+    pass = (await api.revealPassphrase(profile.name)) ?? "";
+  }
+  secretPassCache.set(profile.name, pass);
 
   if (f.save.checked && api) {
     const res = await api.saveConnection(profile, secret || null);
@@ -436,6 +520,7 @@ async function submitConnect(): Promise<void> {
       f.hint.textContent = res.error ?? "保存失败";
       return;
     }
+    await api.savePassphrase(profile.name, pass || null);
     if (secret && res.storedSecret === false) {
       f.hint.textContent = "连接已保存，但系统凭据存储不可用，口令未保存。";
     }
@@ -443,19 +528,21 @@ async function submitConnect(): Promise<void> {
   }
 
   connectDialog.close();
-  await startSession(profile, secret);
+  await startSession(profile, secret, { newTab: true });
 }
 
 function buildAuth(profile: ConnectionProfile, secret: string): OpenSessionParams["auth"] {
   switch (profile.authKind) {
     case "password":
       return { type: "password", password: secret };
-    case "key":
+    case "key": {
+      const pass = secret || secretPassCache.get(profile.name) || "";
       return {
         type: "key",
         ...(profile.privateKeyPath ? { privateKeyPath: profile.privateKeyPath } : {}),
-        ...(secret ? { passphrase: secret } : {}),
+        ...(pass ? { passphrase: pass } : {}),
       };
+    }
     case "agent":
       return { type: "agent" };
     case "keyboard-interactive":
@@ -465,7 +552,11 @@ function buildAuth(profile: ConnectionProfile, secret: string): OpenSessionParam
   }
 }
 
-async function startSession(profile: ConnectionProfile, secret: string): Promise<void> {
+async function startSession(
+  profile: ConnectionProfile,
+  secret: string,
+  opts: { newTab?: boolean; splitTarget?: string; splitDir?: "row" | "col"; openSftp?: boolean } = {},
+): Promise<void> {
   let c: EngineClient;
   try {
     c = await ensureClient();
@@ -475,21 +566,51 @@ async function startSession(profile: ConnectionProfile, secret: string): Promise
   }
 
   const id = `s${++seq}`;
-  const view = new SessionView(id, profile, c, hostEl);
+  const view = new SessionView(id, profile, c, document.createElement("div"), settings);
+  // 先不放入 DOM，挂载时由 renderActiveTabLayout 移动进格子
+  view.el.remove();
   view.onRetry = () => void reconnect(view);
   view.onCloseRequest = () => void closeSession(id);
+  view.onActivate = () => {
+    const tab = [...tabs.values()].find((t) => containsSession(t.layout, id));
+    if (tab) {
+      tab.activePaneId = id;
+      if (activeTabId !== tab.id) activateTab(tab.id);
+      else renderTabsAndPanes();
+    }
+  };
   sessions.set(id, view);
-  activate(id);
-  renderTabs();
-  emptyEl.hidden = true;
+
+  if (opts.splitTarget && activeTabId) {
+    const tab = tabs.get(activeTabId);
+    if (tab) {
+      tab.layout = splitLeaf(tab.layout, opts.splitTarget, opts.splitDir ?? "row", id);
+      tab.activePaneId = id;
+    }
+  } else {
+    const tabId = `t${++tabSeq}`;
+    tabs.set(tabId, {
+      id: tabId,
+      profile,
+      layout: { type: "leaf", sessionId: id },
+      activePaneId: id,
+    });
+    activeTabId = tabId;
+  }
+
+  renderTabsAndPanes();
+  syncPanelsToActive();
   setSessionStatus(`正在连接 ${targetLabel(profile)} ...`);
 
+  // 等下一帧，确保格子已挂载且尺寸有效
+  await new Promise((r) => requestAnimationFrame(r));
+  view.fitNow();
   const { cols, rows } = view.size;
   const params: OpenSessionParams = {
     id,
     host: profile.host,
-    cols,
-    rows,
+    cols: cols > 0 ? cols : 120,
+    rows: rows > 0 ? rows : 30,
     auth: buildAuth(profile, secret),
     ...(profile.port ? { port: profile.port } : {}),
     ...(profile.username ? { username: profile.username } : {}),
@@ -500,63 +621,191 @@ async function startSession(profile: ConnectionProfile, secret: string): Promise
     const result = await c.request<OpenSessionResult>("session.open", { ...params });
     view.attach(result.channel);
     setSessionStatus(result.target ?? targetLabel(profile));
+    if (opts.openSftp) {
+      selectToolPanel("sftp");
+      void sftpPanel.ensureForSession(id, profile);
+    }
+    // 若用户在连接过程中切换了标签页，保持当前激活标签的布局
+    renderTabsAndPanes();
+    syncPanelsToActive();
   } catch (err) {
     view.fail(String(err));
     setSessionStatus(`${profile.name} 连接失败: ${String(err)}`);
   }
   renderTabs();
+}
+
+function activateTab(tabId: string): void {
+  const tab = tabs.get(tabId);
+  if (!tab) return;
+  activeTabId = tabId;
+  if (!containsSession(tab.layout, tab.activePaneId)) {
+    tab.activePaneId = collectLeaves(tab.layout)[0] ?? tab.activePaneId;
+  }
+  renderTabsAndPanes();
+  const pane = tab.activePaneId;
+  sessions.get(pane)?.focus();
+  syncPanelsToActive();
+}
+
+function activatePane(sessionId: string): void {
+  const tab = activeTab();
+  if (!tab || !containsSession(tab.layout, sessionId)) {
+    const owner = [...tabs.values()].find((t) => containsSession(t.layout, sessionId));
+    if (owner) {
+      owner.activePaneId = sessionId;
+      activateTab(owner.id);
+    }
+    return;
+  }
+  tab.activePaneId = sessionId;
+  renderTabsAndPanes();
+  sessions.get(sessionId)?.focus();
+  syncPanelsToActive();
+}
+
+function syncPanelsToActive(): void {
+  const view = activeSessionView();
+  const tab = activeTab();
+  const isOpen = view?.state === "open";
+  statsPanel.setActiveSession(view?.id ?? null, view?.profile.name || tab?.profile.name, isOpen);
+  tunnelPanel.refreshSessionOptions();
+  sftpPanel.notifyActiveSession(view?.id ?? null, view?.profile);
+  el("btn-split-row").toggleAttribute("disabled", !view);
+  el("btn-split-col").toggleAttribute("disabled", !view);
+  el("btn-search").toggleAttribute("disabled", !view);
   refreshSizeStatus();
 }
 
-function activate(id: string): void {
-  if (!sessions.has(id)) return;
-  activeId = id;
-  sessions.forEach((view, key) => (key === id ? view.show() : view.hide()));
-  const view = sessions.get(id)!;
-  if (view.state === "open") {
-    setSessionStatus(targetLabel(view.profile));
-    view.focus();
-  }
+function renderTabsAndPanes(): void {
   renderTabs();
-  refreshSizeStatus();
+  tabsHostEl.querySelectorAll(".tab-panes").forEach((node) => {
+    if ((node as HTMLElement).dataset.tabId !== activeTabId) node.remove();
+  });
+
+  const tab = activeTab();
+  emptyEl.hidden = Boolean(tab);
+  tabsHostEl.hidden = !tab;
+  if (!tab) {
+    // 没有标签页时隐藏所有会话视图
+    sessions.forEach((v) => v.hide());
+    return;
+  }
+
+  // 挂载非当前标签的会话仍保持隐藏，当前标签按分屏树渲染
+  const tabIds = collectLeaves(tab.layout);
+  sessions.forEach((view, key) => {
+    if (!tabIds.includes(key)) view.hide();
+  });
+
+  let root = tabsHostEl.querySelector<HTMLDivElement>(`.tab-panes[data-tab-id="${tab.id}"]`);
+  if (!root) {
+    root = document.createElement("div");
+    root.className = "tab-panes";
+    root.dataset.tabId = tab.id;
+    tabsHostEl.appendChild(root);
+  } else {
+    // 仅把当前已挂载的 pane-leaf 移除，会话 DOM 会由 renderLayout 重新 append
+    root.replaceChildren();
+  }
+
+  const layoutEl = renderLayout(tab.layout, {
+    focusedId: tab.activePaneId,
+    labelFor: (sid) => {
+      const v = sessions.get(sid);
+      return {
+        title: v?.profile.name || sid,
+        subtitle: v ? targetLabel(v.profile) : sid,
+        state: v?.state ?? "connecting",
+      };
+    },
+    mountView: (sid, body) => {
+      const v = sessions.get(sid);
+      if (!v) return;
+      body.appendChild(v.el);
+      v.show();
+    },
+    onActivate: (sid) => {
+      if (tab.activePaneId !== sid) activatePane(sid);
+    },
+    onClosePane: (sid) => void closeSession(sid),
+    onSplit: (sid, dir) => void splitSession(sid, dir),
+  });
+  root.appendChild(layoutEl);
+  requestAnimationFrame(() => {
+    tabIds.forEach((sid) => sessions.get(sid)?.fitNow());
+  });
 }
 
 function renderTabs(): void {
   tabsEl.replaceChildren();
-  for (const [id, view] of sessions) {
-    const tab = document.createElement("div");
-    tab.className = `tab ${view.state}${id === activeId ? " active" : ""}`;
-    tab.dataset.sessionId = id;
-    tab.setAttribute("role", "tab");
+  for (const [id, tab] of tabs) {
+    const leaves = collectLeaves(tab.layout);
+    const states = leaves.map((sid) => sessions.get(sid)?.state ?? "connecting");
+    const state = states.includes("connecting")
+      ? "connecting"
+      : states.every((s) => s === "closed")
+        ? "closed"
+        : "open";
+
+    const tabEl = document.createElement("div");
+    tabEl.className = `tab ${state}${id === activeTabId ? " active" : ""}`;
+    tabEl.dataset.tabId = id;
+    tabEl.setAttribute("role", "tab");
 
     const dot = document.createElement("span");
     dot.className = "tab-dot";
 
     const label = document.createElement("span");
     label.className = "tab-label";
-    const suffix = view.state === "connecting" ? " …" : view.state === "closed" ? " · 已结束" : "";
-    label.textContent = `${view.profile.name}${suffix}`;
+    const suffix = state === "connecting" ? " …" : state === "closed" ? " · 已结束" : leaves.length > 1 ? ` ×${leaves.length}` : "";
+    label.textContent = `${tab.profile.name}${suffix}`;
 
     const close = document.createElement("button");
     close.className = "tab-close";
     close.type = "button";
     close.textContent = "×";
-    close.title = "关闭会话";
+    close.title = "关闭标签页";
     close.onclick = (event) => {
       event.stopPropagation();
-      void closeSession(id);
+      void closeTab(id);
     };
 
-    tab.onclick = () => activate(id);
-    tab.append(dot, label, close);
-    tabsEl.appendChild(tab);
+    tabEl.onclick = () => activateTab(id);
+    tabEl.append(dot, label, close);
+    tabsEl.appendChild(tabEl);
   }
 }
 
+async function splitSession(sessionId: string, dir: "row" | "col"): Promise<void> {
+  const view = sessions.get(sessionId);
+  if (!view) return;
+  const profile = view.profile;
+  const pass = secretPassCache.get(profile.name) || (api ? ((await api.revealPassphrase(profile.name)) ?? "") : "");
+  if (pass) secretPassCache.set(profile.name, pass);
+  const secret = api ? ((await api.revealSecret(profile.name)) ?? "") : "";
+  await startSession(profile, secret, { splitTarget: sessionId, splitDir: dir });
+}
+
 async function reconnect(view: SessionView): Promise<void> {
-  const secret = api ? ((await api.revealSecret(view.profile.name)) ?? "") : "";
-  await startSession(view.profile, secret);
-  void closeSession(view.id, false);
+  const profile = view.profile;
+  const secret = api ? ((await api.revealSecret(profile.name)) ?? "") : "";
+  // 若视图在某个分屏树中，先移除旧位置再在原标签以新连接替换
+  const owner = [...tabs.values()].find((t) => containsSession(t.layout, view.id));
+  const siblingBefore = owner ? (collectLeaves(owner.layout).find((leaf) => leaf !== view.id) ?? null) : null;
+  const tabIdBefore = owner?.id ?? null;
+  await closeSession(view.id, true);
+  const stillExists = tabIdBefore ? tabs.get(tabIdBefore) : undefined;
+  if (stillExists && siblingBefore && containsSession(stillExists.layout, siblingBefore)) {
+    activeTabId = stillExists.id;
+    stillExists.activePaneId = siblingBefore;
+    await startSession(profile, secret, { splitTarget: siblingBefore, splitDir: "row" });
+  } else if (stillExists) {
+    activeTabId = stillExists.id;
+    await startSession(profile, secret, { newTab: true });
+  } else {
+    await startSession(profile, secret, { newTab: true });
+  }
 }
 
 async function closeSession(id: string, notifyEngine = true): Promise<void> {
@@ -565,21 +814,89 @@ async function closeSession(id: string, notifyEngine = true): Promise<void> {
   if (notifyEngine && view.state === "open") client?.notify("session.close", { id });
   view.dispose();
   sessions.delete(id);
-  if (activeId === id) {
-    const nextId = [...sessions.keys()].at(-1) ?? null;
-    if (nextId) {
-      activate(nextId);
+
+  for (const tab of [...tabs.values()]) {
+    if (!containsSession(tab.layout, id)) continue;
+    const nextLayout = removeLeaf(tab.layout, id);
+    if (!nextLayout) {
+      tabs.delete(tab.id);
     } else {
-      activeId = null;
-      emptyEl.hidden = false;
-      setSessionStatus("");
-      renderTabs();
-      refreshSizeStatus();
+      tab.layout = nextLayout;
+      if (tab.activePaneId === id) tab.activePaneId = collectLeaves(nextLayout)[0] ?? "";
     }
-  } else {
-    renderTabs();
+  }
+  if (activeTabId && !tabs.has(activeTabId)) {
+    activeTabId = [...tabs.keys()].at(-1) ?? null;
+  }
+  renderTabsAndPanes();
+  syncPanelsToActive();
+  if (!activeTabId) {
+    setSessionStatus("");
   }
 }
+
+async function closeTab(tabId: string): Promise<void> {
+  const tab = tabs.get(tabId);
+  if (!tab) return;
+  for (const sid of collectLeaves(tab.layout)) {
+    await closeSession(sid);
+  }
+}
+
+// ---------- 主题与设置 ----------
+
+function applySettingsToAll(): void {
+  applyUiTheme(settings);
+  sessions.forEach((v) => v.applySettings(settings));
+  statsPanel.applySettings(settings);
+  const modeLabel = settings.themeMode === "system" ? "跟随系统" : settings.themeMode === "dark" ? "深色" : "浅色";
+  el("theme-badge").textContent = `${modeLabel} · ${settings.themeName}`;
+}
+
+function openSettingsDialog(): void {
+  settingsDraftMode = settings.themeMode;
+  for (const btn of el("set-theme-mode").querySelectorAll("button")) {
+    btn.classList.toggle("active", btn.dataset.value === settingsDraftMode);
+  }
+  el<HTMLSelectElement>("set-theme-name").value = settings.themeName;
+  el<HTMLInputElement>("set-font-family").value = settings.fontFamily;
+  el<HTMLInputElement>("set-font-size").value = String(settings.fontSize);
+  el<HTMLInputElement>("set-stats-enabled").checked = settings.statsEnabled;
+  el<HTMLInputElement>("set-stats-interval").value = String(settings.statsIntervalSec);
+  settingsDialog.showModal();
+}
+
+async function saveSettingsDialog(): Promise<void> {
+  if (!api) {
+    settingsDialog.close();
+    return;
+  }
+  const next: AppSettings = {
+    themeMode: settingsDraftMode,
+    themeName: el<HTMLSelectElement>("set-theme-name").value as ThemeName,
+    fontFamily: el<HTMLInputElement>("set-font-family").value.trim() || settings.fontFamily,
+    fontSize: Number(el<HTMLInputElement>("set-font-size").value) || 13,
+    statsEnabled: el<HTMLInputElement>("set-stats-enabled").checked,
+    statsIntervalSec: Number(el<HTMLInputElement>("set-stats-interval").value) || 5,
+  };
+  settings = await api.saveSettings(next);
+  applySettingsToAll();
+  settingsDialog.close();
+}
+
+// ---------- 右侧工具栏 ----------
+
+function selectToolPanel(name: string): void {
+  if (rightSidebarEl.hidden) rightSidebarEl.hidden = false;
+  for (const btn of document.querySelectorAll<HTMLButtonElement>(".tool-nav-btn")) {
+    btn.classList.toggle("active", btn.dataset.panel === name);
+  }
+  for (const body of document.querySelectorAll<HTMLElement>(".tool-body")) {
+    body.hidden = body.id !== `panel-${name}`;
+  }
+}
+
+// ---------- 事件绑定 ----------
 
 function hideTermMenu(): void {
   termMenu.hidden = true;
@@ -600,6 +917,15 @@ authKindEl.onclick = (event) => {
   setAuthKind(btn.dataset.value as AuthKind);
 };
 
+el("set-theme-mode").onclick = (event) => {
+  const btn = (event.target as HTMLElement).closest("button");
+  if (!btn?.dataset.value) return;
+  settingsDraftMode = btn.dataset.value as ThemeMode;
+  for (const b of el("set-theme-mode").querySelectorAll("button")) {
+    b.classList.toggle("active", b.dataset.value === settingsDraftMode);
+  }
+};
+
 filterEl.oninput = () => renderConnections();
 el("connect-form").onsubmit = (event) => {
   event.preventDefault();
@@ -607,18 +933,42 @@ el("connect-form").onsubmit = (event) => {
 };
 el("f-cancel").onclick = () => {
   connectDialog.close();
-  sessions.get(activeId ?? "")?.focus();
+  activeSessionView()?.focus();
 };
-el("empty-new").onclick = () => openDialog();
-el("tab-add").onclick = () => openDialog();
-el("sidebar-new").onclick = () => openDialog();
+el("empty-new").onclick = () => void openDialog();
+el("empty-sftp").onclick = () => selectToolPanel("sftp");
+el("tab-add").onclick = () => void openDialog();
+el("sidebar-new").onclick = () => void openDialog();
+el("btn-settings").onclick = openSettingsDialog;
+el("foot-settings").onclick = openSettingsDialog;
+el("set-cancel").onclick = () => settingsDialog.close();
+el("set-save").onclick = () => void saveSettingsDialog();
+el("f-pick-key").onclick = () => {
+  void api?.pickKeyFile().then((p) => {
+    if (p) f.keyPath.value = p;
+  });
+};
 
-hostEl.addEventListener("mousedown", () => {
-  sessions.get(activeId ?? "")?.focus();
-});
+el("btn-split-row").onclick = () => {
+  const id = activeSessionId();
+  if (id) void splitSession(id, "row");
+};
+el("btn-split-col").onclick = () => {
+  const id = activeSessionId();
+  if (id) void splitSession(id, "col");
+};
+el("btn-search").onclick = () => activeSessionView()?.showSearch();
+el("btn-right-sidebar").onclick = () => {
+  rightSidebarEl.hidden = !rightSidebarEl.hidden;
+  sessions.forEach((v) => v.fitNow());
+};
 
-hostEl.addEventListener("contextmenu", (event) => {
-  const view = activeId ? sessions.get(activeId) : undefined;
+for (const btn of document.querySelectorAll<HTMLButtonElement>(".tool-nav-btn")) {
+  btn.onclick = () => selectToolPanel(btn.dataset.panel || "sftp");
+}
+
+document.getElementById("terminal-host")?.addEventListener("contextmenu", (event) => {
+  const view = activeSessionView();
   if (!view || view.state !== "open") return;
   event.preventDefault();
   showTermMenu(event.clientX, event.clientY);
@@ -626,10 +976,13 @@ hostEl.addEventListener("contextmenu", (event) => {
 
 termMenu.onclick = (event) => {
   const action = (event.target as HTMLElement).dataset.action;
-  const view = activeId ? sessions.get(activeId) : undefined;
+  const view = activeSessionView();
   if (!view) return;
   if (action === "copy") view.copySelection();
   if (action === "paste") view.pasteClipboard();
+  if (action === "search") view.showSearch();
+  if (action === "split-row") void splitSession(view.id, "row");
+  if (action === "split-col") void splitSession(view.id, "col");
   hideTermMenu();
 };
 
@@ -641,25 +994,33 @@ window.addEventListener("keydown", (event) => {
   const key = event.key.toLowerCase();
   if (event.ctrlKey && !event.shiftKey && key === "t") {
     event.preventDefault();
-    openDialog();
+    void openDialog();
+    return;
+  }
+  if (event.ctrlKey && event.shiftKey && key === "t") {
+    event.preventDefault();
+    const id = activeSessionId();
+    if (id) void splitSession(id, "row");
     return;
   }
   if (event.ctrlKey && !event.shiftKey && key === "w") {
+    const dialogOpen = [connectDialog, settingsDialog, hostkeyDialog, kbdDialog, passDialog].some((d) => d.open);
+    if (dialogOpen) return;
     event.preventDefault();
-    if (activeId) void closeSession(activeId);
+    if (activeTabId) void closeTab(activeTabId);
     return;
   }
   if (event.ctrlKey && event.key === "Tab") {
     event.preventDefault();
-    const ids = [...sessions.keys()];
-    if (ids.length < 2 || !activeId) return;
-    const idx = ids.indexOf(activeId);
+    const ids = [...tabs.keys()];
+    if (ids.length < 2 || !activeTabId) return;
+    const idx = ids.indexOf(activeTabId);
     const next = event.shiftKey ? ids[(idx - 1 + ids.length) % ids.length] : ids[(idx + 1) % ids.length];
-    activate(next);
+    activateTab(next);
     return;
   }
   if (event.ctrlKey && event.shiftKey && key === "c") {
-    const view = activeId ? sessions.get(activeId) : undefined;
+    const view = activeSessionView();
     if (view?.hasSelection()) {
       event.preventDefault();
       view.copySelection();
@@ -667,7 +1028,7 @@ window.addEventListener("keydown", (event) => {
     return;
   }
   if (event.ctrlKey && event.shiftKey && key === "v") {
-    const view = activeId ? sessions.get(activeId) : undefined;
+    const view = activeSessionView();
     if (view?.state === "open") {
       event.preventDefault();
       view.pasteClipboard();
@@ -676,17 +1037,52 @@ window.addEventListener("keydown", (event) => {
 });
 
 window.addEventListener("resize", () => {
-  sessions.get(activeId ?? "")?.fitNow();
+  sessions.forEach((v) => {
+    if (!v.el.hidden) v.fitNow();
+  });
   refreshSizeStatus();
 });
 
 void (async () => {
   setEngineStatus("等待引擎启动 ...");
   api = window.rusTerm ?? null;
+  if (api) {
+    try {
+      settings = await api.getSettings();
+    } catch {
+      // 使用默认设置
+    }
+  }
+  applyUiTheme(settings);
+
+  sftpPanel = new SftpPanel(el("panel-sftp"), () => client, () => api, setSessionStatus);
+  tunnelPanel = new TunnelPanel(
+    el("panel-tunnels"),
+    () => client,
+    () =>
+      [...sessions.values()]
+        .filter((v) => v.state === "open")
+        .map((v) => ({ id: v.id, label: `${v.profile.name} (${targetLabel(v.profile)})` })),
+    () => activeSessionId(),
+    setSessionStatus,
+  );
+  statsPanel = new StatsPanel(el("panel-stats"), () => client, settings);
+  snippetsPanel = new SnippetsPanel(el("panel-snippets"), () => api, (text) => {
+    const view = activeSessionView();
+    if (!view || view.state !== "open") return false;
+    view.sendCommand(text);
+    return true;
+  });
+
+  api?.onNativeThemeChanged(() => {
+    sessions.forEach((v) => v.applySettings(settings));
+  });
+
   try {
     await ensureClient();
   } catch (err) {
     setEngineStatus(String(err));
   }
   await refreshSaved();
+  void snippetsPanel.refresh();
 })();

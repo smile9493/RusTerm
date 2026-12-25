@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from "electron";
-import type { BridgeApi, ConnectionProfile } from "./shared";
+import type { AppSettings, BridgeApi, ConnectionProfile, Snippet } from "./shared";
 
 const api: BridgeApi = {
   getEnginePort: () => ipcRenderer.invoke("engine:get-port"),
@@ -12,6 +12,21 @@ const api: BridgeApi = {
     ipcRenderer.invoke("vault:save", { profile, secret }),
   revealSecret: (name: string) => ipcRenderer.invoke("vault:reveal", name),
   deleteConnection: (name: string) => ipcRenderer.invoke("vault:delete", name),
+  savePassphrase: (name: string, passphrase: string | null) =>
+    ipcRenderer.invoke("vault:save-passphrase", name, passphrase),
+  revealPassphrase: (name: string) => ipcRenderer.invoke("vault:reveal-passphrase", name),
+  getSettings: () => ipcRenderer.invoke("settings:get"),
+  saveSettings: (settings: AppSettings) => ipcRenderer.invoke("settings:save", settings),
+  listSnippets: () => ipcRenderer.invoke("snippets:list"),
+  saveSnippet: (snippet: Snippet) => ipcRenderer.invoke("snippets:save", snippet),
+  deleteSnippet: (id: string) => ipcRenderer.invoke("snippets:delete", id),
+  pickLocalFiles: () => ipcRenderer.invoke("dialog:pick-files"),
+  pickSavePath: (defaultName?: string) => ipcRenderer.invoke("dialog:pick-save", defaultName),
+  pickKeyFile: () => ipcRenderer.invoke("dialog:pick-key"),
+  openLocalPath: (p: string) => ipcRenderer.invoke("shell:open-path", p),
+  onNativeThemeChanged: (cb) => {
+    ipcRenderer.on("native-theme:changed", (_event, dark: boolean) => cb(dark));
+  },
 };
 
 contextBridge.exposeInMainWorld("rusTerm", api);

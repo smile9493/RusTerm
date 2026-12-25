@@ -17,6 +17,12 @@
       </div>
       <div id="tabs" role="tablist"></div>
       <button type="button" class="icon-btn" id="tab-add" title="新建连接 (Ctrl+T)">+</button>
+      <div class="topbar-divider"></div>
+      <button type="button" class="icon-btn" id="btn-split-row" title="左右分屏复制当前会话" disabled>◫</button>
+      <button type="button" class="icon-btn" id="btn-split-col" title="上下分屏复制当前会话" disabled>⬒</button>
+      <button type="button" class="icon-btn" id="btn-search" title="终端查找 (Ctrl+F)" disabled>⌕</button>
+      <button type="button" class="icon-btn" id="btn-settings" title="主题与偏好设置">⚙</button>
+      <button type="button" class="icon-btn" id="btn-right-sidebar" title="显示/隐藏右侧工具栏" aria-pressed="true">▤</button>
     </header>
 
     <div id="workspace">
@@ -27,6 +33,10 @@
         </div>
         <input id="sidebar-filter" type="search" placeholder="筛选连接" autocomplete="off" />
         <div id="conn-list"></div>
+        <div class="sidebar-foot">
+          <span id="theme-badge" class="theme-badge">跟随系统</span>
+          <button type="button" class="text-btn" id="foot-settings">主题 / 配色</button>
+        </div>
       </aside>
 
       <div id="terminal-host">
@@ -34,9 +44,28 @@
           <div class="empty-mark" aria-hidden="true"></div>
           <h1>还没有打开的会话</h1>
           <p>从左侧选择已保存的连接，或新建一条 SSH 会话。</p>
-          <button type="button" class="primary-btn" id="empty-new">新建连接</button>
+          <div class="empty-actions">
+            <button type="button" class="primary-btn" id="empty-new">新建连接</button>
+            <button type="button" class="plain-btn" id="empty-sftp">打开 SFTP</button>
+          </div>
         </div>
+        <div id="tabs-host"></div>
       </div>
+
+      <aside id="right-sidebar">
+        <nav class="tool-nav" aria-label="工具面板">
+          <button type="button" class="tool-nav-btn active" data-panel="sftp">SFTP</button>
+          <button type="button" class="tool-nav-btn" data-panel="tunnels">隧道</button>
+          <button type="button" class="tool-nav-btn" data-panel="stats">监控</button>
+          <button type="button" class="tool-nav-btn" data-panel="snippets">片段</button>
+        </nav>
+        <div class="tool-bodies">
+          <div class="tool-body" id="panel-sftp"></div>
+          <div class="tool-body" id="panel-tunnels" hidden></div>
+          <div class="tool-body" id="panel-stats" hidden></div>
+          <div class="tool-body" id="panel-snippets" hidden></div>
+        </div>
+      </aside>
     </div>
 
     <footer id="status">
@@ -48,8 +77,8 @@
     <dialog id="connect-dialog">
       <form id="connect-form">
         <div class="dialog-head">
-          <h3>新建 SSH 连接</h3>
-          <p>填写主机信息后即可连接。勾选保存后，口令会用系统加密存储。</p>
+          <h3 id="connect-dialog-title">新建 SSH 连接</h3>
+          <p>填写主机信息后即可连接。勾选保存后，口令和私钥口令均用系统 DPAPI 加密存储。</p>
         </div>
 
         <div class="row">
@@ -92,10 +121,13 @@
         <div id="auth-key" hidden>
           <div class="field">
             <label for="f-key-path">私钥路径</label>
-            <input id="f-key-path" placeholder="C:\Users\me\.ssh\id_ed25519" autocomplete="off" />
+            <div class="input-with-btn">
+              <input id="f-key-path" placeholder="C:\Users\me\.ssh\id_ed25519" autocomplete="off" />
+              <button type="button" id="f-pick-key" class="small-btn">浏览…</button>
+            </div>
           </div>
           <div class="field">
-            <label for="f-passphrase">私钥口令（可选）</label>
+            <label for="f-passphrase">私钥口令（可选，随连接加密保存）</label>
             <input id="f-passphrase" type="password" autocomplete="off" />
           </div>
         </div>
@@ -117,6 +149,51 @@
           <button type="submit" class="primary" id="f-submit">连接</button>
         </div>
       </form>
+    </dialog>
+
+    <dialog id="settings-dialog">
+      <div class="dialog-head">
+        <h3>主题与偏好设置</h3>
+        <p>界面遵循 Argus Fluent 视觉令牌；终端配色可独立选择。</p>
+      </div>
+      <div class="field">
+        <span class="field-label">外观模式</span>
+        <div class="seg seg-3" id="set-theme-mode" role="radiogroup">
+          <button type="button" data-value="system">跟随系统</button>
+          <button type="button" data-value="light">浅色</button>
+          <button type="button" data-value="dark">深色</button>
+        </div>
+      </div>
+      <div class="field">
+        <label for="set-theme-name">终端配色方案</label>
+        <select id="set-theme-name">
+          <option value="argus">Argus 默认（浅色/深色自适应）</option>
+          <option value="onedark">One Dark（深色）</option>
+          <option value="solarized">Solarized Dark（深色）</option>
+        </select>
+      </div>
+      <div class="row">
+        <div class="field">
+          <label for="set-font-family">等宽字体</label>
+          <input id="set-font-family" />
+        </div>
+        <div class="field field-port">
+          <label for="set-font-size">字号</label>
+          <input id="set-font-size" type="number" min="10" max="24" />
+        </div>
+      </div>
+      <label class="checkbox">
+        <input id="set-stats-enabled" type="checkbox" />
+        <span>显示右侧「服务器状态」实时采样（后台 exec）</span>
+      </label>
+      <div class="field">
+        <label for="set-stats-interval">状态采样间隔（秒，2–60）</label>
+        <input id="set-stats-interval" type="number" min="2" max="60" />
+      </div>
+      <div class="dialog-actions">
+        <button type="button" id="set-cancel">取消</button>
+        <button type="button" class="primary" id="set-save">保存</button>
+      </div>
     </dialog>
 
     <dialog id="hostkey-dialog">
@@ -174,6 +251,9 @@
     <div id="term-menu" hidden>
       <button type="button" data-action="copy">复制</button>
       <button type="button" data-action="paste">粘贴</button>
+      <button type="button" data-action="search">查找…</button>
+      <button type="button" data-action="split-row">左右分屏（复制连接）</button>
+      <button type="button" data-action="split-col">上下分屏（复制连接）</button>
     </div>
 
     <script src="../dist/renderer.js"></script>
