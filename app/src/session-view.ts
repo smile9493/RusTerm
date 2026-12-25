@@ -154,6 +154,7 @@ export class SessionView {
   }
 
   attach(channel: number): void {
+    this.detachBinary?.();
     this.channel = channel;
     this.state = "open";
     this.mask.hidden = true;
@@ -162,6 +163,41 @@ export class SessionView {
     });
     this.fitNow();
     this.focus();
+  }
+
+  /** 引擎重启后换上新的 WS 客户端，保留当前 xterm 与回滚内容 */
+  setClient(client: EngineClient): void {
+    this.detachBinary?.();
+    this.detachBinary = null;
+    this.channel = null;
+    this.client = client;
+  }
+
+  prepareEngineRestart(notice: string): void {
+    this.detachBinary?.();
+    this.detachBinary = null;
+    this.channel = null;
+    this.state = "connecting";
+    this.mask.hidden = true;
+    this.notice(notice);
+  }
+
+  markEngineLost(): void {
+    this.detachBinary?.();
+    this.detachBinary = null;
+    this.channel = null;
+    this.state = "closed";
+    this.exitCode = null;
+    this.showMask("与引擎断开，等待重新连接", true);
+  }
+
+  awaitCredentials(): void {
+    this.detachBinary?.();
+    this.detachBinary = null;
+    this.channel = null;
+    this.state = "closed";
+    this.exitCode = null;
+    this.showMask("缺少凭据，请点击重新连接", true);
   }
 
   fail(message: string): void {
