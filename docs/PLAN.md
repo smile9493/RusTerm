@@ -12,6 +12,13 @@
 
 验收证据（Windows 本机 → 192.168.2.227:22，CDP 驱动）：状态 `已连接（通道 1）`；二进制输入帧送达（远端 `rterm-min1=MINIMAL_OK`）；缩放生效（`stty size` 41×135 → 49×175）；`exit` 后 `会话结束 code=0`。
 
+## 阶段 2 核心能力（2026-12-26 落地）
+
+- [x] **安全与交互式回调**：`check_server_key` oneshot（首次信任/变更告警 + `remember` 持久化 + 哈希条目清理）✅；`keyboard-interactive` oneshot 多轮表单（`auth.kbdinteractive` / `.respond`，`echo=false` 走密码框，120/180s 超时）✅；加密私钥未给口令或口令错时弹窗要口令并重试（`auth.passphrase` / `.respond`）✅
+- [x] **配置与认证**：`russh-config` 读取本机 `~/.ssh/config`（别名解析 User/HostName/Port/IdentityFile/ProxyJump/ProxyCommand/UserKnownHostsFile/StrictHostKeyChecking，显式参数覆盖）✅；公钥 + 加密私钥 ✅；SSH Agent（Windows OpenSSH 命名管道 + Pageant；Linux `SSH_AUTH_SOCK`）✅；ProxyJump 多跳链（`direct-tcpip` 通道流 → `connect_stream`，支持逗号分隔与 config 递归）+ ProxyCommand ✅
+- [x] **连接体验**：多标签页/多会话（前端已有 + 引擎按连接隔离）✅；keepalive `send_ping` 测 RTT 推 `session.latency`（默认 30s，状态栏显示）✅；异常断开发 `session.disconnected`（随后发 `session.exit`），前端提示可点「重新连接」✅
+- 集成测试 `engine/tests/stage2.rs`（4 组全过）：两轮 2FA（含 echo 标志断言）+ keepalive + 断线、两跳 ProxyJump + config 别名 + IdentityFile 自动认证、Agent（SSH_AUTH_SOCK）+ 指纹筛选、加密私钥口令重试。Pageant/OpenSSH 命名管道在 Windows 本机缺运行中的 agent（服务被禁用、未开 Pageant），仅验证了无 agent 时的报错路径。
+
 ## 里程碑
 
 ### Phase 0 — 工程骨架（完成 2026-12-25）

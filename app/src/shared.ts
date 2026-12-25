@@ -1,12 +1,13 @@
-export type AuthKind = "password" | "key";
+export type AuthKind = "password" | "key" | "agent" | "keyboard-interactive" | "auto";
 
 export type ConnectionProfile = {
   name: string;
   host: string;
-  port: number;
-  username: string;
+  port?: number;
+  username?: string;
   authKind: AuthKind;
   privateKeyPath?: string;
+  proxyJump?: string;
 };
 
 export type BridgeApi = {

@@ -1,4 +1,4 @@
-import { EngineClient, type EngineEvent, type OpenSessionParams } from "./engine-client";
+import { EngineClient, type EngineEvent, type OpenSessionParams, type OpenSessionResult } from "./engine-client";
 import { SessionView } from "./session-view";
 import type { AuthKind, BridgeApi, ConnectionProfile } from "./shared";
 import "./styles.css";
@@ -19,6 +19,8 @@ const statusSessionEl = document.getElementById("status-session") as HTMLSpanEle
 const statusSizeEl = document.getElementById("status-size") as HTMLSpanElement;
 const connectDialog = document.getElementById("connect-dialog") as HTMLDialogElement;
 const hostkeyDialog = document.getElementById("hostkey-dialog") as HTMLDialogElement;
+const kbdDialog = document.getElementById("kbd-dialog") as HTMLDialogElement;
+const passDialog = document.getElementById("pass-dialog") as HTMLDialogElement;
 const termMenu = document.getElementById("term-menu") as HTMLDivElement;
 const authKindEl = document.getElementById("f-auth-kind") as HTMLDivElement;
 
@@ -30,6 +32,7 @@ const f = {
   secret: el<HTMLInputElement>("f-secret"),
   keyPath: el<HTMLInputElement>("f-key-path"),
   passphrase: el<HTMLInputElement>("f-passphrase"),
+  proxyJump: el<HTMLInputElement>("f-proxy-jump"),
   save: el<HTMLInputElement>("f-save"),
   hint: el<HTMLDivElement>("f-hint"),
 };
@@ -40,6 +43,7 @@ function el<T extends HTMLElement>(id: string): T {
 
 let api: BridgeApi | null = null;
 let client: EngineClient | null = null;
+const sessionRtt = new Map<string, number>();
 const sessions = new Map<string, SessionView>();
 let activeId: string | null = null;
 let seq = 0;
@@ -56,7 +60,12 @@ function setSessionStatus(text: string): void {
 
 function refreshSizeStatus(): void {
   const view = activeId ? sessions.get(activeId) : undefined;
-  statusSizeEl.textContent = view ? `${view.size.cols} × ${view.size.rows}` : "";
+  if (!view) {
+    statusSizeEl.textContent = "";
+    return;
+  }
+  const rtt = sessionRtt.get(view.id);
+  statusSizeEl.textContent = rtt === undefined ? `${view.size.cols} × ${view.size.rows}` : `${view.size.cols} × ${view.size.rows} · ${rtt} ms`;
 }
 
 async function ensureClient(): Promise<EngineClient> {
@@ -92,6 +101,26 @@ async function ensureClient(): Promise<EngineClient> {
 function handleEvent(evt: EngineEvent): void {
   if (evt.event === "hostkey.verify") {
     void promptHostKey(evt.data as unknown as HostKeyRequest);
+    return;
+  }
+  if (evt.event === "auth.kbdinteractive") {
+    void promptKbd(evt.data);
+    return;
+  }
+  if (evt.event === "auth.passphrase") {
+    void promptPass(evt.data);
+    return;
+  }
+  if (evt.event === "session.latency") {
+    const id = String(evt.data.id);
+    if (typeof evt.data.rttMs === "number") sessionRtt.set(id, evt.data.rttMs);
+    if (id === activeId) refreshSizeStatus();
+    return;
+  }
+  if (evt.event === "session.disconnected") {
+    const view = sessions.get(String(evt.data.id));
+    const name = view?.profile.name || view?.profile.host || "会话";
+    setSessionStatus(`${name} 连接已断开，可点击「重新连接」恢复`);
     return;
   }
   if (evt.event === "session.exit") {
@@ -133,7 +162,7 @@ function promptHostKey(req: HostKeyRequest): Promise<void> {
     lead.textContent = req.changed
       ? "请确认这是你预期的主机，再决定是否继续。"
       : "这台主机第一次连接。请核对指纹后再接受。";
-    const who = view ? `${view.profile.username}@` : "";
+    const who = view?.profile.username ? `${view.profile.username}@` : "";
     el("hk-host").textContent = `${who}${req.host}:${req.port}`;
     el("hk-alg").textContent = req.algorithm;
     el("hk-detail").textContent = req.fingerprint;
@@ -158,6 +187,75 @@ function promptHostKey(req: HostKeyRequest): Promise<void> {
     reject.onclick = () => void answer(false);
     hostkeyDialog.showModal();
     (req.changed ? reject : accept).focus();
+  });
+}
+
+/** keyboard-interactive / 2FA 动态表单：echo=false 的项渲染为密码框 */
+function promptKbd(data: Record<string, unknown>): Promise<void> {
+  return new Promise((resolve) => {
+    const id = String(data.id ?? "");
+    el("kbd-title").textContent = String(data.name || "身份验证（2FA）");
+    el("kbd-instructions").textContent = String(data.instructions || "");
+    const wrap = el("kbd-prompts");
+    wrap.replaceChildren();
+    const prompts = Array.isArray(data.prompts) ? (data.prompts as Array<{ prompt?: string; echo?: boolean }>) : [];
+    const inputs: HTMLInputElement[] = [];
+    prompts.forEach((item, index) => {
+      const field = document.createElement("div");
+      field.className = "field";
+      const label = document.createElement("label");
+      label.textContent = item.prompt || `输入 ${index + 1}`;
+      const input = document.createElement("input");
+      input.type = item.echo === false ? "password" : "text";
+      input.autocomplete = "off";
+      field.append(label, input);
+      wrap.appendChild(field);
+      inputs.push(input);
+    });
+
+    const done = async (responses: string[] | null) => {
+      kbdDialog.close();
+      try {
+        await client?.request("auth.kbdinteractive.respond", { id, responses });
+      } catch (err) {
+        setSessionStatus(`2FA 应答失败: ${String(err)}`);
+      }
+      resolve();
+    };
+    el("kbd-submit").onclick = () => void done(inputs.map((i) => i.value));
+    el("kbd-cancel").onclick = () => void done(null);
+    kbdDialog.oncancel = (e) => {
+      e.preventDefault();
+      void done(null);
+    };
+    kbdDialog.showModal();
+    inputs[0]?.focus();
+  });
+}
+
+function promptPass(data: Record<string, unknown>): Promise<void> {
+  return new Promise((resolve) => {
+    const id = String(data.id ?? "");
+    el("pass-prompt").textContent = String(data.prompt || "请输入私钥口令");
+    const input = el<HTMLInputElement>("pass-input");
+    input.value = "";
+    const done = async (value: string | null) => {
+      passDialog.close();
+      try {
+        await client?.request("auth.passphrase.respond", { id, passphrase: value });
+      } catch (err) {
+        setSessionStatus(`私钥口令应答失败: ${String(err)}`);
+      }
+      resolve();
+    };
+    el("pass-ok").onclick = () => void done(input.value || null);
+    el("pass-cancel").onclick = () => void done(null);
+    passDialog.oncancel = (e) => {
+      e.preventDefault();
+      void done(null);
+    };
+    passDialog.showModal();
+    input.focus();
   });
 }
 
@@ -204,7 +302,7 @@ function renderConnections(): void {
 
     const meta = document.createElement("div");
     meta.className = "conn-meta";
-    meta.textContent = `${profile.username}@${profile.host}:${profile.port}`;
+    meta.textContent = targetLabel(profile);
     body.append(name, meta);
 
     const actions = document.createElement("div");
@@ -247,14 +345,21 @@ function setAuthKind(kind: AuthKind): void {
   el("auth-key").hidden = kind !== "key";
 }
 
+function targetLabel(profile: ConnectionProfile): string {
+  const user = profile.username ? `${profile.username}@` : "";
+  const port = profile.port ? `:${profile.port}` : "";
+  return `${user}${profile.host}${port}`;
+}
+
 function resetForm(): void {
   f.name.value = "";
   f.host.value = "";
-  f.port.value = "22";
+  f.port.value = "";
   f.username.value = "";
   f.secret.value = "";
   f.keyPath.value = "";
   f.passphrase.value = "";
+  f.proxyJump.value = "";
   f.save.checked = false;
   f.hint.textContent = "";
   setAuthKind("password");
@@ -263,11 +368,12 @@ function resetForm(): void {
 function fillForm(profile: ConnectionProfile): void {
   f.name.value = profile.name;
   f.host.value = profile.host;
-  f.port.value = String(profile.port);
-  f.username.value = profile.username;
+  f.port.value = profile.port ? String(profile.port) : "";
+  f.username.value = profile.username ?? "";
   f.keyPath.value = profile.privateKeyPath ?? "";
   f.secret.value = "";
   f.passphrase.value = "";
+  f.proxyJump.value = profile.proxyJump ?? "";
   f.save.checked = true;
   setAuthKind(profile.authKind);
 }
@@ -281,7 +387,8 @@ function openDialog(profile?: ConnectionProfile): void {
   connectDialog.showModal();
   if (!profile) f.host.focus();
   else if (profile.authKind === "password") f.secret.focus();
-  else f.keyPath.focus();
+  else if (profile.authKind === "key") f.keyPath.focus();
+  else f.host.focus();
 }
 
 async function connectSaved(profile: ConnectionProfile): Promise<void> {
@@ -301,15 +408,16 @@ async function connectSaved(profile: ConnectionProfile): Promise<void> {
 
 async function submitConnect(): Promise<void> {
   const profile: ConnectionProfile = {
-    name: f.name.value.trim() || `${f.username.value}@${f.host.value}`,
+    name: f.name.value.trim() || `${f.username.value ? f.username.value + "@" : ""}${f.host.value.trim()}`,
     host: f.host.value.trim(),
-    port: Number(f.port.value) || 22,
-    username: f.username.value.trim(),
+    port: f.port.value.trim() ? Number(f.port.value) : undefined,
+    username: f.username.value.trim() || undefined,
     authKind,
     privateKeyPath: f.keyPath.value.trim() || undefined,
+    proxyJump: f.proxyJump.value.trim() || undefined,
   };
-  if (!profile.host || !profile.username) {
-    f.hint.textContent = "主机和用户名必填";
+  if (!profile.host) {
+    f.hint.textContent = "主机必填（可填 IP 或 ssh config 别名）";
     return;
   }
   if (profile.authKind === "key" && !profile.privateKeyPath) {
@@ -317,8 +425,10 @@ async function submitConnect(): Promise<void> {
     return;
   }
 
-  let secret = profile.authKind === "password" ? f.secret.value : f.passphrase.value;
-  if (!secret && api) secret = (await api.revealSecret(profile.name)) ?? "";
+  let secret = profile.authKind === "password" ? f.secret.value : profile.authKind === "key" ? f.passphrase.value : "";
+  if (!secret && (profile.authKind === "password" || profile.authKind === "key") && api) {
+    secret = (await api.revealSecret(profile.name)) ?? "";
+  }
 
   if (f.save.checked && api) {
     const res = await api.saveConnection(profile, secret || null);
@@ -334,6 +444,25 @@ async function submitConnect(): Promise<void> {
 
   connectDialog.close();
   await startSession(profile, secret);
+}
+
+function buildAuth(profile: ConnectionProfile, secret: string): OpenSessionParams["auth"] {
+  switch (profile.authKind) {
+    case "password":
+      return { type: "password", password: secret };
+    case "key":
+      return {
+        type: "key",
+        ...(profile.privateKeyPath ? { privateKeyPath: profile.privateKeyPath } : {}),
+        ...(secret ? { passphrase: secret } : {}),
+      };
+    case "agent":
+      return { type: "agent" };
+    case "keyboard-interactive":
+      return { type: "keyboard-interactive" };
+    default:
+      return { type: "auto" };
+  }
 }
 
 async function startSession(profile: ConnectionProfile, secret: string): Promise<void> {
@@ -353,30 +482,24 @@ async function startSession(profile: ConnectionProfile, secret: string): Promise
   activate(id);
   renderTabs();
   emptyEl.hidden = true;
-  setSessionStatus(`正在连接 ${profile.username}@${profile.host}:${profile.port} ...`);
+  setSessionStatus(`正在连接 ${targetLabel(profile)} ...`);
 
   const { cols, rows } = view.size;
   const params: OpenSessionParams = {
     id,
     host: profile.host,
-    port: profile.port,
-    username: profile.username,
     cols,
     rows,
-    auth:
-      profile.authKind === "password"
-        ? { type: "password", password: secret }
-        : {
-            type: "key",
-            privateKeyPath: profile.privateKeyPath ?? "",
-            ...(secret ? { passphrase: secret } : {}),
-          },
+    auth: buildAuth(profile, secret),
+    ...(profile.port ? { port: profile.port } : {}),
+    ...(profile.username ? { username: profile.username } : {}),
+    ...(profile.proxyJump ? { proxyJump: profile.proxyJump } : {}),
   };
 
   try {
-    const result = await c.request<{ id: string; channel: number }>("session.open", { ...params });
+    const result = await c.request<OpenSessionResult>("session.open", { ...params });
     view.attach(result.channel);
-    setSessionStatus(`${profile.username}@${profile.host}:${profile.port}`);
+    setSessionStatus(result.target ?? targetLabel(profile));
   } catch (err) {
     view.fail(String(err));
     setSessionStatus(`${profile.name} 连接失败: ${String(err)}`);
@@ -391,7 +514,7 @@ function activate(id: string): void {
   sessions.forEach((view, key) => (key === id ? view.show() : view.hide()));
   const view = sessions.get(id)!;
   if (view.state === "open") {
-    setSessionStatus(`${view.profile.username}@${view.profile.host}:${view.profile.port}`);
+    setSessionStatus(targetLabel(view.profile));
     view.focus();
   }
   renderTabs();

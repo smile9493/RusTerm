@@ -59,13 +59,13 @@
           </div>
           <div class="field field-port">
             <label for="f-port">端口</label>
-            <input id="f-port" type="number" value="22" min="1" max="65535" />
+            <input id="f-port" type="number" placeholder="22" min="1" max="65535" />
           </div>
         </div>
 
         <div class="field">
           <label for="f-host">主机</label>
-          <input id="f-host" placeholder="192.168.2.10" autocomplete="off" />
+          <input id="f-host" placeholder="192.168.2.10 或 ~/.ssh/config 别名" autocomplete="off" />
         </div>
 
         <div class="field">
@@ -78,6 +78,9 @@
           <div class="seg" id="f-auth-kind" role="radiogroup" aria-label="认证方式">
             <button type="button" data-value="password" class="active">密码</button>
             <button type="button" data-value="key">私钥</button>
+            <button type="button" data-value="agent">Agent</button>
+            <button type="button" data-value="keyboard-interactive">2FA</button>
+            <button type="button" data-value="auto">自动</button>
           </div>
         </div>
 
@@ -95,6 +98,11 @@
             <label for="f-passphrase">私钥口令（可选）</label>
             <input id="f-passphrase" type="password" autocomplete="off" />
           </div>
+        </div>
+
+        <div class="field">
+          <label for="f-proxy-jump">ProxyJump 跳板（可选）</label>
+          <input id="f-proxy-jump" placeholder="留空则读 ~/.ssh/config，格式 user@跳板:22" autocomplete="off" />
         </div>
 
         <label class="checkbox">
@@ -133,6 +141,33 @@
       <div class="dialog-actions">
         <button type="button" id="hk-reject">拒绝</button>
         <button type="button" class="primary" id="hk-accept">接受并连接</button>
+      </div>
+    </dialog>
+
+    <dialog id="kbd-dialog">
+      <div class="dialog-head">
+        <h3 id="kbd-title">身份验证</h3>
+        <p id="kbd-instructions"></p>
+      </div>
+      <div id="kbd-prompts"></div>
+      <div class="dialog-actions">
+        <button type="button" id="kbd-cancel">取消</button>
+        <button type="button" class="primary" id="kbd-submit">提交</button>
+      </div>
+    </dialog>
+
+    <dialog id="pass-dialog">
+      <div class="dialog-head">
+        <h3>私钥口令</h3>
+        <p id="pass-prompt"></p>
+      </div>
+      <div class="field">
+        <label for="pass-input">口令（留空取消）</label>
+        <input id="pass-input" type="password" autocomplete="off" />
+      </div>
+      <div class="dialog-actions">
+        <button type="button" id="pass-cancel">取消</button>
+        <button type="button" class="primary" id="pass-ok">确定</button>
       </div>
     </dialog>
 

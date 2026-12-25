@@ -146,13 +146,19 @@ export class EngineClient {
 export type OpenSessionParams = {
   id: string;
   host: string;
-  port: number;
-  username: string;
-  auth:
+  port?: number;
+  username?: string;
+  auth?:
     | { type: "password"; password: string }
-    | { type: "key"; privateKeyPath: string; passphrase?: string };
+    | { type: "key"; privateKeyPath?: string; privateKey?: string; passphrase?: string }
+    | { type: "agent"; fingerprint?: string }
+    | { type: "keyboard-interactive" }
+    | { type: "auto" };
+  useSshConfig?: boolean;
+  keepaliveSecs?: number;
+  proxyJump?: string;
   cols: number;
   rows: number;
 };
 
-export type OpenSessionResult = { id: string; channel: number };
+export type OpenSessionResult = { id: string; channel: number; target?: string };
