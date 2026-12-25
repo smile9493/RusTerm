@@ -21,6 +21,7 @@ export class EngineClient {
   private pending = new Map<string, Pending>();
   private binary = new Set<BinaryListener>();
   private events = new Set<EventListener>();
+  private connectWait: Promise<void> | null = null;
 
   constructor(private readonly port: number) {}
 
@@ -33,10 +34,20 @@ export class EngineClient {
   }
 
   async connect(): Promise<void> {
-    if (this.ws && this.ws.readyState <= WebSocket.OPEN) return;
+    // 主进程重启引擎会换 token；每次真正建连都重新向主进程取，避免沿用旧令牌。
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) return;
+    if (this.ws && this.ws.readyState === WebSocket.CONNECTING && this.connectWait) {
+      return this.connectWait;
+    }
+    if (this.ws && this.ws.readyState !== WebSocket.CLOSED) {
+      this.ws.close();
+      this.ws = null;
+    }
+
     const token = await this.resolveToken();
-    return new Promise<void>((resolve, reject) => {
+    this.connectWait = new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(`ws://127.0.0.1:${this.port}/?token=${encodeURIComponent(token)}`);
+      this.ws = ws;
       ws.binaryType = "arraybuffer";
       ws.onopen = () => {
         this.ws = ws;
@@ -44,13 +55,16 @@ export class EngineClient {
       };
       ws.onerror = () => reject(new Error(`无法连接引擎端口 ${this.port}（令牌无效或引擎未启动）`));
       ws.onclose = () => {
-        this.ws = null;
+        if (this.ws === ws) this.ws = null;
         for (const p of this.pending.values()) p.reject(new Error("连接引擎失败"));
         this.pending.clear();
         this.onCloseHandlers.forEach((h) => h());
       };
       ws.onmessage = (event) => this.handle(event.data);
+    }).finally(() => {
+      this.connectWait = null;
     });
+    return this.connectWait;
   }
 
   private handle(data: unknown): void {
@@ -137,9 +151,14 @@ export class EngineClient {
     return this.ws?.readyState === WebSocket.OPEN;
   }
 
+  get listenPort(): number {
+    return this.port;
+  }
+
   close(): void {
-    this.ws?.close();
+    const ws = this.ws;
     this.ws = null;
+    ws?.close();
   }
 }
 

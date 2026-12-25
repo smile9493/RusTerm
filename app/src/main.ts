@@ -4,7 +4,14 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import path from "node:path";
-import type { AppSettings, ConnectionProfile, Snippet } from "./shared";
+import {
+  emptyWorkspace,
+  sanitizeWorkspace,
+  type AppSettings,
+  type ConnectionProfile,
+  type Snippet,
+  type WorkspaceState,
+} from "./shared";
 
 type StoredProfile = ConnectionProfile & { secretEnc?: string; passphraseEnc?: string };
 
@@ -22,10 +29,15 @@ let engine: ChildProcess | null = null;
 let enginePort: number | null = null;
 let engineToken: string | null = null;
 let quitting = false;
+let latestWorkspace: WorkspaceState = emptyWorkspace();
 
 function engineCandidates(): string[] {
   const root = path.join(__dirname, "..", "..");
+  const packaged = app.isPackaged
+    ? [path.join(process.resourcesPath, "rus-term-engine.exe")]
+    : [];
   return [
+    ...packaged,
     process.env.RUS_TERM_ENGINE ?? "",
     path.join(root, "engine", "target", "x86_64-pc-windows-msvc", "release", "rus-term-engine.exe"),
     path.join(root, "engine", "target", "release", "rus-term-engine.exe"),
@@ -64,6 +76,7 @@ function startEngine(): void {
   console.log(`[engine] spawning ${enginePath}`);
   // stdin 必须是 pipe：引擎靠 stdin EOF 判断父进程是否已退出
   engine = spawn(enginePath, [], {
+    cwd: app.getPath("home"),
     stdio: ["pipe", "pipe", "pipe"],
     env: { ...process.env, RUS_TERM_AUTH_TOKEN: engineToken },
   });
@@ -129,7 +142,7 @@ function decryptSecret(stored: string): string | null {
 
 function registerVaultIpc(): void {
   ipcMain.handle("vault:list", (): ConnectionProfile[] =>
-    readVault().map(({ secretEnc: _secret, ...profile }) => profile),
+    readVault().map(({ secretEnc: _secret, passphraseEnc: _pass, ...profile }) => profile),
   );
 
   ipcMain.handle(
@@ -288,6 +301,37 @@ function defaultSnippets(): Snippet[] {
   ];
 }
 
+// ---------- 工作区（标签 / 布局，不含口令） ----------
+
+function workspaceFile(): string {
+  return path.join(app.getPath("userData"), "workspace.json");
+}
+
+function readWorkspace(): WorkspaceState {
+  try {
+    return sanitizeWorkspace(JSON.parse(readFileSync(workspaceFile(), "utf8")) as unknown);
+  } catch {
+    return emptyWorkspace();
+  }
+}
+
+function writeWorkspace(state: WorkspaceState): void {
+  mkdirSync(path.dirname(workspaceFile()), { recursive: true });
+  writeFileSync(workspaceFile(), JSON.stringify(state, null, 2), "utf8");
+}
+
+function registerWorkspaceIpc(): void {
+  latestWorkspace = readWorkspace();
+
+  ipcMain.handle("workspace:get", (): WorkspaceState => readWorkspace());
+
+  ipcMain.handle("workspace:save", (_event, raw: unknown) => {
+    latestWorkspace = sanitizeWorkspace(raw);
+    writeWorkspace(latestWorkspace);
+    return { ok: true };
+  });
+}
+
 // ---------- 窗口 ----------
 
 function createWindow(): void {
@@ -330,6 +374,7 @@ app.whenReady().then(() => {
   ipcMain.handle("engine:get-port", () => enginePort);
   ipcMain.handle("engine:get-token", () => engineToken);
   registerVaultIpc();
+  registerWorkspaceIpc();
   startEngine();
   createWindow();
 
@@ -342,7 +387,26 @@ app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
 });
 
-app.on("before-quit", () => {
+let quitFlushStarted = false;
+
+app.on("before-quit", (event) => {
   quitting = true;
-  engine?.kill();
+  if (quitFlushStarted || !mainWindow || mainWindow.isDestroyed()) {
+    writeWorkspace(latestWorkspace);
+    engine?.kill();
+    return;
+  }
+  event.preventDefault();
+  quitFlushStarted = true;
+  void mainWindow.webContents
+    .executeJavaScript(
+      "typeof window.rusTermFlushWorkspace === 'function' ? window.rusTermFlushWorkspace() : null",
+      true,
+    )
+    .catch(() => undefined)
+    .finally(() => {
+      writeWorkspace(latestWorkspace);
+      engine?.kill();
+      app.quit();
+    });
 });

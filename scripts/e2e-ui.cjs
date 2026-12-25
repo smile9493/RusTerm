@@ -14,6 +14,8 @@
  *  7. 状态面板：后台 exec 驱动的 CPU/内存数据出现
  *  8. Snippets：新增片段并发送到当前终端
  *  9. 主题设置：切换 One Dark / 深色 -> 保存 -> 校验 data-theme-mode
+ * 10. 杀掉引擎进程，窗口保留并按原分屏重新登录
+ * 11. 同一 userData 退出再开，标签数与分屏窗格数恢复
  */
 const { _electron: electron } = require("../app/node_modules/playwright-core");
 const { execFileSync } = require("node:child_process");
@@ -39,6 +41,46 @@ function sshAdmin(cmd) {
 
 function log(step) {
   console.log(`[e2e-ui] ${step}`);
+}
+
+function findEnginePids(rootPid) {
+  if (process.platform === "win32") {
+    const out = execFileSync(
+      "powershell",
+      [
+        "-NoProfile",
+        "-Command",
+        "$procs = Get-CimInstance Win32_Process; $queue = New-Object System.Collections.Generic.Queue[int]; $queue.Enqueue(" +
+          Number(rootPid) +
+          "); $seen = @{}; while ($queue.Count -gt 0) { $procId = $queue.Dequeue(); if ($seen.ContainsKey($procId)) { continue }; $seen[$procId] = $true; foreach ($p in $procs) { if ($p.ParentProcessId -eq $procId) { $queue.Enqueue([int]$p.ProcessId); if ($p.Name -match 'rus-term-engine') { $p.ProcessId } } } }",
+      ],
+      { encoding: "utf8" },
+    );
+    return out
+      .split(/\s+/)
+      .map((value) => Number(value))
+      .filter((pid) => Number.isInteger(pid) && pid > 0);
+  }
+  try {
+    const out = execFileSync("pgrep", ["-P", String(rootPid)], { encoding: "utf8" });
+    const children = out
+      .split(/\s+/)
+      .map((value) => Number(value))
+      .filter((pid) => Number.isInteger(pid) && pid > 0);
+    const found = [];
+    for (const pid of children) {
+      try {
+        const cmd = execFileSync("ps", ["-o", "args=", "-p", String(pid)], { encoding: "utf8" });
+        if (/rus-term-engine/.test(cmd)) found.push(pid);
+      } catch {
+        // ignore
+      }
+      found.push(...findEnginePids(pid));
+    }
+    return found;
+  } catch {
+    return [];
+  }
 }
 
 function assert(cond, msg) {
@@ -298,6 +340,57 @@ async function main() {
     const revealed = await page.evaluate(() => window.rusTerm.revealPassphrase("e2e-build"));
     assert(!revealed, "无口令私钥口令应为空值");
     log("连接配置 safeStorage 持久化验证通过");
+
+    // 8. 杀掉引擎进程，窗口应保留并按原分屏重新登录
+    const panesBeforeHeal = await page.locator(".pane-leaf").count();
+    const enginePids = findEnginePids(electronApp.process().pid);
+    assert(enginePids.length > 0, "应能找到 rus-term-engine 进程");
+    log(`杀掉引擎 pid: ${enginePids.join(",")}`);
+    for (const pid of enginePids) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // 进程可能已退出
+      }
+    }
+    await page.waitForFunction(
+      () => /引擎就绪\s+127\.0\.0\.1:\d+/.test(document.getElementById("status-engine")?.textContent || ""),
+      null,
+      { timeout: 25_000 },
+    );
+    await page.waitForFunction(
+      () => document.querySelectorAll(".pane-leaf").length >= 1 && document.querySelector(".tab.open") !== null,
+      null,
+      { timeout: 30_000 },
+    );
+    const panesAfterHeal = await page.locator(".pane-leaf").count();
+    log(`引擎重启后窗格数: ${panesAfterHeal}`);
+    assert(panesAfterHeal === panesBeforeHeal, `引擎重启后窗格数应保持 ${panesBeforeHeal}，实际 ${panesAfterHeal}`);
+    await page.screenshot({ path: path.join(shotsDir, "08-engine-heal.png") });
+
+    // 9. 同一 userData 退出再开，标签与分屏应恢复
+    await page.waitForTimeout(800);
+    const tabsBeforeQuit = await page.locator("#tabs .tab").count();
+    await electronApp.close();
+    electronApp = null;
+    electronApp = await electron.launch({
+      args: ["--no-sandbox", `--user-data-dir=${userData}`, path.join(appDir, "dist", "main.js")],
+      cwd: appDir,
+      timeout: 30_000,
+    });
+    const page2 = await electronApp.firstWindow();
+    pageRef = page2;
+    await page2.waitForSelector("#empty-new, #tabs .tab", { timeout: 15_000 });
+    await page2.waitForFunction(
+      (expected) =>
+        document.querySelectorAll("#tabs .tab").length === expected.tabs &&
+        document.querySelectorAll(".pane-leaf").length === expected.panes &&
+        document.querySelector(".tab.open") !== null,
+      { tabs: tabsBeforeQuit, panes: panesBeforeHeal },
+      { timeout: 30_000 },
+    );
+    log(`工作区恢复: tabs=${tabsBeforeQuit} panes=${panesBeforeHeal}`);
+    await page2.screenshot({ path: path.join(shotsDir, "09-workspace-restore.png") });
 
     assert(errors.length === 0, `渲染进程出现错误: ${errors.join("\n")}`);
     log("ALL E2E UI CHECKS PASSED");

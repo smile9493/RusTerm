@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from "electron";
-import type { AppSettings, BridgeApi, ConnectionProfile, Snippet } from "./shared";
+import type { AppSettings, BridgeApi, ConnectionProfile, Snippet, WorkspaceState } from "./shared";
 
 const api: BridgeApi = {
   getEnginePort: () => ipcRenderer.invoke("engine:get-port"),
@@ -27,6 +27,8 @@ const api: BridgeApi = {
   onNativeThemeChanged: (cb) => {
     ipcRenderer.on("native-theme:changed", (_event, dark: boolean) => cb(dark));
   },
+  getWorkspace: () => ipcRenderer.invoke("workspace:get"),
+  saveWorkspace: (state: WorkspaceState) => ipcRenderer.invoke("workspace:save", state),
 };
 
 contextBridge.exposeInMainWorld("rusTerm", api);

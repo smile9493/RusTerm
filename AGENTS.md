@@ -83,4 +83,4 @@ scp -i ~/.ssh/rterm_1panel root@192.168.2.227:/root/work/RusTerm/engine/target/x
   - 服务器监控（`engine/src/stats.rs`）：后台 `session.exec` 采样 `/proc`（CPU/内存/磁盘/网络速率/uptime），推送 `server.stats`，不影响交互终端
   - 前端：连接口令与私钥口令 `safeStorage` 加密持久化、二叉树分屏（`split-layout.ts`）、Snippets 命令片段、应用内浅/深/跟随系统主题切换 + Argus/One Dark/Solarized 配色、终端搜索（`Ctrl+F`）、右侧四面板工具栏（SFTP / 隧道 / 监控 / 片段）
   - 测试：`tests/e2e/test_stage3.py`（引擎 WS 层）与 `node scripts/e2e-ui.cjs`（Windows 本机 Playwright 驱动 Electron 全流程，SSH 密钥默认取 `~/.ssh/rterm_1panel`，可用 `RTERM_SSH_KEY` 覆盖）
-- 下一步 Phase 4：打包发布（electron-builder + cargo-xwin 产物）、会话恢复
+- Phase 4 完成（0.2.0）：打包态从 `resources/rus-term-engine.exe` 拉起引擎；引擎崩溃后自动重连并按原配置重新登录各窗格（保留分屏树）；退出后用 `userData/workspace.json` 恢复标签与分屏布局（不含口令、不保留回滚、不重放隧道）；`electron-builder` 产出未签名 NSIS 安装包与便携版（`scripts/pack-win.ps1`）
