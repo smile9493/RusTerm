@@ -28,6 +28,7 @@ Thumbs.db
 
 # temp
 .tmp/
+.e2e-artifacts/
 
 # python tests
 __pycache__/

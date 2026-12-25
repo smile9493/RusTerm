@@ -153,7 +153,7 @@ class Client:
                 self.send_req("hk-" + str(evt["data"]["id"]), "hostkey.respond", {
                     "id": evt["data"]["id"], "accept": accept, "remember": remember,
                 })
-            elif evt["event"] in ("session.exit", "session.error"):
+            else:
                 self.events.append(evt)
         return handler
 
