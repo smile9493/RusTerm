@@ -21,6 +21,7 @@ PORT=$(ssh "${SSH_OPTS[@]}" "$HOST" "
   for _ in \$(seq 50); do grep -q listening $OUT 2>/dev/null && break; sleep 0.1; done
   sed -n 's/.*\"port\":\([0-9]*\).*/\1/p' $OUT
 ")
+TOKEN=$(ssh "${SSH_OPTS[@]}" "$HOST" "sed -n 's/.*\"token\":\"\([0-9a-f]*\)\".*/\1/p' $OUT")
 
 if [[ -z "$PORT" ]]; then
   echo "engine failed to start; see $HOST:$LOG" >&2
@@ -34,5 +35,5 @@ cleanup() {
 trap cleanup EXIT
 
 echo "[2/2] tunnel 127.0.0.1:$PORT -> $HOST:127.0.0.1:$PORT"
-echo "run: cd app && RUS_TERM_ENGINE_PORT=$PORT npm start"
+echo "run: cd app && RUS_TERM_ENGINE_PORT=$PORT RUS_TERM_ENGINE_TOKEN=$TOKEN npm start"
 ssh "${SSH_OPTS[@]}" -o ExitOnForwardFailure=yes -N -L "127.0.0.1:$PORT:127.0.0.1:$PORT" "$HOST"

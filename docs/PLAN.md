@@ -2,6 +2,16 @@
 
 架构：方案 B —— 独立 Rust 引擎进程（russh）+ Electron/TypeScript 前端（xterm.js）。
 
+## 阶段 1 底座（2026-12-26 验收）
+
+最小端到端闭环：打开窗口 → 填 IP/账号/密码 → xterm.js 里敲命令 + 窗口缩放。
+
+- [x] 进程与鉴权：主进程 spawn 引擎并注入 `RUS_TERM_AUTH_TOKEN`（32 字节随机），读 stdout 的 `{event,port,token}`；引擎监听 **stdin EOF 自动退出**（实测 rc=0、无孤儿进程）；WS 握手缺令牌或错令牌一律 **HTTP 401** 拒绝
+- [x] 双平面协议：Text Frame 走 JSON-RPC；Binary Frame 帧头 **5 字节** = `[u8 kind][u32 channel BE]`，kind 1=输出、2=输入（输入也可继续用 `session.write`）
+- [x] 单通道终端：引擎侧口令认证 + `request_pty` + `request_shell` + `window_change`；前端 `app/src/minimal.html` 为最简单终端（顶部一条表单 + 一个 xterm + FitAddon），用 `npm run start:minimal` 或 `electron . --minimal` 启动，不影响已有的侧栏/标签界面
+
+验收证据（Windows 本机 → 192.168.2.227:22，CDP 驱动）：状态 `已连接（通道 1）`；二进制输入帧送达（远端 `rterm-min1=MINIMAL_OK`）；缩放生效（`stty size` 41×135 → 49×175）；`exit` 后 `会话结束 code=0`。
+
 ## 里程碑
 
 ### Phase 0 — 工程骨架（完成 2026-12-25）
