@@ -39,9 +39,19 @@ scripts/build-engine.sh
 # 前端：本地构建（纯 JS/TS，不需要 Rust）
 cd app && npm install && npm run build && npm start
 
-# UI E2E（需可运行的引擎、本机或指定 SSH，以及图形显示）
-# Linux 云主机可本地 cargo build 引擎；Windows 开发机仍不跑 cargo
+# UI E2E（Phase 6 起完全自包含：自动拉起本地临时 rus-term-test-sshd，监听 127.0.0.1 随机端口，
+# 不修改任何机器的 ~/.ssh/authorized_keys，也不默认连接 192.168.2.227）
+# 前置：dist/rus-term-engine.exe（或 Linux 的 dist/rus-term-engine）与 dist/rus-term-test-sshd(.exe) 已就位
 node scripts/e2e-ui.cjs
+
+# 如需对手工指定的局域网主机做回归（旧模式），显式设置：
+#   RUS_TERM_TEST_HOST=192.168.2.227 node scripts/e2e-ui.cjs
+
+# Windows OpenSSH Agent 命名管道端到端认证（Pageant 进程在跑则记录，未安装自动跳过）：
+node scripts/e2e-win-agent.cjs
+
+# 引擎侧 Python E2E（Linux 本机 / 构建机执行，自动启动临时 sshd 于随机端口，使用临时 host key 与临时 authorized_keys）：
+tests/e2e/run.sh ./engine/target/release/rus-term-engine
 ```
 
 改前端时可以不依赖本机的 Windows 引擎：`scripts/remote-engine.sh` 会在构建机启动 Linux 引擎并建 SSH 隧道，然后 `cd app && RUS_TERM_ENGINE_PORT=<脚本打印的端口> npm start` 附加上去（注意 known_hosts 与 `privateKeyPath` 按构建机的路径解析）。
@@ -68,24 +78,52 @@ scp -i ~/.ssh/rterm_1panel root@192.168.2.227:/root/work/RusTerm/engine/target/r
 - [docs/PLAN.md](docs/PLAN.md)：分阶段规划
 - [docs/STYLE.md](docs/STYLE.md)：界面风格参考（提取自 Argus 应用视觉体系）
 
-## 安装（0.2.0）
+## 安装与打包（0.4.0，支持 Windows + Linux；macOS 仅预留配置）
 
-Windows 开发机不编译 Rust。先把构建机产出的引擎放到 `dist/rus-term-engine.exe`，再打包：
+当前版本：`0.4.0`（桌面端版本号，见 `app/package.json`）。安装包**未代码签名**，Windows SmartScreen 可能提示「Windows 已保护你的电脑」，选「更多信息」→「仍要运行」即可。
+
+### Windows（NSIS 安装包 + 便携版）
+
+Windows 开发机不编译 Rust。先把构建机交叉编译产出的引擎放到 `dist/rus-term-engine.exe`，再打包：
 
 ```powershell
 # 构建机交叉编译后拉回
 scp -i ~/.ssh/rterm_1panel root@192.168.2.227:/root/work/RusTerm/engine/target/x86_64-pc-windows-msvc/release/rus-term-engine.exe dist/
 
-# 本机打包（需已 npm install）
-powershell -File scripts/pack-win.ps1
+# 本机打包（需已 cd app && npm install）
+powershell -ExecutionPolicy Bypass -File scripts/pack-win.ps1
 ```
 
 产物在 `app/release/`：
 
-- `RusTerm-Setup-0.2.0.exe`：NSIS 安装包（按用户安装，开始菜单快捷方式）
-- `RusTerm-0.2.0-portable.exe`：便携版，单文件直接运行
+- `RusTerm-Setup-0.4.0.exe`：NSIS 安装包（按用户安装，开始菜单快捷方式）
+- `RusTerm-0.4.0-portable.exe`：便携版，单文件直接运行
 
-两者都会从 `resources/rus-term-engine.exe` 拉起引擎。当前安装包**未签名**，Windows SmartScreen 可能提示「Windows 已保护你的电脑」，选「更多信息」→「仍要运行」即可。
+两者都会从 `resources/rus-term-engine.exe` 拉起引擎（已由 `scripts/e2e-ui.cjs` 末尾的 `runPackagedSmoke` 断言验证）。
+
+### Linux（AppImage + deb）
+
+在 Linux 构建机或 CI 的 `ubuntu-latest` 上执行（脚本内部会运行 `cargo build --release`、复制 `rus-term-engine` 到 `dist/`、`npm run build` 并执行 `electron-builder --linux AppImage deb`）：
+
+```bash
+bash scripts/pack-linux.sh
+```
+
+产物在 `app/release/`：
+
+- `RusTerm-0.4.0-x86_64.AppImage`
+- `rus-term-app_0.4.0_amd64.deb`
+
+打包后应用从 `resources/rus-term-engine` 拉起 Linux 引擎。桌面环境缺少系统 OpenSSH 时也不影响 SSH 连接（引擎自带 russh 协议栈）。
+
+### CI 与 macOS 预留
+
+`.github/workflows/ci.yml` 定义两条流水线（不编 macOS）：
+
+- `ubuntu-latest`：`cargo test`、引擎临时 `sshd` E2E、Linux AppImage/deb 打包、无头拉起引擎冒烟。
+- `windows-latest`：CI runner 上用 Rust 1.91.0 编译 Windows 引擎与 `rus-term-test-sshd`（不改变「本机开发机不装 Rust」约定）、`npm run build`、自包含 UI E2E、Windows Agent 命名管道 E2E、NSIS/便携版打包及 `resources` 冒烟。
+
+`electron-builder.config.cjs` 中保留了 `mac` 配置块（`target: []`），待有 Mac runner 后再开启 macOS 构建与公证。
 
 ## 0.2.0 发布说明
 
@@ -103,3 +141,5 @@ powershell -File scripts/pack-win.ps1
 - [x] Phase 2：Electron 前端接线（连接表单、标签页、终端输入输出、resize、hostkey 弹窗、safeStorage 凭据）；界面已按 Argus 风格重做
 - [x] Phase 3：SFTP、隧道转发、分屏、片段、主题/搜索、服务器监控
 - [x] Phase 4：可安装、可恢复（NSIS / 便携版、引擎自愈、工作区还原；0.2.0）
+- [x] Phase 5：Connection 与 PTY 解耦（A2）、隧道/SFTP 一级化（C）、唯一 WS 收到主进程 + MessagePort（D）；0.2.1
+- [x] Phase 6：日常手感与生产力（分屏比例/Alt 导航/Ctrl+Shift+T、OSC 标题/标签拖拽/分组/并行恢复/`startupCommand`、WebGL/会话日志、SFTP 拖拽与目录递归、Snippets 增强）+ 自包含测试 + Windows/Linux 打包与 CI + GitHub Release 检查更新（0.4.0）

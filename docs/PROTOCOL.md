@@ -331,6 +331,14 @@
 - 输入也可继续用文本帧 `session.write`，两条路在引擎侧等价（都投递 `SessionCmd::Data`）。**自 Phase 5 起产品默认路径走二进制 `0x01`**：渲染进程键盘输入经 `MessagePort` 到主进程，主进程封装 `0x01` 二进制帧发往引擎 WS；`session.write` 仅留给兼容调用方。
 - ProxyCommand 参数切分（Phase 0.2.1 修复）：支持单引号、双引号与反斜杠转义（含带空格可执行文件路径），保留 `%h`/`%p`/`%u`/`%%` 展开，拒绝包含换行符或引号未闭合的命令。
 
+## Phase 6（0.4.0）协议说明：无新增引擎 RPC
+
+Phase 6 未新增、未修改任何引擎 JSON-RPC 方法、事件或二进制帧格式，`PROTOCOL_VERSION` 仍为 `1`。新增的用户可感知行为均在前端（主进程 / 渲染进程）实现：
+
+- **`Profile.startupCommand`（启动命令）**：属于前端连接配置，不传给 `session.open` / `connection.open`。前端在 PTY `attach` 成功并收到 `session.open` 成功后，经现有二进制 `0x01`（或 `session.write`）向该 PTY 发送 `<startupCommand>\n`（例如 `tmux new -As rusterm`）。工作区恢复与引擎自愈重登后同样在前端重发；引擎侧不感知该字段。
+- **SFTP 目录递归与同名冲突策略**：目录遍历、远端 `sftp.mkdir`（已存在忽略）与「覆盖 / 跳过 / 取消」判断全部在前端编排，底层仍复用 `sftp.upload` / `sftp.download`（128 KiB 分块）与 `overwrite` 参数。无同名冲突时前端不再弹确认框。
+- **会话日志落盘**：PTY 原始输出字节（`0x02` / `0x03` 帧载荷）在主进程侧旁路追加写入 `userData/session-logs/`（默认关闭），不经过引擎新增接口，也不记录任何口令/凭据字段。
+
 ## 版本
 
 - `PROTOCOL_VERSION = 1`（`engine.ping` 返回 `protocol: 1`）。

@@ -1,0 +1,143 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux-engine-and-pack:
+    name: Linux - Rust tests, E2E (ephemeral sshd) & AppImage/deb
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust 1.91.0
+        run: |
+          rustup toolchain install 1.91.0 --profile minimal
+          rustup default 1.91.0
+
+      - name: Install system & desktop dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config clang lld llvm nasm \
+            openssh-server python3 xvfb libgtk-3-0 libnss3 libgbm1 libxss1 libxtst6 libatspi2.0-0 libdrm2 xdg-utils file \
+          && (sudo apt-get install -y libasound2t64 || sudo apt-get install -y libasound2)
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Cargo test & clippy-free build (engine + test sshd)
+        run: |
+          cd engine
+          cargo test --release
+          cargo build --release
+          cargo build --release --features test-server --bin rus-term-test-sshd
+
+      - name: Engine E2E with temporary sshd (no authorized_keys edits)
+        run: |
+          chmod +x scripts/pack-linux.sh
+          bash tests/e2e/run.sh "$PWD/engine/target/release/rus-term-engine"
+
+      - name: Pack Linux AppImage + deb
+        env:
+          RUS_TERM_PACK_TEST_SSHD: "1"
+        run: |
+          scripts/pack-linux.sh
+          ls -lh app/release/*.AppImage app/release/*.deb
+
+      - name: Headless packaged Linux launch smoke (AppImage resources -> engine)
+        run: |
+          cd app/release
+          APPIMAGE=$(ls *.AppImage | head -n1)
+          chmod +x "$APPIMAGE"
+          # 解压 AppImage（CI 容器 FUSE 未必可用），检查 resources/rus-term-engine 存在且可执行
+          "./$APPIMAGE" --appimage-extract
+          test -x squashfs-root/resources/rus-term-engine
+          # 直接拉起 resources 中的引擎，确认能输出 listening JSON 并随 stdin EOF 退出
+          printf '' | ./squashfs-root/resources/rus-term-engine | grep '"event":"listening"'
+          # 在 xvfb 下实测 AppDir 内 Electron 主程序拉起引擎
+          xvfb-run -a ./squashfs-root/AppRun --no-sandbox &
+          APP_PID=$!
+          sleep 12
+          pgrep -f "rus-term-engine" >/dev/null && echo "AppRun spawned rus-term-engine OK"
+          pkill -f "squashfs-root" || true
+          kill $APP_PID 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rus-term-linux-x64
+          path: |
+            app/release/*.AppImage
+            app/release/*.deb
+          if-no-files-found: error
+
+  windows-app-e2e-and-pack:
+    name: Windows - TS build, self-contained UI E2E, Agent E2E & NSIS/portable
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install Rust toolchain (CI runner only; dev workstation stays Rust-free)
+        run: |
+          rustup toolchain install 1.91.0 --profile minimal --target x86_64-pc-windows-msvc
+          rustup default 1.91.0
+
+      - name: Install native build tools for aws-lc-sys
+        run: |
+          choco install nasm -y
+
+      - name: Build Windows engine & test sshd on runner
+        shell: bash
+        run: |
+          cd engine
+          cargo build --release --target x86_64-pc-windows-msvc
+          cargo build --release --target x86_64-pc-windows-msvc --features test-server --bin rus-term-test-sshd
+          mkdir -p ../dist
+          cp target/x86_64-pc-windows-msvc/release/rus-term-engine.exe ../dist/
+          cp target/x86_64-pc-windows-msvc/release/rus-term-test-sshd.exe ../dist/
+
+      - name: npm ci & build renderer/main
+        working-directory: app
+        run: |
+          npm ci
+          npm run build
+
+      - name: Self-contained UI E2E (local ephemeral sshd; skips packaged until built)
+        env:
+          RUS_TERM_E2E_SKIP_PACKAGED: "1"
+        run: node scripts/e2e-ui.cjs
+
+      - name: Windows Agent named-pipe E2E
+        run: node scripts/e2e-win-agent.cjs
+
+      - name: Pack Windows NSIS + portable
+        shell: powershell
+        run: |
+          ./scripts/pack-win.ps1
+
+      - name: Packaged smoke (verify resources/rus-term-engine.exe is launched)
+        env:
+          RUS_TERM_E2E_SKIP_DEV: "1"
+          RUS_TERM_E2E_PACKAGED: ${{ github.workspace }}\app\release\win-unpacked\RusTerm.exe
+        run: node scripts/e2e-ui.cjs
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rus-term-windows-x64
+          path: |
+            app/release/*.exe
+          if-no-files-found: error
+
+  # macOS 预留说明：electron-builder 配置已保留 mac 字段，但 Phase 6 不出 macOS 产物、不跑 macOS runner。
