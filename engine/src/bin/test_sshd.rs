@@ -25,6 +25,7 @@ use russh_sftp::protocol::{
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
+use tokio::sync::Mutex as AsyncMutex;
 
 fn arg_value(args: &[String], key: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == key).map(|w| w[1].clone())
@@ -35,6 +36,69 @@ struct TestServer {
     password: Option<String>,
     root: PathBuf,
     channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
+    tmux: Arc<AsyncMutex<MockTmuxState>>,
+}
+
+#[derive(Default, Clone)]
+struct MockTmuxSession {
+    windows: u32,
+    attached: u32,
+    mouse_on: bool,
+}
+
+#[derive(Default)]
+struct MockTmuxState {
+    installed: bool,
+    sessions: HashMap<String, MockTmuxSession>,
+}
+
+impl MockTmuxState {
+    fn parse_session_arg(rest: &str, flag: &str) -> Option<String> {
+        let toks: Vec<&str> = rest.split_whitespace().collect();
+        for (i, t) in toks.iter().enumerate() {
+            if *t == flag && i + 1 < toks.len() {
+                return Some(toks[i + 1].trim_matches('\'').trim_matches('"').to_string());
+            }
+        }
+        None
+    }
+
+    fn exec_tmux(&mut self, cmd: &str) -> (String, i32) {
+        if !self.installed {
+            return (String::new(), 127);
+        }
+        if cmd == "command -v tmux" {
+            return ("/usr/bin/tmux\n".into(), 0);
+        }
+        let rest = cmd.trim_start_matches("tmux").trim();
+        if rest.starts_with("list-sessions") {
+            if self.sessions.is_empty() {
+                return ("no server running\n".into(), 1);
+            }
+            let mut names: Vec<&String> = self.sessions.keys().collect();
+            names.sort();
+            let out = names
+                .iter()
+                .filter_map(|n| {
+                    let s = self.sessions.get(*n)?;
+                    Some(format!("{} {} {}\n", n, s.windows, s.attached))
+                })
+                .collect::<String>();
+            return (out, 0);
+        }
+        if rest.starts_with("set-option") {
+            if let Some(name) = Self::parse_session_arg(rest, "-t") {
+                if let Some(s) = self.sessions.get_mut(&name) {
+                    if rest.contains("mouse on") {
+                        s.mouse_on = true;
+                    }
+                    return (String::new(), 0);
+                }
+            }
+            return ("no current target\n".into(), 1);
+        }
+        (String::new(), 0)
+    }
 }
 
 impl russh::server::Server for TestServer {
@@ -50,6 +114,8 @@ impl russh::server::Server for TestServer {
             shell_bufs: Arc::new(Mutex::new(HashMap::new())),
             cwds: Arc::new(Mutex::new(HashMap::new())),
             sftp_channels: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            tmux: self.tmux.clone(),
+            active_tmux: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -63,6 +129,8 @@ struct TestSession {
     shell_bufs: Arc<Mutex<HashMap<ChannelId, String>>>,
     cwds: Arc<Mutex<HashMap<ChannelId, String>>>,
     sftp_channels: Arc<Mutex<std::collections::HashSet<ChannelId>>>,
+    tmux: Arc<AsyncMutex<MockTmuxState>>,
+    active_tmux: Arc<Mutex<HashMap<ChannelId, String>>>,
 }
 
 impl TestSession {
@@ -283,10 +351,23 @@ fn sample_probe_stdout() -> String {
     "HOST rus-term-test-sshd\nCPU 100 0 100 800 0 0 0 0 0 0\nMemTotal 8388608\nMemAvailable 4194304\nNET 1024 2048\nDISK 10000000 5000000\nUPTIME 3600\nLOAD 0.01 0.02 0.03\nPROCS 42\nUNAME Linux rus-term-test\n".into()
 }
 
-fn run_shell_command(cmd_raw: &str, root: &Path, cwd: &str, size: (u32, u32)) -> (String, i32, Option<String>, bool) {
+fn run_shell_command(
+    cmd_raw: &str,
+    root: &Path,
+    cwd: &str,
+    size: (u32, u32),
+    tmux: Option<&Arc<AsyncMutex<MockTmuxState>>>,
+) -> (String, i32, Option<String>, bool) {
     let cmd = cmd_raw.trim();
     if cmd.is_empty() {
         return (String::new(), 0, None, false);
+    }
+    if cmd == "command -v tmux" || cmd.starts_with("tmux ") {
+        if let Some(t) = tmux {
+            let mut state = t.blocking_lock();
+            let (out, code) = state.exec_tmux(cmd);
+            return (out, code, None, false);
+        }
     }
     if cmd.contains("/proc/stat") && cmd.contains("MemTotal") {
         return (sample_probe_stdout(), 0, None, false);
@@ -450,8 +531,10 @@ impl russh::server::Handler for TestSession {
         let cmd = String::from_utf8_lossy(data).to_string();
         let root = self.root.clone();
         let handle = session.handle();
+        let tmux = self.tmux.clone();
         tokio::spawn(async move {
-            let (out, code, _cwd, _exit) = tokio::task::spawn_blocking(move || run_shell_command(&cmd, &root, "/", (80, 24)))
+            let (out, code, _cwd, _exit) =
+                tokio::task::spawn_blocking(move || run_shell_command(&cmd, &root, "/", (80, 24), Some(&tmux)))
                 .await
                 .unwrap_or_default();
             if !out.is_empty() {
@@ -468,6 +551,44 @@ impl russh::server::Handler for TestSession {
         if self.is_sftp(channel).await {
             return Ok(());
         }
+        // 已进入 mock tmux 会话的 PTY：鼠标序列与命令行输入单独回显，支持 detach
+        {
+            let sess_name = self.active_tmux.lock().await.get(&channel).cloned();
+            if let Some(sess_name) = sess_name {
+                let raw = String::from_utf8_lossy(data).to_string();
+                if raw.contains("\x1b[<") || raw.contains("\x1b[M") {
+                    let hex: String = data.iter().map(|b| format!("{b:02x}")).collect();
+                    let _ = session.data(channel, bytes::Bytes::from(format!("\r\nTMUX_MOUSE_INPUT:{hex}\r\n")));
+                    return Ok(());
+                }
+                for &b in data {
+                    if b == b'\r' || b == b'\n' {
+                        let line = self.shell_bufs.lock().await.remove(&channel).unwrap_or_default();
+                        if line.trim() == "exit" {
+                            self.active_tmux.lock().await.remove(&channel);
+                            let mut st = self.tmux.lock().await;
+                            if let Some(s) = st.sessions.get_mut(&sess_name) {
+                                s.attached = s.attached.saturating_sub(1);
+                            }
+                            let out = format!("\r\n[detached from {sess_name}]\r\ntest@localhost:/$ ");
+                            let _ = session.data(channel, bytes::Bytes::from(out.into_bytes()));
+                        } else {
+                            let out = format!("\r\nTMUX_IN_SESSION:{sess_name}:{line}\r\n[tmux:{sess_name}]$ ");
+                            let _ = session.data(channel, bytes::Bytes::from(out.into_bytes()));
+                        }
+                    } else if b == 3 {
+                        self.shell_bufs.lock().await.remove(&channel);
+                        let out = format!("^C\r\n[tmux:{sess_name}]$ ");
+                        let _ = session.data(channel, bytes::Bytes::from(out.into_bytes()));
+                    } else if b >= 32 {
+                        self.shell_bufs.lock().await.entry(channel).or_default().push(b as char);
+                        let _ = session.data(channel, bytes::Bytes::from(vec![b]));
+                    }
+                }
+                return Ok(());
+            }
+        }
+
         let mut bufs = self.shell_bufs.lock().await;
         let buf = bufs.entry(channel).or_default();
         for &b in data {
@@ -475,15 +596,45 @@ impl russh::server::Handler for TestSession {
                 b'\r' | b'\n' => {
                     let line = std::mem::take(buf);
                     drop(bufs);
+                    // PTY 中执行 tmux attach-session / new-session：进入模拟 tmux 界面
+                    let trimmed_line = line.trim().to_string();
+                    if trimmed_line.starts_with("tmux attach-session") || trimmed_line.starts_with("tmux new-session") {
+                        let mut out_opt = None;
+                        {
+                            let mut st = self.tmux.lock().await;
+                            if st.installed {
+                                let is_attach = trimmed_line.starts_with("tmux attach-session");
+                                let rest = trimmed_line.trim_start_matches("tmux attach-session")
+                                    .trim_start_matches("tmux new-session").trim();
+                                let name = MockTmuxState::parse_session_arg(rest, "-t")
+                                    .or_else(|| MockTmuxState::parse_session_arg(rest, "-s"))
+                                    .unwrap_or_else(|| "rusterm".into());
+                                let had = st.sessions.contains_key(&name);
+                                let entry = st.sessions.entry(name.clone()).or_insert(MockTmuxSession { windows: 1, attached: 0, mouse_on: false });
+                                entry.attached += 1;
+                                self.active_tmux.lock().await.insert(channel, name.clone());
+                                let tag = if is_attach { "ATTACHED" } else if had { "ATTACHED_EXISTING" } else { "CREATED" };
+                                let out = format!(
+                                    "\r\n\x1b[?1049h\x1b[?1000h\x1b[?1006h\r\nTMUX_MOCK_{tag}:{name}\r\n[tmux:{name}]$ "
+                                );
+                                out_opt = Some(out);
+                            }
+                        }
+                        if let Some(out) = out_opt {
+                            let _ = session.data(channel, bytes::Bytes::from(out.into_bytes()));
+                            return Ok(());
+                        }
+                    }
                     let size = self.pty_sizes.lock().await.get(&channel).copied().unwrap_or((80, 24));
                     let cwd = self.cwds.lock().await.get(&channel).cloned().unwrap_or_else(|| "/".into());
                     let root = self.root.clone();
                     let sess_handle = session.handle();
                     let cwds = self.cwds.clone();
+                    let tmux = self.tmux.clone();
                     tokio::spawn(async move {
                         let cwd_inner = cwd.clone();
                         let (out, code, next_cwd, exit) =
-                            tokio::task::spawn_blocking(move || run_shell_command(&line, &root, &cwd_inner, size))
+                            tokio::task::spawn_blocking(move || run_shell_command(&line, &root, &cwd_inner, size, Some(&tmux)))
                                 .await
                                 .unwrap_or_default();
                         if let Some(nc) = next_cwd {
@@ -521,6 +672,11 @@ impl russh::server::Handler for TestSession {
     }
 
     async fn channel_eof(&mut self, channel: ChannelId, session: &mut Session) -> Result<(), Self::Error> {
+        if let Some(name) = self.active_tmux.lock().await.remove(&channel) {
+            if let Some(s) = self.tmux.lock().await.sessions.get_mut(&name) {
+                s.attached = s.attached.saturating_sub(1);
+            }
+        }
         let _ = session.eof(channel);
         Ok(())
     }
@@ -657,6 +813,21 @@ async fn main_sshd(args: Vec<String>) -> anyhow::Result<()> {
     let _ = std::fs::write(root.join("more/extra.log"), b"extra\n");
 
     let port: u16 = arg_value(&args, "--port").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let no_tmux = std::env::var("RUS_TERM_TEST_SSHD_NO_TMUX").map(|v| v == "1").unwrap_or(false);
+    let mut initial_sessions = HashMap::new();
+    // 可选预置已有 tmux 会话（逗号分隔会话名），用于测试“远端已有其他会话”的选择弹窗
+    if let Ok(seed) = std::env::var("RUS_TERM_TEST_SSHD_TMUX_SEED") {
+        for name in seed.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            initial_sessions.insert(
+                name.to_string(),
+                MockTmuxSession { windows: 2, attached: 0, mouse_on: false },
+            );
+        }
+    }
+    let tmux_state = Arc::new(AsyncMutex::new(MockTmuxState {
+        installed: !no_tmux,
+        sessions: initial_sessions,
+    }));
     let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
     let make_config = || {
         let mut cfg = russh::server::Config::default();
@@ -670,6 +841,7 @@ async fn main_sshd(args: Vec<String>) -> anyhow::Result<()> {
         password: pass,
         root: root.clone(),
         channels: Arc::new(Mutex::new(HashMap::new())),
+        tmux: tmux_state,
     };
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     let bound = listener.local_addr()?.port();
