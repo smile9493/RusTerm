@@ -1865,6 +1865,8 @@ void (async () => {
     tmuxStates: () =>
       [...sessions.values()].map((v) => ({
         id: v.id,
+        state: v.state,
+        exitCode: v.exitCode,
         session: v.tmuxSessionName,
         mouseEnabled: v.tmuxMouseEnabled,
         mouseTracking: v.mouseTrackingActive,

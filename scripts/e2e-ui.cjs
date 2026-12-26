@@ -705,7 +705,7 @@ async function main() {
         await tp.waitForFunction(() => document.querySelector(".tab.open") !== null, null, { timeout: 20_000 });
         // 远端已有 rusterm：应走 attach-session
         await tp.waitForFunction(
-          () => (window.rusTermDebug?.screenTexts() || []).some((t) => t.includes("TMUX_MOCK_ATTACHED:rusterm")),
+          () => (window.rusTermDebug?.screenTexts() || []).some((t) => t.replace(/\s+/g, "").includes("TMUX_MOCK_ATTACHED:rusterm")),
           null,
           { timeout: 20_000 },
         );
@@ -743,7 +743,7 @@ async function main() {
           { timeout: 20_000 },
         );
         await tp.waitForFunction(
-          () => (window.rusTermDebug?.screenTexts() || []).some((t) => t.includes("TMUX_MOCK_CREATED:rusterm-2")),
+          () => (window.rusTermDebug?.screenTexts() || []).some((t) => t.replace(/\s+/g, "").includes("TMUX_MOCK_CREATED:rusterm-2")),
           null,
           { timeout: 15_000 },
         );
@@ -762,7 +762,7 @@ async function main() {
         await tp.waitForSelector('[data-tmux-pick="extra-1"]', { timeout: 20_000 });
         await tp.click('[data-tmux-pick="extra-1"]');
         await tp.waitForFunction(
-          () => (window.rusTermDebug?.screenTexts() || []).some((t) => t.includes("TMUX_MOCK_ATTACHED:extra-1")),
+          () => (window.rusTermDebug?.screenTexts() || []).some((t) => t.replace(/\s+/g, "").includes("TMUX_MOCK_ATTACHED:extra-1")),
           null,
           { timeout: 15_000 },
         );
@@ -784,7 +784,7 @@ async function main() {
         });
         await tp.locator("#tabs .tab").first().click();
         await tp.waitForFunction(
-          () => (window.rusTermDebug?.screenTexts() || []).some((t) => t.includes("TMUX_MOCK_ATTACHED:rusterm")),
+          () => (window.rusTermDebug?.screenTexts() || []).some((t) => t.replace(/\s+/g, "").includes("TMUX_MOCK_ATTACHED:rusterm")),
           null,
           { timeout: 40_000 },
         );
