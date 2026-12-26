@@ -1527,6 +1527,7 @@ pre#hk-detail {
 }
 
 .modal {
+  box-sizing: border-box;
   width: min(440px, calc(100vw - 48px));
   max-height: calc(100vh - 96px);
   overflow-y: auto;

@@ -536,13 +536,26 @@ impl russh::server::Handler for TestSession {
         let root = self.root.clone();
         let handle = session.handle();
         let tmux = self.tmux.clone();
+        let active_tmux = self.active_tmux.clone();
+        let is_mouse_set = cmd.contains("set-option") && cmd.contains("mouse on");
+        let mouse_target = MockTmuxState::parse_session_arg(&cmd, "-t");
         tokio::spawn(async move {
             let (out, code, _cwd, _exit) =
                 tokio::task::spawn_blocking(move || run_shell_command(&cmd, &root, "/", (80, 24), Some(&tmux)))
-                .await
-                .unwrap_or_default();
+                    .await
+                    .unwrap_or_default();
             if !out.is_empty() {
                 let _ = handle.data(channel, bytes::Bytes::from(out.into_bytes())).await;
+            }
+            // 模拟真实 tmux：set-option mouse on 后向附着到目标会话的 PTY 推送 DECSET 鼠标上报序列
+            if code == 0 && is_mouse_set {
+                let target = mouse_target;
+                let active = active_tmux.lock().await;
+                for (&ch, name) in active.iter() {
+                    if target.as_deref().map(|t| t == name).unwrap_or(true) {
+                        let _ = handle.data(ch, bytes::Bytes::from_static(b"\x1b[?1000h\x1b[?1006h")).await;
+                    }
+                }
             }
             let _ = handle.exit_status_request(channel, code as u32).await;
             let _ = handle.eof(channel).await;
@@ -862,7 +875,13 @@ async fn main_sshd(args: Vec<String>) -> anyhow::Result<()> {
     );
     std::io::stdout().flush().ok();
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = match listener.accept().await {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[test-sshd] listener accept failed: {e}");
+                return Err(e.into());
+            }
+        };
         let config = make_config();
         let handler = server.new_client(Some(peer));
         tokio::spawn(async move {

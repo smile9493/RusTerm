@@ -60,6 +60,7 @@ def main():
                 "auth": {"type": "key", "privateKeyPath": key_path}, "cols": 100, "rows": 30,
             }, on_event=hk)
             assert "result" in r, r
+            open_res1 = r
 
             r = rpc(c, "session.exec", {
                 "id": "tmux-s1",
@@ -71,7 +72,7 @@ def main():
             print(f"OK session.exec 探测真实 tmux 成功，list-sessions 包含 {session_name}")
 
             # 1) 第一次 PTY 打开并真正进入 tmux（断言 PTY 输出含 alternate-screen / 状态栏），关闭后重开二次 attach 接回
-            ch1 = r["result"].get("channel") or r["result"].get("ch")
+            ch1 = open_res1["result"].get("channel") or open_res1["result"].get("ch")
             assert isinstance(ch1, int), f"session.open 未返回有效 channel: {r}"
             assert c.pump_until(lambda cl: cl.bins.get(ch1) is not None, 8.0, hk), "首个 PTY 未收到 shell 输出"
             c.bins.pop(ch1, None)

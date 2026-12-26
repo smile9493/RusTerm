@@ -1904,6 +1904,7 @@ void (async () => {
     tmuxStates: () =>
       [...sessions.values()].map((v) => ({
         id: v.id,
+        tabId: findTabBySession(v.id)?.id ?? null,
         state: v.state,
         exitCode: v.exitCode,
         session: v.tmuxSessionName,

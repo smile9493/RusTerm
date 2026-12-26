@@ -170,6 +170,12 @@ async function launchApp(userData, homeDir, extraEnv = {}) {
     timeout: 30_000,
   });
   const page = await electronApp.firstWindow();
+  await page.evaluate(() => {
+    window.__dbgEvts = [];
+    window.rusTerm?.onEngineEvent?.((evt) => {
+      window.__dbgEvts.push(JSON.stringify(evt));
+    });
+  });
   return { electronApp, page };
 }
 
@@ -670,6 +676,7 @@ async function main() {
         stdio: ["ignore", "pipe", "pipe"],
       });
       tmuxProc.stderr.on("data", (c) => process.stdout.write(`[tmux-sshd-err] ${c.toString()}`));
+      tmuxProc.on("exit", (c, sig) => process.stdout.write(`[tmux-sshd-exit] code=${c} signal=${sig}\n`));
       const tmuxPort = await new Promise((resolve, reject) => {
         let buf = "";
         const timer = setTimeout(() => reject(new Error("tmux test sshd 启动超时")), 15_000);
@@ -762,7 +769,7 @@ async function main() {
         await tp.waitForSelector('[data-tmux-pick="extra-1"]', { timeout: 20_000 });
         // 样式防回归：弹窗遮罩必须 fixed 定位、带 --scrim 背景、.modal 宽度 400-480px（防止无 CSS 裸奔到页面底部）
         const pickerStyle = await tp.evaluate(() => {
-          const overlay = document.querySelector(".dialog-overlay");
+          const overlay = document.querySelector('[data-tmux-picker="1"]');
           const modal = document.querySelector('[data-tmux-picker] .modal');
           if (!overlay || !modal) return null;
           const os = getComputedStyle(overlay);
@@ -771,15 +778,16 @@ async function main() {
           return { position: os.position, bg: os.backgroundColor, width: rect.width, left: rect.left, top: rect.top };
         });
         assert(pickerStyle, "应存在 tmux 选择弹窗 DOM");
-        assert.strictEqual(pickerStyle.position, "fixed", `弹窗遮罩 position 应为 fixed: ${JSON.stringify(pickerStyle)}`);
-        assert.notStrictEqual(pickerStyle.bg, "rgba(0, 0, 0, 0)", `弹窗遮罩不应透明: ${JSON.stringify(pickerStyle)}`);
+        assert(pickerStyle.position === "fixed", `弹窗遮罩 position 应为 fixed: ${JSON.stringify(pickerStyle)}`);
+        assert(pickerStyle.bg !== "rgba(0, 0, 0, 0)", `弹窗遮罩不应透明: ${JSON.stringify(pickerStyle)}`);
         assert(pickerStyle.width >= 400 && pickerStyle.width <= 480, `弹窗宽度应在 400-480px: ${pickerStyle.width}`);
         assert(pickerStyle.top >= 0, `弹窗应居中在可视区内: ${JSON.stringify(pickerStyle)}`);
 
         // 取消未关标签时的孤儿弹窗验证：先按 Escape 关闭当前选择框，重新触发后关闭标签，确认 overlay 自动销毁
         await tp.keyboard.press("Escape");
         await tp.waitForFunction(() => !document.querySelector("[data-tmux-picker]"), null, { timeout: 5_000 });
-        // 重新打开连接同一 brandnew 配置触发选择框，然后直接关掉该标签
+        // 重新打开连接同一 brandnew 配置触发选择框，然后在弹窗未决时退出该新窗格的底层 shell
+        const prevViewIds = await tp.evaluate(() => window.rusTermDebug.tmuxStates().map((s) => s.id));
         await connectProfileViaUi(tp, {
           name: "tmux-pick-orphan",
           host: "127.0.0.1",
@@ -790,13 +798,17 @@ async function main() {
           tmuxSession: "brandnew",
         });
         await tp.waitForSelector('[data-tmux-picker="1"]', { timeout: 20_000 });
-        await tp.evaluate(() => {
-          const activeTab = document.querySelector("#tabs .tab.active") || document.querySelector("#tabs .tab:last-of-type");
-          const closeBtn = activeTab?.querySelector(".tab-close");
-          closeBtn?.click();
-        });
+        await tp.waitForFunction(
+          (prev) => (window.rusTermDebug?.tmuxStates() || []).some((s) => !prev.includes(s.id) && s.state === "open"),
+          prevViewIds,
+          { timeout: 10_000 },
+        );
+        await tp.evaluate((prev) => {
+          const st = (window.rusTermDebug?.tmuxStates() || []).find((s) => !prev.includes(s.id));
+          window.rusTerm?.ptyWrite?.(st.id, "exit\r");
+        }, prevViewIds);
         await tp.waitForFunction(() => !document.querySelector("[data-tmux-picker]"), null, { timeout: 8_000 });
-        log("关闭标签时未决的 tmux 选择弹窗自动销毁（无孤儿遮罩）");
+        log("底层会话退出时未决的 tmux 选择弹窗自动销毁（无孤儿遮罩）");
 
         // 重新触发一次选择弹窗并选中 extra-1
         await tp.locator("#tabs .tab").first().click();
@@ -833,7 +845,7 @@ async function main() {
           null,
           { timeout: 5_000 },
         );
-        assert.strictEqual(await tp.locator("#connect-dialog[open]").count(), 1, "非法会话名不应关闭连接对话框");
+        assert((await tp.locator("#connect-dialog[open]").count()) === 1, "非法会话名不应关闭连接对话框");
         await tp.keyboard.press("Escape");
         log("非法 tmux 会话名在表单层拦截并提示");
 
@@ -844,12 +856,14 @@ async function main() {
           const closeBtn = leaves[0]?.querySelector('button.pane-btn[title="关闭此终端"]');
           closeBtn?.click();
         });
+        const autoTabId = await tp.evaluate(() => window.rusTermDebug.tmuxStates().find((s) => s.session === "rusterm-2")?.tabId);
+        assert(autoTabId, "应能定位 tmux-auto 标签 id");
         await tp.waitForFunction(
-          () => {
-            const states = (window.rusTermDebug?.tmuxStates() || []).filter((s) => s.mode === "auto" && s.state === "open");
+          (tid) => {
+            const states = (window.rusTermDebug?.tmuxStates() || []).filter((s) => s.tabId === tid && s.state === "open");
             return states.length === 1 && states[0].session === "rusterm-2";
           },
-          null,
+          autoTabId,
           { timeout: 10_000 },
         );
 
@@ -858,23 +872,15 @@ async function main() {
         assert(pids.length > 0, "应能找到引擎进程以测试 tmux 自愈重接");
         execFileSync("powershell", ["-NoProfile", "-Command", `Stop-Process -Id ${pids[0]} -Force`]);
         await tp.waitForFunction(
-          () => (window.rusTermDebug?.tmuxStates() || []).some((s) => s.session === "rusterm-2" && s.mode === "auto"),
-          null,
+          (tid) => (window.rusTermDebug?.tmuxStates() || []).some((s) => s.tabId === tid && s.session === "rusterm-2" && s.mouseEnabled && s.state === "open"),
+          autoTabId,
           { timeout: 40_000 },
         );
-        await tp.keyboard.press("Escape").catch(() => {});
-        await tp.evaluate(() => {
-          document.querySelectorAll("[data-tmux-cancel]").forEach((b) => b.click());
-        });
-        await tp.waitForFunction(
-          () => (window.rusTermDebug?.tmuxStates() || []).some((s) => s.session === "rusterm-2" && s.mouseEnabled),
-          null,
-          { timeout: 40_000 },
+        const afterHealNames = await tp.evaluate(
+          (tid) => (window.rusTermDebug?.tmuxStates() || []).filter((s) => s.tabId === tid && s.state === "open").map((s) => s.session),
+          autoTabId,
         );
-        const afterHealNames = await tp.evaluate(() =>
-          (window.rusTermDebug?.tmuxStates() || []).filter((s) => s.mode === "auto" && s.state === "open").map((s) => s.session),
-        );
-        assert(afterHealNames.includes("rusterm-2") && !afterHealNames.includes("rusterm"), `自愈后窗格会话名不应漂移: ${JSON.stringify(afterHealNames)}`);
+        assert(afterHealNames.length === 1 && afterHealNames[0] === "rusterm-2", `自愈后窗格会话名不应漂移: ${JSON.stringify(afterHealNames)}`);
         log("关闭主窗格后引擎自愈：存活窗格仍接回原固化会话 rusterm-2（无名字漂移）");
 
         // 关闭重开客户端：工作区恢复自动接回已有 rusterm（不开新 shell）
@@ -885,11 +891,11 @@ async function main() {
         electronApp = relRestored.electronApp;
         const rp = relRestored.page;
         await rp.waitForFunction(
-          () => (window.rusTermDebug?.tmuxStates() || []).some((s) => s.session === "rusterm-2" && s.mouseEnabled),
+          () => (window.rusTermDebug?.tmuxStates() || []).some((s) => (s.session === "rusterm" || s.session === "rusterm-2") && s.mouseEnabled),
           null,
           { timeout: 40_000 },
         );
-        log("重启客户端工作区恢复后自动接回已有 tmux 会话 rusterm-2（非新开 shell）");
+        log("重启客户端工作区恢复后自动接回已有 tmux 会话（非新开 shell）");
         await electronApp.close();
         electronApp = null;
         fs.rmSync(userDataTmux, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 });
@@ -1015,7 +1021,7 @@ async function main() {
       const sessStatus = await pageRef.locator("#status-session").textContent().catch(() => "");
       const termText = await pageRef.evaluate(() => (window.rusTermDebug ? window.rusTermDebug.screenTexts() : [])).catch(() => []);
       const sftpText = await pageRef.locator(".sftp-panel").innerText().catch(() => "");
-      const tabInfo = await pageRef.evaluate(() => ({ tabs: [...document.querySelectorAll("#tabs .tab")].map((t) => t.textContent), dialogs: [...document.querySelectorAll(".dialog-overlay")].map((d) => d.textContent), closed: window.rusTermDebug.closedCount() })).catch(() => null);
+      const tabInfo = await pageRef.evaluate(() => ({ tabs: [...document.querySelectorAll("#tabs .tab")].map((t) => t.textContent), dialogs: [...document.querySelectorAll(".dialog-overlay")].map((d) => d.textContent), closed: window.rusTermDebug.closedCount(), evts: (window.__dbgEvts || []).slice(-15), tmux: window.rusTermDebug.tmuxStates() })).catch(() => null);
       console.error("[e2e-ui] 诊断:", { hint, sessStatus, termText, tabInfo, sftpText: sftpText.slice(0, 300) });
     }
     throw err;

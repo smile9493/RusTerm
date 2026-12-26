@@ -234,7 +234,7 @@ export class SessionView {
 
   /** 远端（如 tmux）是否开启了鼠标上报 */
   get mouseTrackingActive(): boolean {
-    return this.term.modes.mouseTrackingMode !== "none";
+    return this.state === "open" && this.term.modes.mouseTrackingMode !== "none";
   }
 
   get rightClickPasteEnabled(): boolean {
@@ -301,6 +301,8 @@ export class SessionView {
 
   attach(channel: number, autoFocus = true): void {
     this.cancelTmuxSetup();
+    // 新 PTY 是新终端状态：清掉上一个会话残留的鼠标上报与 alternate screen，避免旧 DECSET 泄漏到新 shell
+    this.term.write("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1049l");
     this.detachBinary?.();
     this.channel = channel;
     this.state = "open";
