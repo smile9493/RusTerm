@@ -614,9 +614,10 @@ impl russh::server::Handler for TestSession {
                                     .or_else(|| MockTmuxState::parse_session_arg(rest, "-s"))
                                     .unwrap_or_else(|| "rusterm".into());
                                 let had = st.sessions.contains_key(&name);
+                                let fail_mouse = st.fail_mouse;
                                 let entry = st.sessions.entry(name.clone()).or_insert(MockTmuxSession { windows: 1, attached: 0, mouse_on: false });
                                 entry.attached += 1;
-                                if trimmed_line.contains("set-option") && trimmed_line.contains("mouse on") && !st.fail_mouse {
+                                if trimmed_line.contains("set-option") && trimmed_line.contains("mouse on") && !fail_mouse {
                                     entry.mouse_on = true;
                                 }
                                 self.active_tmux.lock().await.insert(channel, name.clone());
