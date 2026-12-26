@@ -4,7 +4,7 @@
 > 本文区分「当前 0.5.0 现状」与「历史阶段实施记录」：
 > - **第 1～5 节**：截至 Phase 7 / `0.5.0` 的真实架构、安全边界、平台与测试现状。
 > - **折叠归档区**：Phase 4（`0.2.0`）时期的问题诊断底稿（原第 1～7 节）。其中指出的连接复用、凭据泄露、单实例 SFTP、分屏手感、自包含测试等短板**已在 Phase 5 与 Phase 6 解决**，仅作决策历史留存，**不代表当前状态**。
-> - **文末第 8～10 节**（编号保留便于追溯）：Phase 5（`0.2.1`）、Phase 6（`0.4.0`）与 Phase 7（`0.5.0` tmux 探测/接回/鼠标透传）的完整实施与验证证据。
+> - **文末第 8～11 节**（编号保留便于追溯）：Phase 5（`0.2.1`）、Phase 6（`0.4.0`）与 Phase 7（`0.5.0` tmux 探测/接回/鼠标透传）的完整实施与验证证据，以及第 11 节 Phase 8 `v0.5.0` 正式发布与检查更新验收记录。
 
 ---
 
@@ -15,7 +15,7 @@ RusTerm 在 **`0.5.0`** 阶段是一个**架构分层清晰、凭据边界收口
 - **窄口径（各 Phase 计划项）**：Phase 0–7 计划项全部完成并附验证记录。
 - **宽口径（日常主力使用体验）**：已具备连接复用分屏、按连接隔离的 SFTP 缓存与目录递归、可配置自动隧道、分组/OSC 标题/标签排序、启动命令（如 `tmux new -As rusterm`）与工作区/引擎自愈恢复。与商业级终端的主要差距收敛在**代码签名、静默自动更新、真·断线会话续接（B2/daemon）和 macOS 平台分发**。
 
-| 维度 | 当前水平（0.4.0） | 已验证做到 | 剩余边界 |
+| 维度 | 当前水平（0.5.0） | 已验证做到 | 剩余边界 |
 |---|---|---|---|
 | SSH 连接与认证 | **~92%** | 密码、公私钥、加密私钥口令、多轮 keyboard-interactive 2FA、Agent（Linux socket、Windows 命名管道实测）、`~/.ssh/config`、ProxyJump 多跳、ProxyCommand（支持引号空格路径）、keepalive RTT、`known_hosts`（含哈希条目轮换清理） | 未测 SSH 证书（`-cert.pub`）、FIDO2/U2F、GSSAPI；Pageant 仅有未运行跳过记录 |
 | PTY 终端与渲染 | **~92%** | WebGL 加速 + Canvas/DOM 回退、5 字节头二进制双向帧（键盘走 `0x01`）、resize、OSC 标题同步、可配 scrollback（500–50000）、选中即复制/右键粘贴开关、会话日志落盘、`Ctrl+F` 搜索、三套配色浅/深切换 | 无配色编辑器 GUI |
@@ -25,12 +25,12 @@ RusTerm 在 **`0.5.0`** 阶段是一个**架构分层清晰、凭据边界收口
 | 分屏、标签与工作区 | **~92%** | 二叉树分屏共享同一底层 Connection（A2）；分隔条拖动调比例并持久化（0.15–0.85）；`Alt+方向键` 几何导航；`Ctrl+Shift+D/E` 分屏、`Ctrl+Shift+T` 恢复最近关闭标签（内存 10 条）；标签拖拽排序与分组；跨标签并行恢复与 `startupCommand` | 恢复的是「重新登录」，不是接回原 PTY 缓冲/现场 |
 | 命令片段 Snippets | **~90%** | 分组筛选、快捷键绑定（焦点在终端即可触发）、`{{host}}/{{user}}/{{port}}/{{name}}` 变量替换、仅插入/回车开关 | — |
 | 凭据与安全边界 | **~90%** | `connection.open` 引用计数模型；`safeStorage`（DPAPI）加密口令与私钥口令；解密只在主进程/引擎侧完成（删除渲染进程 `vault:reveal` 接口）；唯一引擎 WS 收在主进程（D），渲染进程仅持 MessagePort 二进制通道，无 token 与明文口令接口 | CSP 与 sandbox 已开；未做第三方渗透审计 |
-| 稳定性、恢复与生命周期 | **~80%** | 引擎 stdin EOF 退出防孤儿；引擎崩溃自动拉起并跨标签并行重登各窗格（自愈时重发 `startupCommand`）；工作区恢复标签、分屏树与分屏比例 | 仍为 B1 模型：渲染进程重载/引擎进程被杀后旧 SSH 会话不续接（需远端 tmux + `startupCommand` 配合） |
-| 打包、测试与分发 | **~85%** | Windows NSIS + portable（0.4.0 已构建并从 `resources/` 冒烟拉起引擎）；Linux AppImage + deb（已构建并在 `xvfb` 下实测拉起 `resources/rus-term-engine`）；GitHub Release 手动/启动静默检查更新；自包含临时 sshd UI E2E 与 Python E2E（不改 `authorized_keys`）；GitHub Actions CI（Ubuntu + Windows） | 无代码签名（SmartScreen 提示）；无静默自动更新（手动下载安装）；macOS 仅预留配置无产物 |
+| 稳定性、恢复与生命周期 | **~82%** | 引擎 stdin EOF 退出防孤儿；引擎崩溃自动拉起并跨标签并行重登各窗格；支持 `tmuxMode` auto/create 自动探测并接回远端 tmux 会话（多窗格会话名固化隔离、鼠标透传），重开客户端/自愈后接回远端工作现场 | 仍为 B1 模型：引擎随客户端退出，旧本地 PTY/SSH 缓冲不续接，靠远端 tmux 恢复工作现场 |
+| 打包、测试与分发 | **~86%** | Windows NSIS + portable（0.5.0 CI 构建并从 `resources/rus-term-engine.exe` 冒烟拉起引擎）；Linux AppImage + deb（CI 构建并验证 `resources/rus-term-engine` 与无头拉起）；GitHub Release `v0.5.0` 与 `0.4.0 → 0.5.0` 检查更新实测；自包含临时 sshd UI E2E、mock/real tmux E2E 与 Python E2E（不改 `authorized_keys`）；GitHub Actions CI（Ubuntu + Windows） | 无代码签名（SmartScreen 提示）；无静默自动更新（手动下载安装）；macOS 仅预留配置无产物 |
 
 ---
 
-## 2. 当前真实架构与数据流（0.4.0）
+## 2. 当前真实架构与数据流（0.5.0）
 
 ### 2.1 进程与通信拓扑
 
@@ -66,7 +66,7 @@ RusTerm 在 **`0.5.0`** 阶段是一个**架构分层清晰、凭据边界收口
 
 ---
 
-## 3. 凭据、安全与平台边界（0.4.0）
+## 3. 凭据、安全与平台边界（0.5.0）
 
 - **安全已做**：
   - 引擎 WS 仅监听 `127.0.0.1` 随机端口，`RUS_TERM_AUTH_TOKEN` 常量时间比对（无 token 返回 401），主进程注入，渲染进程不可见；引擎监听 stdin EOF 自动退出。
@@ -76,7 +76,7 @@ RusTerm 在 **`0.5.0`** 阶段是一个**架构分层清晰、凭据边界收口
   - 私钥路径与 `known_hosts` 按**引擎运行机器**解析（默认本机引擎；若用 `RUS_TERM_ENGINE_PORT` 附加构建机 Linux 引擎则按构建机 `/root` 解析）。
   - 会话日志记录原始 PTY 输出字节，可能包含终端回显的命令文本，**默认关闭**，用户自行在设置中开启（日志不写入连接配置中的口令字段）。
 
-### 平台与分发边界（0.4.0）
+### 平台与分发边界（0.5.0）
 - **支持平台**：Windows 10/11 x64 与 Linux x86_64（AppImage / deb，已在 Debian 13 桌面依赖环境下经 `xvfb` 实测启动）。macOS **仅在 `electron-builder.config.cjs` 预留 `mac` 配置块**，无 runner、无产物与公证。
 - **安装包与签名**：NSIS 按当前用户安装（`perMachine: false`，无需管理员权限）+ 便携版；Linux AppImage 与 deb。安装包**未代码签名**（Windows SmartScreen 需手动允许），更新方式为应用内提示后打开 GitHub Releases 页面手动下载，**不做静默自动安装**。
 - **测试基建**：
@@ -93,7 +93,7 @@ RusTerm 在 **`0.5.0`** 阶段是一个**架构分层清晰、凭据边界收口
 | Phase 0–4（骨架、SSH 认证与协议、重功能 SFTP/隧道/监控、安装包与基础恢复） | `0.1.x` → `0.2.0` | 已合入主线；Phase 4 基线底稿见下方折叠归档 |
 | Phase 5（A2 Connection 解耦、C 隧道/SFTP 一级化、D 唯一 WS 主进程收口、0.2.1 止血基线） | `0.2.1` | 已完成并推送提交 `43bdb5d`；记录见第 8 节 |
 | Phase 6（分屏比例/导航、OSC 标题/标签排序/分组/并行恢复/startupCommand、WebGL 与会话日志、SFTP 拖拽与递归、Snippets 增强、自包含 E2E、Windows Agent 实测、检查更新、Win+Linux 打包与 CI） | `0.4.0` | 已完成并发布 GitHub Release `v0.4.0`，CI 全绿；记录见第 9 节 |
-| Phase 7（远端 tmux `session.exec` 探测与 `list-sessions`、auto/create 接回与会话选择弹窗、多窗格会话名隔离、`tmux mouse on` 与 xterm 鼠标透传/Shift 选择、恢复与自愈同路、mock tmux + Linux 真实 tmux 冒烟） | `0.5.0` | 代码完成并实测通过；记录见第 10 节 |
+| Phase 7（远端 tmux `session.exec` 探测与 `list-sessions`、auto/create 接回与会话选择弹窗、多窗格会话名隔离、`tmux mouse on` 与 xterm 鼠标透传/Shift 选择、恢复与自愈同路、评审修复加固） | `0.5.0` | 已完成并发布 GitHub Release `v0.5.0`；实施与验证记录见第 10 节，发布记录见第 11 节 |
 
 ---
 

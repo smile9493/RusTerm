@@ -76,6 +76,7 @@ scp -i ~/.ssh/rterm_1panel root@192.168.2.227:/root/work/RusTerm/engine/target/r
 
 - [AGENTS.md](AGENTS.md)：协作规则、构建机信息、约定
 - [docs/PLAN.md](docs/PLAN.md)：分阶段规划
+- [docs/RELEASE.md](docs/RELEASE.md)：发布检查清单（CI、产物核对、打包冒烟、GitHub Release 与检查更新验收）
 - [docs/STYLE.md](docs/STYLE.md)：界面风格参考（提取自 Argus 应用视觉体系）
 
 ## 安装与打包（0.5.0，支持 Windows + Linux；macOS 仅预留配置）
@@ -124,6 +125,18 @@ bash scripts/pack-linux.sh
 - `windows-latest`：CI runner 上用 Rust 1.91.0 编译 Windows 引擎与 `rus-term-test-sshd`（不改变「本机开发机不装 Rust」约定）、`npm run build`、自包含 UI E2E、Windows Agent 命名管道 E2E、NSIS/便携版打包及 `resources` 冒烟。
 
 `electron-builder.config.cjs` 中保留了 `mac` 配置块（`target: []`），待有 Mac runner 后再开启 macOS 构建与公证。
+
+## 0.5.0 发布说明
+
+正式版 GitHub Release：<https://github.com/smile9493/RusTerm/releases/tag/v0.5.0>
+
+- **tmux 自动探测与接回**：连接表单支持「不使用 / 自动探测并接回（`auto`）/ 直接新建或附着（`create`）」。目标会话已存在则 `attach-session` 接回，多会话选择弹窗支持附着已有、新建目标或取消停在普通 shell；远端无 tmux 时自动回退普通 shell 并提示。
+- **多窗格隔离与跨重连接续**：同一标签多个 tmux 窗格自动分配并固化独立会话名（`<名>`、`<名>-2`…），关闭其它窗格、引擎自愈或重开客户端后仍接回原会话。新建会话内联 `\; set-option mouse on` 并轮询 `list-sessions` 确认 `attached` 后再发 `startupCommand`。
+- **鼠标透传与本地选择**：tmux 开启鼠标后单击/拖动/滚轮直接透传给远端 tmux，`Shift+拖动` 本地选择、`Shift+右键` 本地菜单；远端未开启鼠标或接回失败时不误报鼠标状态。
+- **评审修复要点**：修复 `session.exec` 返回字段 `code` 误读导致退出码恒为 0 的问题；补齐 Argus `.dialog-overlay` / `.modal` / `.secondary-btn` 样式（含 `box-sizing: border-box`）；弹窗 `AbortSignal` 随断线/关窗格自动销毁不留孤儿遮罩；非法会话名在表单层明确拦截而非静默改名；接回时清理残留 DECSET 鼠标模式。
+- **产物（4 个）**：`RusTerm-Setup-0.5.0.exe`、`RusTerm-0.5.0-portable.exe`、`RusTerm-0.5.0-x86_64.AppImage`、`rus-term-app_0.5.0_amd64.deb`。
+- **未签名提示**：安装包均未代码签名，Windows SmartScreen 需选「更多信息 → 仍要运行」，Linux AppImage 需 `chmod +x`。
+- **生命周期与更新边界**：仍为 **B1**（引擎随客户端退出，重连靠远端 tmux 接回工作现场，不做 B2 守护进程会话续接）；检查更新仅弹窗提示并跳转 Release 页，**需手动下载安装**，不做静默替换。`PROTOCOL_VERSION` 保持 `1`。
 
 ## 0.2.0 发布说明
 
