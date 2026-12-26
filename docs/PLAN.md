@@ -559,7 +559,7 @@ Phase 8 目标：不改桌面版本号（仍为 `0.5.0`）、不改 `PROTOCOL_VE
    - `checkUpdates()` 返回 `ok:true, current:"0.4.0", latest:"v0.5.0", hasUpdate:true`；
    - 鼠标点击「查看 Release」成功触发 `shell.openExternal("https://github.com/smile9493/RusTerm/releases/tag/v0.5.0")`。
    - **发现并记录的 `0.4.0` 已知布局局限**：`0.4.0` 构建时缺少 `.dialog-overlay` / `.modal` CSS（在 Phase 7 评审修复才补齐），弹窗在 `0.4.0` 中呈非定位静态布局（按钮出现在窗口底部 `x:0,y:690`）。未打开设置面板时按钮仍在视口内可点击跳转；若先打开原生 `<dialog id="settings-dialog">` 手动检查更新，弹窗会被 modal `<dialog>` 遮挡无法点击。
-4. **后续补丁提交（不移动已发布 `v0.5.0` tag）**：提交 `258168b`（`fix(app): keep choice dialogs clickable above native settings dialog`）修复了从原生设置 `<dialog>` 内触发 `choiceDialog`/`confirmDialog`/`inputDialog` 被 modal top layer 拦截点击的问题（将浮层挂载到当前打开的 `dialog[open]` 内作为子节点），并在 `scripts/e2e-ui.cjs` 收紧检查更新断言（`ok=true` 时校验 `latest >= v0.5.0` semver 与 `hasUpdate` 布尔类型，网络失败打印明确 WARN 且不冒充成功）及设置弹窗内更新交互断言。
+4. **后续补丁提交（不移动已发布 `v0.5.0` tag）**：提交 `258168b`（`fix(app): keep choice dialogs clickable above native settings dialog`）修复了从原生设置 `<dialog>` 内触发 `choiceDialog`/`confirmDialog`/`inputDialog` 被 modal top layer 拦截点击的问题（将浮层挂载到当前打开的 `dialog[open]` 内作为子节点），并在 `scripts/e2e-ui.cjs` 收紧检查更新断言（`ok=true` 时校验 `latest >= v0.5.0` semver 与 `hasUpdate` 布尔类型，网络失败打印明确 WARN 且不冒充成功）及设置弹窗内更新交互断言。另以 `bdcb1cd`（`test(e2e): poll tunnel.stop completion in stage3 test`）修复 `test_stage3.py` 在 `tunnel.stop` 异步发信号后立即 `tunnel.list` 读到残留 active 隧道的一次 CI 偶发竞态。最终 HEAD `6f218f6` 对应 GitHub Actions run [51984764574](https://github.com/smile9493/RusTerm/actions/runs/51984764574) Linux 与 Windows job 均 `success`。
 
 ### 11.4 明确保留的边界
 
