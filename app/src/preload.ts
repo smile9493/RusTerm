@@ -102,6 +102,27 @@ const api: BridgeApi = {
   deleteConnection: (key: string) => ipcRenderer.invoke("vault:delete", key),
   savePassphrase: (key: string, passphrase: string | null) =>
     ipcRenderer.invoke("vault:save-passphrase", key, passphrase),
+  updateVaultSecret: (key: string, secret: string) =>
+    ipcRenderer.invoke("vault:update-secret", key, secret),
+  clearVaultSecret: (key: string) => ipcRenderer.invoke("vault:clear-secret", key),
+  clearVaultPassphrase: (key: string) => ipcRenderer.invoke("vault:clear-passphrase", key),
+  listKeys: () => ipcRenderer.invoke("keys:list"),
+  syncKnownKeys: () => ipcRenderer.invoke("keys:sync-known"),
+  importKeyFile: (filePath?: string, name?: string, passphrase?: string | null) =>
+    ipcRenderer.invoke("keys:import", { filePath, name, passphrase }),
+  renameKey: (id: string, name: string) => ipcRenderer.invoke("keys:rename", { id, name }),
+  deleteKey: (id: string) => ipcRenderer.invoke("keys:delete", id),
+  generateKey: (opts) => ipcRenderer.invoke("keys:generate", opts),
+  getPublicKey: (id: string) => ipcRenderer.invoke("keys:public", id),
+  deployPublicKey: (keyId: string, profileId: string) => ipcRenderer.invoke("keys:deploy", { keyId, profileId }),
+  listSharedCredentials: () => ipcRenderer.invoke("shared:list"),
+  saveSharedCredential: (input) => ipcRenderer.invoke("shared:save", input),
+  deleteSharedCredential: (id: string) => ipcRenderer.invoke("shared:delete", id),
+  bindCredential: (profileId: string, kind: "password" | "passphrase", credId: string | null) =>
+    ipcRenderer.invoke("shared:bind", { profileId, kind, credId }),
+  generatePassword: (length?: number) => ipcRenderer.invoke("shared:gen-password", length),
+  exportVaultBackup: (password: string) => ipcRenderer.invoke("vault:export-backup", password),
+  importVaultBackup: (args: { filePath?: string; password: string } | string) => ipcRenderer.invoke("vault:import-backup", args),
   getSettings: () => ipcRenderer.invoke("settings:get"),
   saveSettings: (settings: AppSettings) => ipcRenderer.invoke("settings:save", settings),
   listSnippets: () => ipcRenderer.invoke("snippets:list"),

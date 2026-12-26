@@ -4,6 +4,7 @@ import { SftpPanel } from "./sftp-panel";
 import { SnippetsPanel } from "./snippets-panel";
 import { StatsPanel } from "./stats-panel";
 import { TunnelPanel } from "./tunnel-panel";
+import { VaultPanel } from "./vault-panel";
 import { applyUiTheme } from "./theme";
 import { choiceDialog, confirmDialog } from "./ui-dialog";
 import {
@@ -72,8 +73,10 @@ const f = {
   port: el<HTMLInputElement>("f-port"),
   username: el<HTMLInputElement>("f-username"),
   secret: el<HTMLInputElement>("f-secret"),
-  keyPath: el<HTMLInputElement>("f-key-path"),
+  keySelect: el<HTMLSelectElement>("f-key-select"),
   passphrase: el<HTMLInputElement>("f-passphrase"),
+  secretCred: el<HTMLSelectElement>("f-secret-cred"),
+  ppCred: el<HTMLSelectElement>("f-pp-cred"),
   proxyJump: el<HTMLInputElement>("f-proxy-jump"),
   group: el<HTMLInputElement>("f-group"),
   startupCommand: el<HTMLInputElement>("f-startup-cmd"),
@@ -99,6 +102,8 @@ let tabSeq = 0;
 let authKind: AuthKind = "password";
 let savedProfiles: StoredProfileSummary[] = [];
 let editingProfileId: string | null = null;
+let currentPromptTargetProfileId: string | null = null;
+let lastPromptPassphrase: { profileId: string; passphrase: string } | null = null;
 let silentAuth = false;
 let persistEnabled = false;
 let persistTimer: number | null = null;
@@ -147,6 +152,8 @@ let sftpPanel: SftpPanel;
 let tunnelPanel: TunnelPanel;
 let statsPanel: StatsPanel;
 let snippetsPanel: SnippetsPanel;
+let vaultPanel: VaultPanel;
+let formKeysLoaded = false;
 
 function setEngineStatus(text: string): void {
   statusEngineEl.textContent = text;
@@ -570,10 +577,20 @@ function promptPass(data: Record<string, unknown>): Promise<void> {
   return new Promise((resolve) => {
     el("pass-prompt").textContent = String(data.prompt || "请输入私钥口令");
     const input = el<HTMLInputElement>("pass-input");
+    const remember = el<HTMLInputElement>("pass-remember");
     input.value = "";
+    remember.checked = true;
+    el("pass-remember-row").style.display = currentPromptTargetProfileId ? "" : "none";
+    let rememberWanted = true;
     const done = async (value: string | null) => {
       passDialog.close();
+      rememberWanted = remember.checked;
       await api?.respondPassphrase(id, value);
+      if (value && rememberWanted && currentPromptTargetProfileId && api) {
+        // 先暂存内存口令（供后续重连使用），连接真正建立后再落盘持久化
+        lastPromptPassphrase = { profileId: currentPromptTargetProfileId, passphrase: value };
+      }
+      currentPromptTargetProfileId = null;
       resolve();
     };
     el("pass-ok").onclick = () => void done(input.value || null);
@@ -725,6 +742,27 @@ function setAuthKind(kind: AuthKind): void {
   el("auth-key").hidden = kind !== "key";
 }
 
+async function refreshKeySelect(selectedId?: string): Promise<void> {
+  const keys = api ? await api.listKeys().catch(() => []) : [];
+  formKeysLoaded = true;
+  f.keySelect.replaceChildren();
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = keys.length ? "— 请选择密钥库中的私钥 —" : "— 密钥库为空，请点击「导入…」 —";
+  f.keySelect.appendChild(placeholder);
+  for (const k of keys) {
+    const opt = document.createElement("option");
+    opt.value = k.id;
+    opt.textContent = `${k.name}（${k.algorithm}${k.encrypted ? "·加密" : ""}）`;
+    f.keySelect.appendChild(opt);
+  }
+  if (selectedId && keys.some((k) => k.id === selectedId)) {
+    f.keySelect.value = selectedId;
+  } else {
+    f.keySelect.value = "";
+  }
+}
+
 function resetForm(): void {
   editingProfileId = null;
   f.name.value = "";
@@ -732,7 +770,9 @@ function resetForm(): void {
   f.port.value = "";
   f.username.value = "";
   f.secret.value = "";
-  f.keyPath.value = "";
+  f.keySelect.value = "";
+  f.secretCred.value = "";
+  f.ppCred.value = "";
   f.passphrase.value = "";
   f.proxyJump.value = "";
   f.group.value = "";
@@ -750,7 +790,9 @@ function fillForm(profile: ConnectionProfile): void {
   f.host.value = profile.host;
   f.port.value = profile.port ? String(profile.port) : "";
   f.username.value = profile.username ?? "";
-  f.keyPath.value = profile.privateKeyPath ?? "";
+  f.keySelect.value = profile.privateKeyId ?? "";
+  f.secretCred.value = profile.secretId ?? "";
+  f.ppCred.value = profile.passphraseId ?? "";
   f.secret.value = "";
   f.passphrase.value = "";
   f.proxyJump.value = profile.proxyJump ?? "";
@@ -763,18 +805,52 @@ function fillForm(profile: ConnectionProfile): void {
   setAuthKind(profile.authKind);
 }
 
+async function refreshCredSelects(): Promise<void> {
+  if (!api) return;
+  try {
+    const list = await api.listSharedCredentials();
+    const fill = (sel: HTMLSelectElement, kind: "password" | "passphrase", emptyText: string, keep: string) => {
+      sel.replaceChildren();
+      const o0 = document.createElement("option");
+      o0.value = "";
+      o0.textContent = emptyText;
+      sel.appendChild(o0);
+      for (const c of list.filter((x) => x.kind === kind)) {
+        const o = document.createElement("option");
+        o.value = c.id;
+        o.textContent = c.name;
+        sel.appendChild(o);
+      }
+      if (keep && list.some((c) => c.id === keep)) sel.value = keep;
+    };
+    fill(f.secretCred, "password", "— 绑定共享密码凭据（可选）—", f.secretCred.value);
+    fill(f.ppCred, "passphrase", "— 绑定共享私钥口令凭据（可选）—", f.ppCred.value);
+  } catch {}
+}
+
 async function openDialog(profile?: ConnectionProfile): Promise<void> {
   resetForm();
+  await refreshKeySelect(profile?.privateKeyId);
+  await refreshCredSelects();
   if (profile) {
     editingProfileId = profile.id ?? null;
     fillForm(profile);
-    f.hint.textContent = "已载入保存的连接；口令留空则使用已加密保存的凭据。";
+    f.secretCred.value = profile.secretId ?? "";
+    f.ppCred.value = profile.passphraseId ?? "";
+    const missing = Boolean((profile as { keyMissing?: boolean }).keyMissing);
+    if (missing || (profile.privateKeyPath && !profile.privateKeyId)) {
+      f.hint.textContent = missing
+        ? "原私钥文件已不存在，请从密钥库选择或点击「导入…」重新导入。"
+        : `未绑定密钥库（旧路径：${profile.privateKeyPath}），建议从密钥库选择或导入。`;
+    } else {
+      f.hint.textContent = "已载入保存的连接；口令留空则使用已加密保存的凭据。";
+    }
   }
   el("connect-dialog-title").textContent = profile ? `编辑连接：${profile.name}` : "新建 SSH 连接";
   connectDialog.showModal();
   if (!profile) f.host.focus();
   else if (profile.authKind === "password") f.secret.focus();
-  else if (profile.authKind === "key") f.keyPath.focus();
+  else if (profile.authKind === "key") f.keySelect.focus();
   else f.host.focus();
 }
 
@@ -789,7 +865,10 @@ async function submitConnect(): Promise<void> {
     port: f.port.value.trim() ? Number(f.port.value) : undefined,
     username: f.username.value.trim() || undefined,
     authKind,
-    privateKeyPath: f.keyPath.value.trim() || undefined,
+    privateKeyId: f.keySelect.value || undefined,
+    ...(f.secretCred.value ? { secretId: f.secretCred.value } : {}),
+    ...(f.ppCred.value ? { passphraseId: f.ppCred.value } : {}),
+    privateKeyPath: undefined,
     proxyJump: f.proxyJump.value.trim() || undefined,
     group: f.group.value.trim() || undefined,
     startupCommand: f.startupCommand.value.trim() || undefined,
@@ -812,13 +891,13 @@ async function submitConnect(): Promise<void> {
     return;
   }
   profile.tmuxSession = rawTmuxSession || undefined;
-  if (profile.authKind === "key" && !profile.privateKeyPath) {
-    f.hint.textContent = "请填写私钥路径";
+  if (profile.authKind === "key" && !profile.privateKeyId) {
+    f.hint.textContent = "请从密钥库选择私钥，或点击「导入…」导入私钥";
     return;
   }
 
-  const secret = profile.authKind === "password" ? f.secret.value : "";
-  const pass = profile.authKind === "key" ? f.passphrase.value : "";
+  const secret = profile.authKind === "password" && !profile.secretId ? f.secret.value : "";
+  const pass = profile.authKind === "key" && !profile.passphraseId ? f.passphrase.value : "";
 
   let profileId: string | undefined = profile.id;
   if (f.save.checked && api) {
@@ -837,11 +916,11 @@ async function submitConnect(): Promise<void> {
   }
 
   connectDialog.close();
-  // 若编辑的是已保存连接且口令留空，直接由主进程从 vault 取
+  // 有共享凭据引用时走主进程按引用解析；有内联输入则显式传入
   if (profileId && !secret && !pass) {
     await openTabWithProfile(profile, { newTab: true, profileId });
   } else {
-    await openTabWithProfile(profile, { newTab: true, secret, passphrase: pass });
+    await openTabWithProfile(profile, { newTab: true, profileId, secret: secret || undefined, passphrase: pass || undefined });
   }
 }
 
@@ -905,12 +984,20 @@ async function openTabWithProfile(
   await new Promise((r) => requestAnimationFrame(r));
   view.fitNow();
 
+  const targetPromptProfileId = opts.profileId ?? (isSavedProfile(profile) ? profile.id : null);
+  if (targetPromptProfileId) currentPromptTargetProfileId = targetPromptProfileId;
   try {
     const cid = await openConnectionForTab(bridge, tab, {
       ...(opts.profileId ? { profileId: opts.profileId } : { profile }),
       secret,
       passphrase,
     });
+    currentPromptTargetProfileId = null;
+    if (lastPromptPassphrase && lastPromptPassphrase.profileId === targetPromptProfileId) {
+      await bridge.savePassphrase(lastPromptPassphrase.profileId, lastPromptPassphrase.passphrase);
+      lastPromptPassphrase = null;
+      void vaultPanel?.refresh().catch(() => undefined);
+    }
     await openPtyOnView(bridge, view, cid);
     await tunnelPanel.replayProfileTunnels(cid, profile);
     if (opts.openSftp) {
@@ -1232,10 +1319,17 @@ async function reconnect(view: SessionView, splitDir?: "row" | "col"): Promise<v
     f.hint.textContent = "请输入口令后连接。";
     return;
   }
+  if (profileId) currentPromptTargetProfileId = profileId;
   try {
     const cid = await openConnectionForTab(api, tab, {
       ...(profileId ? { profileId } : { profile: tab.profile, secret, passphrase: pass }),
     });
+    currentPromptTargetProfileId = null;
+    if (lastPromptPassphrase && lastPromptPassphrase.profileId === profileId) {
+      await api.savePassphrase(lastPromptPassphrase.profileId, lastPromptPassphrase.passphrase);
+      lastPromptPassphrase = null;
+      void vaultPanel?.refresh().catch(() => undefined);
+    }
     view.prepareEngineRestart("正在重新连接…");
     await openPtyOnView(api, view, cid);
     if (splitDir) {
@@ -1466,6 +1560,7 @@ function selectToolPanel(name: string): void {
     body.hidden = body.id !== `panel-${name}`;
   }
   if (name === "snippets") void refreshSnippetShortcuts();
+  if (name === "vault") void vaultPanel?.onShow();
   if (name === "sftp") {
     const tab = activeTab();
     const view = activeSessionView();
@@ -1502,6 +1597,16 @@ el("set-theme-mode").onclick = (event) => {
 };
 
 filterEl.oninput = () => renderConnections();
+el("f-gen-secret").onclick = () => {
+  void (async () => {
+    if (!api) return;
+    f.secret.value = await api.generatePassword(20);
+    f.secretCred.value = "";
+    f.save.checked = true;
+    f.hint.textContent = "已生成强随机密码并填入输入框，保存后将以共享凭据方式加密存储。";
+  })();
+};
+
 el("connect-form").onsubmit = (event) => {
   event.preventDefault();
   void submitConnect();
@@ -1520,10 +1625,24 @@ el("set-cancel").onclick = () => settingsDialog.close();
 el("set-save").onclick = () => void saveSettingsDialog();
 el("btn-check-update").onclick = () => void runUpdateCheck(true);
 el("f-pick-key").onclick = () => {
-  void api?.pickKeyFile().then((p) => {
-    if (p) f.keyPath.value = p;
+  void vaultPanel?.importViaDialog().then(async (keyId) => {
+    if (!keyId) return;
+    await refreshKeySelect(keyId);
+    if (passInputNeededHint()) f.passphrase.focus();
   });
 };
+
+function passInputNeededHint(): boolean {
+  // 导入后提示可填写口令（加密私钥可留空稍后弹窗输入并保存）
+  const opt = f.keySelect.selectedOptions[0];
+  const label = opt?.textContent || "";
+  if (label.includes("·加密")) {
+    f.hint.textContent = "已导入加密私钥：可在此填入口令，或留空在登录时输入并保存。";
+    return true;
+  }
+  f.hint.textContent = "已选择密钥库中的私钥。";
+  return false;
+}
 
 el("btn-split-row").onclick = () => {
   const id = activeSessionId();
@@ -1855,6 +1974,11 @@ void (async () => {
     setSessionStatus,
   );
   statsPanel = new StatsPanel(el("panel-stats"), () => api, settings);
+  vaultPanel = new VaultPanel(
+    el("panel-vault"),
+    () => api,
+    async () => { await refreshSaved(); },
+  );
   snippetsPanel = new SnippetsPanel(
     el("panel-snippets"),
     () => api,

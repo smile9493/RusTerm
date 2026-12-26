@@ -123,6 +123,7 @@
 - `auth`（省略或 `{"type":"auto"}` 时按 Agent → IdentityFile / 默认私钥 → 键盘交互自动尝试）：
   - `{"type":"password","password":"..."}`
   - `{"type":"key","privateKeyPath":"..."}`（或 `"privateKey":"..."` PEM 文本），`passphrase?` 可选；加密私钥没给或口令错误时引擎发 **`auth.passphrase`** 事件弹窗要口令，最多 4 次
+    - **密钥库私钥（`privateKeyId`）**：RusTerm 桌面端（Phase 5 后主进程收口 WebSocket）的连接只保存 `privateKeyId`。主进程在 `connection.open` 前从 `userData/keys/<keyId>.bin` 用 `safeStorage` 解密 PEM，通过上述内联 `privateKey` 字段发给引擎（不传库内路径）；`passphrase` 来自连接上加密保存的 `passphraseEnc` 或用户本次弹窗输入。协议与 `PROTOCOL_VERSION` 不变。
   - `{"type":"agent","fingerprint"?: "SHA256:..."}`：读取 SSH Agent 密钥签名认证。Windows 先试 OpenSSH Agent 命名管道（`\\.\pipe\openssh-ssh-agent`），再试 **Pageant**；Linux 用 `SSH_AUTH_SOCK`
   - `{"type":"keyboard-interactive"}`：键盘交互 / 2FA，走 **`auth.kbdinteractive`** 事件（多轮）
 - `proxyJump`：显式指定跳板（`user@host:22`，多跳逗号分隔如 `hop1,hop2`）；优先级高于 ssh config。空字符串 `""` 表示不使用跳板（即使 config 里写了）。

@@ -10,5 +10,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["src/main.ts", "src/preload.ts", "src/shared.ts", "src/engine-bridge.ts"]
+  "include": ["src/main.ts", "src/preload.ts", "src/shared.ts", "src/engine-bridge.ts", "src/key-store.ts", "src/credential-store.ts", "src/vault-backup.ts"]
 }

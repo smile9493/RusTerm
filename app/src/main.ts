@@ -6,6 +6,30 @@ import { createInterface } from "node:readline";
 import path from "node:path";
 import { EngineBridge } from "./engine-bridge";
 import {
+  deleteKey,
+  generateKeyPair,
+  getPrivateKeyPem,
+  getPublicKeyLine,
+  importKeyFromPath,
+  importKeyFromText,
+  initKeyStore,
+  listKeySummaries,
+  readSshConfigIdentityFiles,
+  refreshKeyMetadataWithPassphrase,
+  renameKey,
+} from "./key-store";
+import {
+  addCredentialFromEnc,
+  credentialSummaries,
+  decCredential,
+  deleteCredentialById,
+  generateStrongPassword,
+  initCredentialStore,
+  readCredentials,
+  upsertCredential,
+} from "./credential-store";
+import { decryptBackupPayload, encryptBackupPayload } from "./vault-backup";
+import {
   emptyWorkspace,
   sanitizeTmuxMode,
   sanitizeTmuxSessionName,
@@ -58,6 +82,8 @@ const engineBridge = new EngineBridge(() => mainWindow, {
   list: () => readVault(),
   find: (key: string) => findVaultItem(readVault(), key),
   decrypt: (b64?: string) => (b64 ? decryptSecret(b64) : null),
+  getPrivateKey: (keyId: string) => getPrivateKeyPem(keyId),
+  getSharedCredential: (id: string) => decCredential(id),
 });
 
 function engineCandidates(): string[] {
@@ -146,6 +172,50 @@ function vaultFile(): string {
 }
 
 let vaultMigrated = false;
+let keyPathMigrated = false;
+let credMigrated = false;
+
+/** 启动时把 connections.json 中仍存在的 privateKeyPath 自动导入密钥库并改绑 privateKeyId */
+function migrateLegacyKeyPaths(list: StoredProfile[]): boolean {
+  let changed = false;
+  for (const item of list) {
+    if (item.privateKeyId || !item.privateKeyPath) continue;
+    if (!existsSync(item.privateKeyPath)) continue;
+    const res = importKeyFromPath(item.privateKeyPath);
+    if (res.ok && res.key) {
+      item.privateKeyId = res.key.id;
+      delete item.privateKeyPath;
+      if (item.authKind === "auto") item.authKind = "key";
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+/** 把旧按连接保存的 secretEnc/passphraseEnc 迁移为共享凭据（id 稳定、直接复用密文） */
+function migrateInlineSecrets(list: StoredProfile[]): boolean {
+  let dirty = false;
+  const creds = readCredentials();
+  for (const item of list) {
+    if (item.secretEnc && !item.secretId) {
+      const existing = creds.find((c) => c.secretEnc === item.secretEnc && c.kind === "password");
+      const cred = existing || addCredentialFromEnc(`${item.name} 的密码`, "password", item.secretEnc);
+      if (!existing) creds.push(cred);
+      item.secretId = cred.id;
+      delete item.secretEnc;
+      dirty = true;
+    }
+    if (item.passphraseEnc && !item.passphraseId) {
+      const existing = creds.find((c) => c.secretEnc === item.passphraseEnc && c.kind === "passphrase");
+      const cred = existing || addCredentialFromEnc(`${item.name} 的私钥口令`, "passphrase", item.passphraseEnc);
+      if (!existing) creds.push(cred);
+      item.passphraseId = cred.id;
+      delete item.passphraseEnc;
+      dirty = true;
+    }
+  }
+  return dirty;
+}
 
 function readVault(): StoredProfile[] {
   try {
@@ -157,6 +227,14 @@ function readVault(): StoredProfile[] {
         item.id = randomUUID();
         dirty = true;
       }
+    }
+    if (!keyPathMigrated) {
+      keyPathMigrated = true;
+      if (migrateLegacyKeyPaths(list)) dirty = true;
+    }
+    if (!credMigrated) {
+      credMigrated = true;
+      if (migrateInlineSecrets(list)) dirty = true;
     }
     if (dirty || (!vaultMigrated && list.length > 0)) {
       vaultMigrated = true;
@@ -190,13 +268,97 @@ function decryptSecret(stored: string): string | null {
   }
 }
 
+function usedByMapForKeys(): Map<string, string[]> {
+  const map = new Map<string, string[]>();
+  for (const item of readVault()) {
+    if (!item.privateKeyId) continue;
+    const arr = map.get(item.privateKeyId) ?? [];
+    arr.push(item.name);
+    map.set(item.privateKeyId, arr);
+  }
+  return map;
+}
+
+/** 凭据面板首次打开时：导入现有连接私钥路径与 ~/.ssh/config IdentityFile 并改绑 */
+function syncKnownKeys(): number {
+  const list = readVault();
+  let imported = 0;
+  let dirty = false;
+
+  const importAndBind = (filePath: string, hostAlias?: string, preferredName?: string) => {
+    if (!filePath || !existsSync(filePath)) return;
+    const res = importKeyFromPath(filePath, preferredName);
+    if (!res.ok || !res.key) return;
+    imported += res.duplicate ? 0 : 1;
+    for (const item of list) {
+      if (item.authKind !== "auto" && item.authKind !== "key") continue;
+      const matchesProfile =
+        (hostAlias && item.host === hostAlias) ||
+        (item.privateKeyPath && path.resolve(item.privateKeyPath) === path.resolve(filePath));
+      if (matchesProfile && item.privateKeyId !== res.key!.id) {
+        item.privateKeyId = res.key!.id;
+        delete item.privateKeyPath;
+        if (item.authKind === "auto") item.authKind = "key";
+        dirty = true;
+      }
+    }
+  };
+
+  for (const item of list) {
+    if (item.privateKeyId || !item.privateKeyPath) continue;
+    importAndBind(item.privateKeyPath, item.host, item.privateKeyPath.split(/[\\/]/).pop());
+  }
+
+  for (const entry of readSshConfigIdentityFiles()) {
+    const matchedProfiles = list.filter((item) => item.host === entry.host);
+    if (!matchedProfiles.length) continue;
+    importAndBind(entry.identityFile, entry.host, path.basename(entry.identityFile));
+  }
+
+  if (dirty) writeVault(list);
+  return imported;
+}
+
+function credUsageMap(): Map<string, string[]> {
+  const map = new Map<string, string[]>();
+  for (const item of readVault()) {
+    for (const id of [item.secretId, item.passphraseId]) {
+      if (!id) continue;
+      const arr = map.get(id) || [];
+      arr.push(item.name);
+      map.set(id, arr);
+    }
+  }
+  return map;
+}
+
+function profileHasSecret(p: StoredProfile): boolean {
+  return Boolean(p.secretId || p.secretEnc);
+}
+
+function profileHasPassphrase(p: StoredProfile): boolean {
+  return Boolean(p.passphraseId || p.passphraseEnc);
+}
+
+/** 临时私钥口令先建一条共享凭据（按内容去重），再绑到连接上 */
+function upsertSecretCredential(name: string, kind: "password" | "passphrase", secret: string): string {
+  const existing = readCredentials().find((c) => c.kind === kind && decCredential(c.id) === secret);
+  if (existing) return existing.id;
+  return upsertCredential({ name, kind, secret }).id;
+}
+
 function registerVaultIpc(): void {
   ipcMain.handle("vault:list", () =>
-    readVault().map(({ secretEnc, passphraseEnc, ...profile }) => ({
-      ...profile,
-      hasSecret: Boolean(secretEnc),
-      hasPassphrase: Boolean(passphraseEnc),
-    })),
+    readVault().map((p) => {
+      const { secretEnc, passphraseEnc, ...rest } = p;
+      void secretEnc; void passphraseEnc;
+      return {
+        ...rest,
+        hasSecret: profileHasSecret(p),
+        hasPassphrase: profileHasPassphrase(p),
+        keyMissing: Boolean(!p.privateKeyId && p.privateKeyPath && !existsSync(p.privateKeyPath)),
+      };
+    }),
   );
 
   ipcMain.handle(
@@ -219,24 +381,30 @@ function registerVaultIpc(): void {
         tmuxSession,
         tmuxMouse: profile.tmuxMouse !== false,
       };
-      if (old?.passphraseEnc) stored.passphraseEnc = old.passphraseEnc;
-      let storedSecret = false;
-      if (secret) {
-        const enc = encryptSecret(secret);
-        if (enc) {
-          stored.secretEnc = enc;
-          storedSecret = true;
-        }
+      delete stored.secretEnc;
+      delete stored.passphraseEnc;
+
+      if (profile.secretId) {
+        stored.secretId = profile.secretId;
+      } else if (secret) {
+        stored.secretId = upsertSecretCredential(`${stored.name} 的密码`, "password", secret);
+      } else if (old?.secretId) {
+        stored.secretId = old.secretId;
       } else if (old?.secretEnc) {
         stored.secretEnc = old.secretEnc;
       }
+
+      if (!profile.passphraseId) {
+        if (old?.passphraseId) stored.passphraseId = old.passphraseId;
+        else if (old?.passphraseEnc) stored.passphraseEnc = old.passphraseEnc;
+      }
+
+      if (stored.privateKeyId) delete stored.privateKeyPath;
       list.push(stored);
       writeVault(list);
-      return { ok: true, id, storedSecret };
+      return { ok: true, id, storedSecret: profileHasSecret(stored) };
     },
   );
-
-  // 不再向渲染进程暴露 vault:reveal / vault:reveal-passphrase，明文口令只在主进程使用
 
   ipcMain.handle("vault:delete", (_event, key: string) => {
     writeVault(readVault().filter((item) => item.id !== key));
@@ -248,14 +416,284 @@ function registerVaultIpc(): void {
     const item = findVaultItem(list, key);
     if (!item) return { ok: false };
     delete item.passphraseEnc;
+    delete item.passphraseId;
     if (passphrase) {
-      const enc = encryptSecret(passphrase);
-      if (enc) item.passphraseEnc = enc;
+      item.passphraseId = upsertSecretCredential(`${item.name} 的私钥口令`, "passphrase", passphrase);
+      refreshKeyMetadataWithPassphrase(passphrase);
     }
     writeVault(list);
     return { ok: true };
   });
 
+  ipcMain.handle("vault:update-secret", (_event, key: string, secret: string) => {
+    const list = readVault();
+    const item = findVaultItem(list, key);
+    if (!item) return { ok: false, error: "未找到该连接" };
+    delete item.secretEnc;
+    delete item.secretId;
+    if (secret) item.secretId = upsertSecretCredential(`${item.name} 的密码`, "password", secret);
+    writeVault(list);
+    return { ok: true };
+  });
+
+  ipcMain.handle("vault:clear-secret", (_event, key: string) => {
+    const list = readVault();
+    const item = findVaultItem(list, key);
+    if (!item) return { ok: false };
+    // 只解除该连接的密码引用，保留共享凭据库里的条目
+    delete item.secretId;
+    delete item.secretEnc;
+    writeVault(list);
+    return { ok: true };
+  });
+
+  ipcMain.handle("vault:clear-passphrase", (_event, key: string) => {
+    const list = readVault();
+    const item = findVaultItem(list, key);
+    if (!item) return { ok: false };
+    delete item.passphraseId;
+    delete item.passphraseEnc;
+    writeVault(list);
+    return { ok: true };
+  });
+
+  // ---------- 密钥库（PEM 只在主进程，绝不返回给渲染进程） ----------
+
+  ipcMain.handle("keys:list", () => listKeySummaries(usedByMapForKeys()));
+
+  ipcMain.handle("keys:sync-known", () => {
+    syncKnownKeys();
+    return listKeySummaries(usedByMapForKeys());
+  });
+
+  ipcMain.handle(
+    "keys:import",
+    async (_event, args: { filePath?: string; name?: string; passphrase?: string | null }) => {
+      let filePath = args?.filePath;
+      if (!filePath) {
+        if (!mainWindow) return { ok: false, error: "窗口未就绪" };
+        const res = await dialog.showOpenDialog(mainWindow, {
+          title: "导入私钥到密钥库",
+          defaultPath: app.getPath("home"),
+          properties: ["openFile"],
+        });
+        if (res.canceled || !res.filePaths[0]) return { ok: false, error: "已取消" };
+        filePath = res.filePaths[0];
+      }
+      const result = importKeyFromPath(filePath, args?.name, args?.passphrase);
+      return { ...result, keys: listKeySummaries(usedByMapForKeys()) };
+    },
+  );
+
+  ipcMain.handle(
+    "keys:generate",
+    (_event, opts: { type: "ed25519" | "rsa"; bits?: number; name: string; passphrase?: string | null }) => {
+      const res = generateKeyPair(opts);
+      if (res.ok && opts.passphrase) refreshKeyMetadataWithPassphrase(opts.passphrase);
+      return { ok: res.ok, key: res.key, error: res.error };
+    },
+  );
+
+  ipcMain.handle("keys:public", (_event, id: string) => getPublicKeyLine(id));
+
+  ipcMain.handle("keys:rename", (_event, args: { id: string; name: string }) => {
+    const res = renameKey(args.id, args.name);
+    return { ...res, keys: listKeySummaries(usedByMapForKeys()) };
+  });
+
+  ipcMain.handle("keys:delete", (_event, id: string) => {
+    const usedBy = usedByMapForKeys().get(id) ?? [];
+    if (usedBy.length > 0) {
+      return { ok: false, error: `仍有 ${usedBy.length} 个连接在使用该密钥：${usedBy.join("、")}`, usedBy };
+    }
+    const res = deleteKey(id);
+    return { ...res, keys: listKeySummaries(usedByMapForKeys()) };
+  });
+
+  // ---------- 共享凭据库（不回传明文） ----------
+
+  ipcMain.handle("shared:list", () => credentialSummaries(credUsageMap()));
+
+  ipcMain.handle("shared:save", (_event, input: { id?: string; name: string; kind: "password" | "passphrase"; secret?: string }) => {
+    try {
+      const item = upsertCredential(input);
+      if (input.secret && input.kind === "passphrase") refreshKeyMetadataWithPassphrase(input.secret);
+      return { ok: true, id: item.id, credentials: credentialSummaries(credUsageMap()) };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  ipcMain.handle("shared:delete", (_event, id: string) => {
+    const usedBy = credUsageMap().get(id) ?? [];
+    if (usedBy.length > 0) {
+      return { ok: false, error: `仍有连接引用该凭据：${usedBy.join("、")}`, usedBy };
+    }
+    deleteCredentialById(id);
+    return { ok: true, credentials: credentialSummaries(credUsageMap()) };
+  });
+
+  ipcMain.handle(
+    "shared:bind",
+    (_event, args: { profileId: string; kind: "password" | "passphrase"; credId: string | null }) => {
+      const list = readVault();
+      const item = findVaultItem(list, args.profileId);
+      if (!item) return { ok: false };
+      if (args.kind === "password") {
+        delete item.secretId;
+        delete item.secretEnc;
+        if (args.credId) item.secretId = args.credId;
+      } else {
+        delete item.passphraseId;
+        delete item.passphraseEnc;
+        if (args.credId) item.passphraseId = args.credId;
+      }
+      writeVault(list);
+      return { ok: true };
+    },
+  );
+
+  ipcMain.handle("shared:gen-password", (_event, length?: number) => generateStrongPassword(length));
+
+  // ---------- 口令加密备份 / 导入（换机迁移） ----------
+
+  ipcMain.handle("vault:export-backup", async (_e, password: string) => {
+    try {
+      const list = readVault();
+      const creds = readCredentials();
+      const payload = {
+        keys: list.length || listKeySummaries().length
+          ? listKeySummaries().map((k) => ({
+              id: k.id,
+              name: k.name,
+              sourceFileName: k.sourceFileName,
+              pem: getPrivateKeyPem(k.id) || "",
+            })).filter((k) => Boolean(k.pem))
+          : [],
+        credentials: creds.map((c) => ({
+          id: c.id,
+          name: c.name,
+          kind: c.kind,
+          secret: decCredential(c.id) || "",
+        })).filter((c) => c.secret.length > 0),
+        profiles: list.map((p) => ({
+          id: p.id!,
+          name: p.name,
+          host: p.host,
+          ...(p.port !== undefined ? { port: p.port } : {}),
+          ...(p.username ? { username: p.username } : {}),
+          authKind: p.authKind,
+          ...(p.group ? { group: p.group } : {}),
+          ...(p.privateKeyId ? { privateKeyId: p.privateKeyId } : {}),
+          ...(p.secretId ? { secretId: p.secretId } : {}),
+          ...(p.passphraseId ? { passphraseId: p.passphraseId } : {}),
+        })),
+      };
+      const text = encryptBackupPayload(payload, password);
+      let filePath: string | null = null;
+      if (process.env.RUS_TERM_E2E_SAVE_DIR) {
+        filePath = path.join(process.env.RUS_TERM_E2E_SAVE_DIR, `rusterm-vault-backup-${Date.now()}.json`);
+      } else if (mainWindow) {
+        const res = await dialog.showSaveDialog(mainWindow, {
+          title: "导出加密备份包",
+          defaultPath: path.join(app.getPath("documents"), `rusterm-backup-${new Date().toISOString().slice(0, 10)}.json`),
+          filters: [{ name: "RusTerm 备份包", extensions: ["json"] }],
+        });
+        filePath = res.canceled ? null : res.filePath || null;
+      }
+      if (!filePath) return { ok: false, error: "已取消导出" };
+      writeFileSync(filePath, text, { encoding: "utf8", mode: 0o600 });
+      return { ok: true, filePath };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  ipcMain.handle("vault:import-backup", async (_e, password: string) => {
+    try {
+      let filePath: string | null = null;
+      if (process.env.RUS_TERM_E2E_BACKUP_FILE) {
+        filePath = process.env.RUS_TERM_E2E_BACKUP_FILE;
+      } else if (mainWindow) {
+        const res = await dialog.showOpenDialog(mainWindow, {
+          title: "选择备份包导入",
+          filters: [{ name: "RusTerm 备份包", extensions: ["json"] }],
+          properties: ["openFile"],
+        });
+        filePath = res.canceled ? null : res.filePaths[0] || null;
+      }
+      if (!filePath) return { ok: false, error: "已取消导入" };
+      const payload = decryptBackupPayload(readFileSync(filePath, "utf8"), password);
+
+      // 1) 先验证整包密钥格式合法，再写任何数据（避免半截导入）
+      for (const k of payload.keys) {
+        if (!k.pem || !k.pem.includes("PRIVATE KEY")) throw new Error("备份包内私钥数据无效");
+      }
+
+      // 2) 密钥按正文去重映射旧 id -> 新 id
+      const keyIdMap = new Map<string, string>();
+      let keysAdded = 0;
+      for (const k of payload.keys) {
+        const res = importKeyFromText(k.pem, k.sourceFileName || "key", k.name);
+        if (res.ok && res.key) {
+          keyIdMap.set(k.id, res.key.id);
+          if (!res.duplicate) keysAdded++;
+        }
+      }
+
+      // 3) 共享凭据按明文内容匹配复用，否则新建（导入时重新 DPAPI 加密）
+      const credIdMap = new Map<string, string>();
+      let credsAdded = 0;
+      for (const c of payload.credentials) {
+        const existing = readCredentials().find((x) => x.kind === c.kind && decCredential(x.id) === c.secret);
+        if (existing) {
+          credIdMap.set(c.id, existing.id);
+        } else {
+          const created = upsertCredential({ name: c.name, kind: c.kind, secret: c.secret });
+          credIdMap.set(c.id, created.id);
+          credsAdded++;
+        }
+      }
+
+      // 4) 连接按 id 合并：本地已存在只补缺失引用，不覆盖主机信息；不存在则新建并加密
+      const list = readVault();
+      let profilesAdded = 0;
+      let dirty = false;
+      for (const bp of payload.profiles) {
+        const existing = list.find((x) => x.id === bp.id);
+        const mappedKey = bp.privateKeyId ? keyIdMap.get(bp.privateKeyId) : undefined;
+        const mappedSecret = bp.secretId ? credIdMap.get(bp.secretId) : undefined;
+        const mappedPp = bp.passphraseId ? credIdMap.get(bp.passphraseId) : undefined;
+        if (existing) {
+          if (!existing.privateKeyId && mappedKey) { existing.privateKeyId = mappedKey; delete existing.privateKeyPath; dirty = true; }
+          if (!existing.secretId && mappedSecret) { existing.secretId = mappedSecret; dirty = true; }
+          if (!existing.passphraseId && mappedPp) { existing.passphraseId = mappedPp; dirty = true; }
+        } else {
+          list.push({
+            id: bp.id,
+            name: bp.name,
+            host: bp.host,
+            ...(bp.port !== undefined ? { port: bp.port } : {}),
+            ...(bp.username ? { username: bp.username } : {}),
+            authKind: (bp.authKind || "auto") as StoredProfile["authKind"],
+            ...(bp.group ? { group: bp.group } : {}),
+            ...(mappedKey ? { privateKeyId: mappedKey } : {}),
+            ...(mappedSecret ? { secretId: mappedSecret } : {}),
+            ...(mappedPp ? { passphraseId: mappedPp } : {}),
+            tmuxMode: "off",
+            tmuxSession: "rusterm",
+            tmuxMouse: true,
+          });
+          profilesAdded++;
+          dirty = true;
+        }
+      }
+      if (dirty) writeVault(list);
+      return { ok: true, summary: { keysAdded, credsAdded, profilesAdded } };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
 
   const settingsFile = () => path.join(app.getPath("userData"), "settings.json");
   ipcMain.handle("settings:get", (): AppSettings => {
@@ -572,6 +1010,9 @@ function createWindow(): void {
 
 app.whenReady().then(() => {
   Menu.setApplicationMenu(null);
+  initKeyStore(app.getPath("userData"));
+  initCredentialStore(app.getPath("userData"));
+  initCredentialStore(app.getPath("userData"));
   try {
     const saved = JSON.parse(readFileSync(path.join(app.getPath("userData"), "settings.json"), "utf8")) as { themeMode?: string };
     if (saved.themeMode === "light" || saved.themeMode === "dark" || saved.themeMode === "system") {

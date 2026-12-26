@@ -565,3 +565,57 @@ Phase 8 目标：不改桌面版本号（仍为 `0.5.0`）、不改 `PROTOCOL_VE
 
 - 安装包仍未做代码签名（Windows SmartScreen 需手动允许）；更新仅提示并跳转 Release 页，需用户手动下载安装，不做 `electron-updater` 静默替换。
 - 会话生命周期仍为 **B1**（引擎随 Electron 退出），跨重启/自愈恢复远端现场依靠远端 tmux 接回（`tmuxMode: auto/create`），不做 B2 守护进程会话续接，也不做 `tmux -CC`。
+
+---
+
+## 12. 密钥库与密码凭据管理（0.5.x 增量，未改协议版本）
+
+### 12.1 目标与数据模型
+
+- 将原先散落在桌面、Downloads、`DesktopWorkbench` 的私钥收口进应用私有密钥库：`app.getPath("userData")/keys/`（打包态 `%APPDATA%\RusTerm\keys\`）。
+  - `<keyId>.bin`：用 Electron `safeStorage`（Windows DPAPI）加密的私钥 PEM 文本。
+  - `index.json`：只存元数据 `id`、`name`、`algorithm`、`fingerprint`（`SHA256:...`）、`encrypted`、`importedAt`、`sourceFileName`，绝不写 PEM 与口令。
+- `ConnectionProfile` 增加 `privateKeyId?: string`，`privateKeyPath` 仅保留作迁移输入。启动时若旧连接的 `privateKeyPath` 文件仍存在，自动导入密钥库、改写为 `privateKeyId` 并清除 `privateKeyPath`；`authKind: auto` 改绑后切为 `key` 以固定走库内密钥。
+- 源文件不删除、不修改 `~/.ssh/config`。删除库内密钥前检查 `usedBy`，有连接引用则拒绝删除并列出连接名称。
+
+### 12.2 认证与凭据链路
+
+- 新建主进程模块 `app/src/key-store.ts`：私钥头校验（OpenSSH/PEM）、`ssh-keygen -y` 推导 SHA256 公钥指纹（临时 0600 文件读后即删）、DPAPI 加解密、正文去重、重命名/删除、解析 `~/.ssh/config` 的 `IdentityFile`。加密私钥未提供口令时先记占位指纹，用户在表单或口令弹窗提供正确口令后自动补全精确指纹与算法。
+- `app/src/engine-bridge.ts` `buildAuth` 在存在 `privateKeyId` 时，由主进程 `getPrivateKeyPem` 解密后经 `{"type":"key","privateKey":"<PEM>","passphrase":"..."}` 发给本机引擎（`engine/src/auth.rs` 原生支持，引擎代码与协议版本均未改动）。
+- 渲染进程只能通过 IPC 拿到摘要（名称、指纹、是否加密、引用方、是否存在已保存密码/口令），不存在返回 PEM 明文的接口。口令输入弹窗增加「记住口令」复选框，登录成功后主进程以 `passphraseEnc` 加密入库并回填密钥指纹。
+
+### 12.3 界面（右侧「凭据」面板）
+
+- 右侧工具栏新增 `data-panel="vault"` 按钮与 `#panel-vault`，新建 `app/src/vault-panel.ts`，沿用 Argus 视觉令牌。
+- 密钥区：展示名称、算法、指纹、是否带口令、来源文件名、引用连接名；支持导入（带口令询问）、重命名、删除（被引用时拒绝并提示引用方）。
+- 凭据区：按连接展示 `已保存密码` / `已保存私钥口令` / `未保存口令`；支持内联掩码框更新密码/私钥口令，清除密码（`vault:clear-secret`）与清除口令（`vault:clear-passphrase` / `vault:save-passphrase` 传空），清除后下次连接重新询问。
+- 首次打开面板自动同步：扫描已保存连接的 `privateKeyPath` 与 `~/.ssh/config` 中 `IdentityFile`（只对 `key`/`auto` 认证连接改绑，避免影响密码登录连接）。
+- 连接表单私钥区从路径输入框改为密钥库下拉选择 `#f-key-select` + 「导入…」按钮；`connections.json` 有 `privateKeyId` 时不再落盘 `privateKeyPath`。
+
+### 12.4 验证
+
+- `cd app && npm run build` 通过（同时修正 `tsconfig.json` `include` 补入 `src/key-store.ts`，避免增量 tsc 漏发新文件编译产物）。
+- 本机实机验证（`%APPDATA%\RusTerm`）：
+  - 自动导入 `id_ed25519_1panel`（`ssh-ed25519` `SHA256:...`）和 `~/.ssh/id_ed25519` 两把密钥；`.bin` 与 `index.json` 均无明文 `PRIVATE KEY-----`。
+  - `ssh-config: v4` 自动改绑为 `authKind: "key"` + `privateKeyId`（无 `privateKeyPath`），双击连接 `v4` 登录成功并回显 `VAULT_KEY_OK_12`。
+  - 删除被 `v4` 引用的密钥被拒绝并返回引用连接名；密码的保存/更新/清除状态与面板显示一致；`nas` 的原有已保存密码保持不变。
+- 自包含 UI E2E（`node scripts/e2e-ui.cjs` 第 13 段，使用 `rus-term-test-sshd` 与临时生成的两把 ed25519 密钥，不动任何系统 `authorized_keys`）全量通过：
+  - 旧 `privateKeyPath` 启动自动导入并改绑；源私钥文件移走后库内密钥仍可登录（内联 PEM 生效）；
+  - 加密私钥登录弹口令框、勾选记住口令登录成功后持久化 `hasPassphrase`；重启客户端密钥库保留、加密私钥免口令登录；清除口令后重连再次弹窗。
+  - 原有 `connectProfileViaUi` 辅助函数同步改为密钥库导入 + 下拉选择，Phase 6 / Phase 7 及打包 smoke 全部回归通过。
+
+## 13. 密钥生成与部署、口令加密备份、共享凭据（0.5.x 增量）
+
+- **边界**：不升 `PROTOCOL_VERSION`、不改 Rust 引擎登录协议、不升桌面版本号；不做 SSH 证书、FIDO2/U2F、GSSAPI 与 Pageant 实机测试。
+- **应用内生成与公钥部署**：
+  - `app/src/key-store.ts` 增加 `generateKeyPair`（本机 `ssh-keygen`，临时目录 `userData/keys/.tmp`，读入后立即清理临时文件，不写 `~/.ssh`）和 `getPublicKeyLine`（只返回 `ssh-keygen -y` 推导的公钥行）。
+  - `keys:generate` / `keys:public` / `keys:deploy` 三个 IPC：部署由主进程用已保存凭据 `connection.open` 临时连接，经 `session.exec` 执行固定脚本（`umask 077`、建 `~/.ssh`、按行去重追加公钥、`chmod 600`），完成后关闭临时连接；不改连接的认证方式。
+- **口令加密备份（`app/src/vault-backup.ts`）**：
+  - 用户口令 `scrypt`（N=16384, r=8, p=1）派生 256 位密钥，`AES-256-GCM` 加密 JSON 信封（`format: "rusterm-vault-backup"`, `version: 1`, `salt`/`N`/`r`/`p`/`iv`/`tag`/`data`）。口令不落盘、不进日志。
+  - 导入先整体解密并校验格式，口令错误或包损坏直接拒绝、零写入；正确后密钥按正文/指纹去重映射旧 id，凭据按明文内容复用或新建，连接按 id 合并（本地已有不覆盖主机信息，只补缺引用），全部用本机 `safeStorage` 重新 DPAPI 加密。
+- **共享凭据与密码生成器**：
+  - `app/src/credential-store.ts` 维护 `userData/credentials.json`（`id`/`name`/`kind`/`secretEnc`），`ConnectionProfile` 新增 `secretId`/`passphraseId`；启动自动把旧 `secretEnc`/`passphraseEnc` 迁为共享凭据引用，`engine-bridge.ts` 登录优先按引用解密、回退旧字段。
+  - 删除凭据前检查连接引用并拒绝（列出连接名）；清除某连接密码只解除该连接的 `secretId`。密码生成器使用 `crypto.randomBytes` 生成 20 位去易混字符随机串，仅在生成 IPC 中当次返回。
+- **测试服务器与 E2E**：
+  - `engine/src/bin/test_sshd.rs` 新增 `try_exec_deploy_script` 仅识别 RusTerm 固定部署脚本（含 `RUS_TERM_DEPLOY_OK`），把公钥追加到该测试进程 `HOME/.ssh/authorized_keys`，并在 `auth_publickey` 校验该沙盒文件；通过构建机交叉编译拉回 `dist/`。
+  - `scripts/e2e-ui.cjs` 第 14 段自包含验证：生成 ed25519/RSA 入库且无明文残留、`.tmp` 清空、共享凭据引用/删除保护/密码生成器、部署公钥后新密钥登录成功、备份文件不含明文、错误口令导入零写入拒绝、正确口令导入新 `userData` 后指纹与密码状态完整恢复。

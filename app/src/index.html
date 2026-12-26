@@ -58,12 +58,14 @@
           <button type="button" class="tool-nav-btn" data-panel="tunnels">隧道</button>
           <button type="button" class="tool-nav-btn" data-panel="stats">监控</button>
           <button type="button" class="tool-nav-btn" data-panel="snippets">片段</button>
+          <button type="button" class="tool-nav-btn" data-panel="vault">凭据</button>
         </nav>
         <div class="tool-bodies">
           <div class="tool-body" id="panel-sftp"></div>
           <div class="tool-body" id="panel-tunnels" hidden></div>
           <div class="tool-body" id="panel-stats" hidden></div>
           <div class="tool-body" id="panel-snippets" hidden></div>
+          <div class="tool-body" id="panel-vault" hidden></div>
         </div>
       </aside>
     </div>
@@ -115,20 +117,36 @@
 
         <div class="field" id="auth-password">
           <label for="f-secret">密码</label>
-          <input id="f-secret" type="password" autocomplete="off" />
+          <div class="input-with-btn">
+            <input id="f-secret" type="password" autocomplete="off" />
+            <button type="button" id="f-gen-secret" class="small-btn" title="生成强随机密码">生成</button>
+          </div>
+          <div class="input-with-btn" style="margin-top:6px">
+            <select id="f-secret-cred">
+              <option value="">— 绑定共享凭据（可选，替代手填密码）—</option>
+            </select>
+          </div>
         </div>
 
         <div id="auth-key" hidden>
           <div class="field">
-            <label for="f-key-path">私钥路径</label>
+            <label for="f-key-select">密钥库私钥</label>
             <div class="input-with-btn">
-              <input id="f-key-path" placeholder="C:\Users\me\.ssh\id_ed25519" autocomplete="off" />
-              <button type="button" id="f-pick-key" class="small-btn">浏览…</button>
+              <select id="f-key-select">
+                <option value="">— 请选择密钥库中的私钥 —</option>
+              </select>
+              <button type="button" id="f-pick-key" class="small-btn">导入…</button>
             </div>
+            <span class="field-hint">私钥加密存于密钥库，导入不删除源文件。</span>
           </div>
           <div class="field">
             <label for="f-passphrase">私钥口令（可选，随连接加密保存）</label>
             <input id="f-passphrase" type="password" autocomplete="off" />
+            <div class="input-with-btn" style="margin-top:6px">
+              <select id="f-pp-cred">
+                <option value="">— 绑定共享私钥口令凭据（可选）—</option>
+              </select>
+            </div>
           </div>
         </div>
 
@@ -291,6 +309,12 @@
       <div class="field">
         <label for="pass-input">口令（留空取消）</label>
         <input id="pass-input" type="password" autocomplete="off" />
+      </div>
+      <div class="field" id="pass-remember-row">
+        <label class="checkbox-label">
+          <input type="checkbox" id="pass-remember" checked />
+          记住口令（DPAPI 加密保存，重连免输入）
+        </label>
       </div>
       <div class="dialog-actions">
         <button type="button" id="pass-cancel">取消</button>

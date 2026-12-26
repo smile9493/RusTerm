@@ -197,7 +197,25 @@ async function connectProfileViaUi(page, opts) {
   await page.fill("#f-port", String(opts.port));
   await page.fill("#f-username", opts.user);
   await page.click('#f-auth-kind button[data-value="key"]');
-  await page.fill("#f-key-path", opts.keyPath);
+  // 私钥统一走密钥库：导入私钥文件（去重后复用 keyId），在下拉框选择
+  const importedKeyId = await page.evaluate(async (keyPath) => {
+    const res = await window.rusTerm.importKeyFile(keyPath);
+    if (!res.ok || !res.key) throw new Error(`密钥导入失败: ${res.error || "unknown"}`);
+    return res.key.id;
+  }, opts.keyPath);
+  await page.evaluate(async (kid) => {
+    const sel = document.getElementById("f-key-select");
+    const list = await window.rusTerm.listKeys();
+    for (const k of list) {
+      if ([...sel.options].some((o) => o.value === k.id)) continue;
+      const opt = document.createElement("option");
+      opt.value = k.id;
+      opt.textContent = k.name;
+      sel.appendChild(opt);
+    }
+    sel.value = kid;
+    sel.dispatchEvent(new Event("change", { bubbles: true }));
+  }, importedKeyId);
   if (opts.group) await page.fill("#f-group", opts.group);
   if (opts.startupCommand) await page.fill("#f-startup-cmd", opts.startupCommand);
   if (opts.tmuxMode) await page.selectOption("#f-tmux-mode", opts.tmuxMode);
@@ -220,6 +238,33 @@ async function waitTerminalContains(page, marker, timeout = 20_000) {
     marker,
     { timeout },
   );
+}
+
+async function pageFillAndSelectVaultKey(page, opts) {
+  if (await page.locator("#connect-dialog[open]").count() === 0) {
+    await page.keyboard.press("Control+t");
+  }
+  await page.waitForSelector("#connect-dialog[open]", { timeout: 10_000 });
+  await page.fill("#f-name", opts.name);
+  await page.fill("#f-host", opts.host);
+  await page.fill("#f-port", String(opts.port));
+  await page.fill("#f-username", opts.user);
+  await page.click('#f-auth-kind button[data-value="key"]');
+  await page.evaluate(async (kid) => {
+    const sel = document.getElementById("f-key-select");
+    const list = await window.rusTerm.listKeys();
+    for (const k of list) {
+      if (![...sel.options].some((o) => o.value === k.id)) {
+        const opt = document.createElement("option");
+        opt.value = k.id;
+        opt.textContent = k.name;
+        sel.appendChild(opt);
+      }
+    }
+    sel.value = kid;
+  }, opts.keyId);
+  if (opts.save) await page.check("#f-save");
+  await page.click('#connect-form button[type="submit"]');
 }
 
 async function main() {
@@ -1045,6 +1090,353 @@ async function main() {
       } finally {
         try { tmuxProc.kill("SIGKILL"); } catch {}
         try { fs.rmSync(sandbox2, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }); } catch {}
+      }
+    }
+
+    // 13 密钥库与密码凭据管理（自包含：独立测试密钥对 + rus-term-test-sshd，不动 authorized_keys）
+    if (!process.env.RUS_TERM_TEST_HOST) {
+      // 关闭当前客户端（Phase 7 结束时可能已关闭），重启一个干净 userData 的实例专测密钥库
+      if (electronApp) await electronApp.close().catch(() => {});
+      electronApp = null;
+
+      const keySandbox = fs.mkdtempSync(path.join(os.tmpdir(), "rterm-keys-e2e-"));
+      const plainKey = path.join(keySandbox, "plain_ed25519");
+      const encKey = path.join(keySandbox, "enc_ed25519");
+      const encPass = "vault-pp-secret-789";
+      execFileSync("ssh-keygen", ["-t", "ed25519", "-N", "", "-q", "-f", plainKey], { stdio: "inherit" });
+      execFileSync("ssh-keygen", ["-t", "ed25519", "-N", encPass, "-q", "-f", encKey], { stdio: "inherit" });
+      // 新起一个独立 sshd，允许这两把测试公钥（不改任何系统 authorized_keys）
+      const authFile2 = path.join(keySandbox, "auth_keys");
+      fs.writeFileSync(authFile2, `${fs.readFileSync(`${plainKey}.pub`, "utf8").trim()}\n${fs.readFileSync(`${encKey}.pub`, "utf8").trim()}\n`);
+      const home2 = path.join(keySandbox, "home");
+      fs.mkdirSync(path.join(home2, ".ssh"), { recursive: true });
+      fs.writeFileSync(path.join(home2, ".ssh", "config"), "StrictHostKeyChecking no\nUserKnownHostsFile /dev/null\n");
+      const binPath = path.join(repoRoot, "dist", "rus-term-test-sshd.exe");
+      const sshdProc = spawn(
+        binPath,
+        ["--port", "0", "--allow-pubkey", authFile2, "--root", path.join(keySandbox, "root"), "--password", "kpass"],
+        { env: { ...process.env, HOME: home2, USERPROFILE: home2 }, stdio: ["ignore", "pipe", "pipe"] },
+      );
+      const info2 = await new Promise((resolve, reject) => {
+        let buf = "";
+        const timer = setTimeout(() => reject(new Error(`密钥测试 sshd 启动超时: ${buf}`)), 15_000);
+        sshdProc.stdout.on("data", (chunk) => {
+          buf += chunk.toString("utf8");
+          for (const line of buf.split(/\r?\n/)) {
+            if (!line.trim().startsWith("{")) continue;
+            const obj = JSON.parse(line);
+            if (obj.event === "listening") { clearTimeout(timer); resolve(obj); return; }
+          }
+        });
+      });
+
+      const vaultUd = fs.mkdtempSync(path.join(os.tmpdir(), "rterm-vault-ud-"));
+      const vaultHome = path.join(vaultUd, "home");
+      fs.mkdirSync(vaultHome, { recursive: true });
+      try {
+        // A. 用「旧 privateKeyPath 迁移」验证启动自动入库改绑
+        fs.writeFileSync(
+          path.join(vaultUd, "connections.json"),
+          JSON.stringify([
+            {
+              id: "vault-test-plain",
+              name: "keyvault-plain",
+              host: "127.0.0.1",
+              port: info2.port,
+              username: "test",
+              authKind: "key",
+              privateKeyPath: plainKey,
+            },
+          ]),
+        );
+        const l1 = await launchApp(vaultUd, vaultHome);
+        electronApp = l1.electronApp;
+        const vp = l1.page;
+        await vp.waitForFunction(() => Boolean(window.rusTerm));
+        await vp.click('.tool-nav-btn[data-panel="vault"]');
+        await vp.waitForTimeout(600);
+
+        const keysAfterAuto = await vp.evaluate(() => window.rusTerm.listKeys());
+        assert(keysAfterAuto.length === 1, `启动时 privateKeyPath 应自动导入库（1 把），实际 ${keysAfterAuto.length}`);
+        const migratedList = await vp.evaluate(() => window.rusTerm.listConnections());
+        assert(migratedList[0].privateKeyId === keysAfterAuto[0].id && !migratedList[0].privateKeyPath, "迁移后连接只保留 privateKeyId");
+        log("旧 privateKeyPath 启动自动导入密钥库并改绑 keyId 验证通过");
+
+        // B. 导入一把加密私钥，检查密钥库落盘不含明文
+        const impEnc = await vp.evaluate((p) => window.rusTerm.importKeyFile(p), encKey);
+        assert(impEnc.ok && impEnc.key, `加密密钥导入应成功: ${JSON.stringify(impEnc)}`);
+        const keysDirPath = path.join(vaultUd, "keys");
+        for (const fname of fs.readdirSync(keysDirPath)) {
+          if (!fname.endsWith(".bin") && fname !== "index.json") continue;
+          assert(!fs.readFileSync(path.join(keysDirPath, fname), "utf8").includes("PRIVATE KEY-----"), `落盘文件 ${fname} 不得含明文 PEM`);
+        }
+        assert(keysAfterAuto[0].fingerprint.startsWith("SHA256:"), "无口令密钥应计算 SHA256 指纹");
+
+        // C. 删除被引用的密钥被拒绝
+        const blockedDel = await vp.evaluate((kid) => window.rusTerm.deleteKey(kid), keysAfterAuto[0].id);
+        assert(!blockedDel.ok && (blockedDel.error || "").includes("keyvault-plain"), `被引用密钥删除应被拒绝并列出连接名: ${JSON.stringify(blockedDel)}`);
+        log("密钥删除引用保护验证通过");
+
+        // D. 凭据面板：新增连接绑定密钥库密钥后连接成功；原文件被移走仍可登录（真正不依赖散落路径）
+        await vp.evaluate(
+          (args) => window.rusTerm.saveConnection({
+            name: "lib-only-conn",
+            host: "127.0.0.1",
+            port: args.port,
+            username: "test",
+            authKind: "key",
+            privateKeyId: args.kid,
+          }, null),
+          { port: info2.port, kid: keysAfterAuto[0].id },
+        );
+        // 移走源私钥文件，确认登录完全来自密钥库副本
+        const movedAside = `${plainKey}.moved`;
+        fs.renameSync(plainKey, movedAside);
+        // 删除原连接，只留 lib-only-conn，确认改绑后引用方变化、原密钥释放可删
+        await vp.evaluate(() => window.rusTerm.deleteConnection("vault-test-plain"));
+        await vp.evaluate(() => window.rusTerm.importKeyFile && null);
+        const keysStillUsedByLib = await vp.evaluate(() => window.rusTerm.listKeys());
+        const plainMeta = keysStillUsedByLib.find((k) => k.usedBy.includes("lib-only-conn"));
+        assert(Boolean(plainMeta), "密钥使用方应反映新引用连接 lib-only-conn");
+
+        await vp.click('.tool-nav-btn[data-panel="snippets"]');
+        await vp.click('.tool-nav-btn[data-panel="vault"]');
+        await vp.waitForTimeout(400);
+        await pageFillAndSelectVaultKey(vp, {
+          name: "lib-ui-session",
+          host: "127.0.0.1",
+          port: info2.port,
+          user: "test",
+          keyId: keysAfterAuto[0].id,
+          save: false,
+        });
+        await vp.locator(".pane-leaf .xterm-screen:visible").last().click();
+        await vp.keyboard.type("echo LIB_ONLY_LOGIN_OK", { delay: 5 });
+        await vp.keyboard.press("Enter");
+        await waitTerminalContains(vp, "LIB_ONLY_LOGIN_OK", 20_000);
+        pageRef = vp;
+        log("源私钥文件移走后，凭据库内联 PEM 仍可正常登录测试 SSH");
+
+        // E. 加密私钥 + 口令弹窗「记住口令」→ 保存后重连不再弹窗
+        await pageFillAndSelectVaultKey(vp, {
+          name: "enc-lib-conn",
+          host: "127.0.0.1",
+          port: info2.port,
+          user: "test",
+          keyId: impEnc.key.id,
+          save: true,
+        });
+        await vp.waitForSelector("#pass-dialog[open]", { timeout: 15_000 });
+        assert((await vp.textContent("#pass-prompt")).includes("内联") === false, "口令提示应展示连接名而非笼统内联私钥");
+        await vp.fill("#pass-input", encPass);
+        await vp.click("#pass-ok");
+        await vp.locator(".pane-leaf .xterm-screen:visible").last().click();
+        await vp.keyboard.type("echo ENC_KEY_LOGIN_OK", { delay: 5 });
+        await vp.keyboard.press("Enter");
+        await waitTerminalContains(vp, "ENC_KEY_LOGIN_OK", 20_000);
+        await vp.waitForTimeout(600);
+        const profilesWithPp = await vp.evaluate(() => window.rusTerm.listConnections());
+        const encSaved = profilesWithPp.find((p) => p.name === "enc-lib-conn");
+        assert(encSaved && encSaved.hasPassphrase && encSaved.privateKeyId === impEnc.key.id, "口令弹窗勾选记住后应加密保存到该连接");
+        log("加密私钥口令弹窗记住并持久化验证通过");
+
+        // F. 关闭并重开客户端：库内私钥仍存在，加密私钥免输入口令直接连上
+        await electronApp.close();
+        electronApp = null;
+        const l2 = await launchApp(vaultUd, vaultHome);
+        electronApp = l2.electronApp;
+        const vp2 = l2.page;
+        await vp2.waitForFunction(() => Boolean(window.rusTerm));
+        const reopenedKeys = await vp2.evaluate(() => window.rusTerm.listKeys());
+        assert(reopenedKeys.length === 2, `重启后密钥库应有 2 把密钥，实际 ${reopenedKeys.length}`);
+        const restartedProfiles = await vp2.evaluate(() => window.rusTerm.listConnections());
+        const encSavedAfter = restartedProfiles.find((p) => p.name === "enc-lib-conn");
+        assert(encSavedAfter && encSavedAfter.hasPassphrase, "重启后已保存口令仍在");
+
+        // G. 凭据更新密码 / 清除密码 / 清除口令后重连重新询问
+        await vp2.evaluate((id) => window.rusTerm.updateVaultSecret(id, "brand-new-login-pw"), encSavedAfter.id);
+        let updated = (await vp2.evaluate(() => window.rusTerm.listConnections())).find((p) => p.name === "enc-lib-conn");
+        assert(updated.hasSecret, "updateVaultSecret 后 hasSecret=true");
+        await vp2.click('.tool-nav-btn[data-panel="vault"]');
+        await vp2.waitForTimeout(400);
+        const cardTxt = await vp2.locator(`.vault-card[data-profile-id="${encSavedAfter.id}"]`).innerText();
+        assert(cardTxt.includes("已保存密码") && cardTxt.includes("已保存私钥口令"), `凭据面板状态文案异常: ${cardTxt}`);
+
+        // 清除私钥口令后用已保存连接重连，应再次弹出私钥口令框
+        await vp2.evaluate((id) => window.rusTerm.clearVaultPassphrase(id), encSavedAfter.id);
+        await vp2.fill("#sidebar-filter", "enc-lib-conn");
+        await vp2.waitForTimeout(300);
+        const expBtns = vp2.locator(".conn-group-head[aria-expanded='false']");
+        while ((await expBtns.count()) > 0) { await expBtns.first().click(); await vp2.waitForTimeout(80); }
+        await vp2.locator(".conn-item", { hasText: "enc-lib-conn" }).first().dblclick();
+        await vp2.waitForSelector("#pass-dialog[open]", { timeout: 15_000 });
+        log("清除私钥口令后下次连接重新询问，与凭据面板状态一致");
+        await vp2.click("#pass-cancel");
+
+        await electronApp.close();
+        electronApp = null;
+        try { fs.rmSync(vaultUd, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }); } catch {}
+        try { fs.rmSync(keySandbox, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }); } catch {}
+      } finally {
+        try { sshdProc.kill("SIGKILL"); } catch {}
+      }
+    }
+
+
+
+    // 14 密钥生成与公钥部署、共享凭据、口令加密备份换机恢复
+    if (!process.env.RUS_TERM_TEST_HOST) {
+      if (electronApp) await electronApp.close().catch(() => {});
+      electronApp = null;
+      const genSandbox = fs.mkdtempSync(path.join(os.tmpdir(), "rterm-keygen-e2e-"));
+      const genHome = path.join(genSandbox, "sshd-home");
+      fs.mkdirSync(genHome, { recursive: true });
+      const genSshd = spawn(
+        path.join(repoRoot, "dist", "rus-term-test-sshd.exe"),
+        ["--port", "0", "--root", path.join(genSandbox, "sftp-root"), "--password", "SharedPw-E2E-2026"],
+        { env: { ...process.env, HOME: genHome, USERPROFILE: genHome }, stdio: ["ignore", "pipe", "pipe"] },
+      );
+      const genInfo = await new Promise((resolve, reject) => {
+        let buf = "";
+        const timer = setTimeout(() => reject(new Error("gen sshd 启动超时")), 15_000);
+        genSshd.stdout.on("data", (chunk) => {
+          buf += chunk.toString("utf8");
+          for (const line of buf.split(/\r?\n/)) {
+            if (!line.trim().startsWith("{")) continue;
+            const obj = JSON.parse(line);
+            if (obj.event === "listening") { clearTimeout(timer); resolve(obj); return; }
+          }
+        });
+      });
+
+      const udA = fs.mkdtempSync(path.join(os.tmpdir(), "rterm-keygen-udA-"));
+      const udB = fs.mkdtempSync(path.join(os.tmpdir(), "rterm-keygen-udB-"));
+      const udBad = fs.mkdtempSync(path.join(os.tmpdir(), "rterm-keygen-udBad-"));
+      const homeA = path.join(udA, "home"); fs.mkdirSync(homeA, { recursive: true });
+      const homeB = path.join(udB, "home"); fs.mkdirSync(homeB, { recursive: true });
+      const homeBad = path.join(udBad, "home"); fs.mkdirSync(homeBad, { recursive: true });
+      const saveDir = path.join(genSandbox, "exports");
+      fs.mkdirSync(saveDir, { recursive: true });
+
+      try {
+        const a1 = await launchApp(udA, homeA, { RUS_TERM_E2E_SAVE_DIR: saveDir });
+        electronApp = a1.electronApp;
+        const pa = a1.page;
+        await pa.waitForFunction(() => Boolean(window.rusTerm));
+
+        // 14a. 应用内生成 ed25519 与 RSA，私钥只落密文，.tmp 无残留
+        const edGen = await pa.evaluate(() => window.rusTerm.generateKey({ type: "ed25519", name: "gen-ed25519-e2e", passphrase: null }));
+        assert(edGen.ok && edGen.key, "ed25519 生成入库应成功: " + JSON.stringify(edGen));
+        const rsaGen = await pa.evaluate(() => window.rusTerm.generateKey({ type: "rsa", name: "gen-rsa-e2e", passphrase: "RsaTestPass-9" }));
+        assert(rsaGen.ok && rsaGen.key, "RSA3072 带口令生成入库应成功: " + JSON.stringify(rsaGen));
+        assert(rsaGen.key.fingerprint.startsWith("SHA256:"), "带口令生成 RSA 入库后仍应有精确指纹");
+
+        const genKeysDir = path.join(udA, "keys");
+        for (const f of fs.readdirSync(genKeysDir)) {
+          if (f.endsWith(".bin") || f === "index.json") {
+            assert(!fs.readFileSync(path.join(genKeysDir, f), "utf8").includes("PRIVATE KEY-----"), "生成后落盘不得有明文 PEM: " + f);
+          }
+        }
+        const tmpDir = path.join(genKeysDir, ".tmp");
+        assert(!fs.existsSync(tmpDir) || fs.readdirSync(tmpDir).length === 0, "keys/.tmp 不得残留临时私钥");
+        const pubRes = await pa.evaluate((id) => window.rusTerm.getPublicKey(id), edGen.key.id);
+        assert(pubRes.ok && pubRes.publicKey.startsWith("ssh-ed25519 ") && !pubRes.publicKey.includes("PRIVATE KEY"), "keys:public 只返回公钥行");
+        log("应用内生成 ed25519 / RSA 直接加密入库、.tmp 清理、复制公钥验证通过");
+
+        // 14b. 共享凭据：两条连接引用同一 secretId，删除保护 + 密码生成器
+        const sharedSaved = await pa.evaluate(() => window.rusTerm.saveSharedCredential({ name: "共享密码-e2e", kind: "password", secret: "SharedPw-E2E-2026" }));
+        assert(sharedSaved.ok && sharedSaved.id, "新建共享凭据成功");
+        const mkProf = (id, name) => ({ id, name, host: "127.0.0.1", port: genInfo.port, username: "test", authKind: "password", secretId: sharedSaved.id });
+        await pa.evaluate((p) => window.rusTerm.saveConnection(p, null), mkProf("shared-conn-a", "conn-shared-a"));
+        await pa.evaluate((p) => window.rusTerm.saveConnection(p, null), mkProf("shared-conn-b", "conn-shared-b"));
+        const vaultListA = await pa.evaluate(() => window.rusTerm.listConnections());
+        assert(vaultListA.filter((p) => p.secretId === sharedSaved.id && p.hasSecret).length === 2, "两条连接绑定同一 secretId 后 vault:list 都显示已保存密码");
+        const connFileTxt = fs.readFileSync(path.join(udA, "connections.json"), "utf8");
+        assert(!connFileTxt.includes("secretEnc"), "使用共享凭据的连接不再单独落 secretEnc");
+
+        const blockedCredDel = await pa.evaluate((id) => window.rusTerm.deleteSharedCredential(id), sharedSaved.id);
+        assert(!blockedCredDel.ok && (blockedCredDel.error || "").includes("conn-shared-a"), "被引用共享凭据删除应拒绝并列出连接名");
+        const pw1 = await pa.evaluate(() => window.rusTerm.generatePassword());
+        const pw2 = await pa.evaluate(() => window.rusTerm.generatePassword());
+        assert(pw1.length === 20 && pw1 !== pw2 && !/[0O1lI]/.test(pw1), "密码生成器默认 20 位、去易混字符、随机不重复");
+        log("共享凭据绑定、删除引用保护、密码生成器验证通过");
+
+        // 14c. 部署公钥到测试 sshd：写入其沙盒 HOME/.ssh/authorized_keys，并能用新密钥登录
+        const deployRes = await pa.evaluate((args) => window.rusTerm.deployPublicKey(args.kid, args.pid), { kid: edGen.key.id, pid: "shared-conn-a" });
+        assert(deployRes.ok, "部署公钥到测试 sshd 应成功: " + JSON.stringify(deployRes));
+        const akPath = path.join(genHome, ".ssh", "authorized_keys");
+        assert(fs.existsSync(akPath) && fs.readFileSync(akPath, "utf8").includes(pubRes.publicKey.trim()), "测试 sshd 的 authorized_keys 应包含部署的公钥");
+
+        const keyLoginConn = await pa.evaluate((args) => window.rusTerm.saveConnection({
+          id: "deployed-key-login", name: "deployed-key-login", host: "127.0.0.1", port: args.port, username: "test", authKind: "key", privateKeyId: args.kid,
+        }, null), { port: genInfo.port, kid: edGen.key.id });
+        assert(keyLoginConn.ok, "保存用部署密钥登录的连接");
+        const openedByNewKey = await pa.evaluate(() => window.rusTerm.openConnection({ profileId: "deployed-key-login" }));
+        assert(Boolean(openedByNewKey.connectionId), "部署后用新密钥成功登录测试 sshd");
+        await pa.evaluate((cid) => window.rusTerm.closeConnection(cid), openedByNewKey.connectionId);
+
+        // 解除 conn-shared-a 的密码引用（凭据仍在库中，conn-b 不受影响）
+        await pa.evaluate(() => window.rusTerm.clearVaultSecret("shared-conn-a"));
+        const afterClear = await pa.evaluate(() => window.rusTerm.listConnections());
+        assert(!afterClear.find((p) => p.id === "shared-conn-a").hasSecret, "清除密码只解除本连接引用");
+        assert(afterClear.find((p) => p.id === "shared-conn-b").hasSecret, "共享凭据仍保留供其它连接使用");
+        await pa.evaluate(({ pid, cid }) => window.rusTerm.bindCredential(pid, "password", cid), { pid: "shared-conn-a", cid: sharedSaved.id });
+        log("公钥部署写入测试机 authorized_keys 并用新密钥登录成功");
+
+        // 14d. 口令加密备份导出 -> 错误口令拒绝 -> 正确口令换机恢复
+        await pa.evaluate((pid) => window.rusTerm.savePassphrase(pid, "SharedPass-E2E"), "deployed-key-login");
+        await electronApp.close();
+        electronApp = null;
+        const a2 = await launchApp(udA, homeA, { RUS_TERM_E2E_SAVE_DIR: saveDir });
+        electronApp = a2.electronApp;
+        const pa2 = a2.page;
+        await pa2.waitForFunction(() => Boolean(window.rusTerm));
+        const exp2 = await pa2.evaluate(() => window.rusTerm.exportVaultBackup("BackupPw-2026-Strong"));
+        assert(exp2.ok && fs.existsSync(exp2.filePath), "导出加密备份包成功: " + JSON.stringify(exp2));
+        const backupRaw = fs.readFileSync(exp2.filePath, "utf8");
+        assert(!backupRaw.includes("PRIVATE KEY") && !backupRaw.includes("SharedPw-E2E-2026") && !backupRaw.includes("SharedPass-E2E"), "备份包不得含明文私钥或明文口令");
+        await electronApp.close();
+        electronApp = null;
+
+        // 错误口令导入：整包拒绝，udBad 不得写入任何私钥或共享凭据
+        const badImp = await launchApp(udBad, homeBad, { RUS_TERM_E2E_BACKUP_FILE: exp2.filePath });
+        const bpBad = badImp.page;
+        await bpBad.waitForFunction(() => Boolean(window.rusTerm));
+        const badRes = await bpBad.evaluate(() => window.rusTerm.importVaultBackup("WrongPass!000"));
+        assert(!badRes.ok && /口令不正确/.test(badRes.error || ""), "错误口令导入必须失败: " + JSON.stringify(badRes));
+        const badKeyBlobs = fs.existsSync(path.join(udBad, "keys")) ? fs.readdirSync(path.join(udBad, "keys")).filter((f) => f.endsWith(".bin")) : [];
+        assert(badKeyBlobs.length === 0, "错误口令失败后不得写入半截密钥数据");
+        assert(!fs.existsSync(path.join(udBad, "credentials.json")), "错误口令失败后不得写入共享凭据");
+        await badImp.electronApp.close();
+
+        // 正确口令导入全新 userData：恢复密钥指纹与共享凭据绑定
+        const okImp = await launchApp(udB, homeB, { RUS_TERM_E2E_BACKUP_FILE: exp2.filePath });
+        electronApp = okImp.electronApp;
+        const bpB = okImp.page;
+        await bpB.waitForFunction(() => Boolean(window.rusTerm));
+        const okRes = await bpB.evaluate(() => window.rusTerm.importVaultBackup("BackupPw-2026-Strong"));
+        assert(okRes.ok && okRes.summary.profilesAdded >= 3, "正确口令导入全新 userData 成功: " + JSON.stringify(okRes));
+        const keysB = await bpB.evaluate(() => window.rusTerm.listKeys());
+        const edBack = keysB.find((k) => k.fingerprint === edGen.key.fingerprint);
+        assert(Boolean(edBack), "换机导入后密钥指纹恢复");
+        const profB = await bpB.evaluate(() => window.rusTerm.listConnections());
+        const saB = profB.find((p) => p.id === "shared-conn-a");
+        const sbB = profB.find((p) => p.id === "shared-conn-b");
+        assert(saB && sbB && saB.hasSecret && sbB.hasSecret, "导入后两条连接共享凭据密码恢复可用");
+        const dkB = profB.find((p) => p.id === "deployed-key-login");
+        assert(dkB && dkB.privateKeyId === edBack.id && dkB.hasPassphrase, "导入后连接的 privateKeyId / passphraseId 引用映射正确");
+        const credsB = await bpB.evaluate(() => window.rusTerm.listSharedCredentials());
+        assert(credsB.some((c) => c.kind === "passphrase") && credsB.some((c) => c.kind === "password"), "凭据列表只返回元信息，包含两种类型");
+        await electronApp.close();
+        electronApp = null;
+        log("加密备份导出、错误口令零写入拒绝、换机恢复密钥与共享凭据引用全部验证通过");
+
+        for (const d of [udA, udB, udBad]) {
+          try { fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }); } catch {}
+        }
+      } finally {
+        try { genSshd.kill("SIGKILL"); } catch {}
+        try { fs.rmSync(genSandbox, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }); } catch {}
       }
     }
 

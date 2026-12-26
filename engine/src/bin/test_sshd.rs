@@ -53,6 +53,62 @@ struct MockTmuxState {
     fail_mouse: bool,
 }
 
+
+fn decode_base64_simple(input: &str) -> Option<Vec<u8>> {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::new();
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for &b in input.as_bytes() {
+        if b == b'=' { break; }
+        let val = TABLE.iter().position(|&x| x == b)? as u32;
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/** 仅识别 RusTerm 固定部署脚本：把公钥追加到本测试进程临时 HOME/.ssh/authorized_keys */
+fn try_exec_deploy_script(cmd: &str) -> Option<(String, i32)> {
+    if !cmd.contains("RUS_TERM_DEPLOY_OK") || !cmd.contains("authorized_keys") {
+        return None;
+    }
+    let marker = "| base64 -d";
+    let pos = cmd.find(marker)?;
+    let before = &cmd[..pos];
+    let q2 = before.rfind('\'')?;
+    let rest = &before[..q2];
+    let q1 = rest.rfind('\'')?;
+    let b64 = &rest[q1 + 1..];
+    let decoded = String::from_utf8(decode_base64_simple(b64)?).ok()?;
+    let line = decoded.trim().to_string();
+    if !(line.starts_with("ssh-ed25519 ") || line.starts_with("ssh-rsa ")) {
+        return Some(("invalid pubkey\n".into(), 1));
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
+    let ssh_dir = std::path::Path::new(&home).join(".ssh");
+    if std::fs::create_dir_all(&ssh_dir).is_err() {
+        return Some(("mkdir failed\n".into(), 1));
+    }
+    let ak = ssh_dir.join("authorized_keys");
+    let existing = std::fs::read_to_string(&ak).unwrap_or_default();
+    if !existing.lines().any(|l| l.trim() == line) {
+        let next = if existing.is_empty() || existing.ends_with('\n') {
+            format!("{existing}{line}\n")
+        } else {
+            format!("{existing}\n{line}\n")
+        };
+        if std::fs::write(&ak, next).is_err() {
+            return Some(("write failed\n".into(), 1));
+        }
+    }
+    Some((format!("{line}\nRUS_TERM_DEPLOY_OK\n"), 0))
+}
+
 impl MockTmuxState {
     fn parse_session_arg(rest: &str, flag: &str) -> Option<String> {
         let toks: Vec<&str> = rest.split_whitespace().collect();
@@ -366,6 +422,9 @@ fn run_shell_command(
     if cmd.is_empty() {
         return (String::new(), 0, None, false);
     }
+    if let Some((out, code)) = try_exec_deploy_script(cmd) {
+        return (out, code, None, false);
+    }
     if cmd == "command -v tmux" || cmd.starts_with("tmux ") {
         if let Some(t) = tmux {
             let mut state = t.blocking_lock();
@@ -440,10 +499,17 @@ impl russh::server::Handler for TestSession {
             let ab = allowed.split_whitespace().nth(1).unwrap_or(allowed.as_str());
             !ab.is_empty() && ab == body
         }) {
-            Ok(Auth::Accept)
-        } else {
-            Ok(Auth::reject())
+            return Ok(Auth::Accept);
         }
+        let home = std::env::var("HOME").unwrap_or_default();
+        if !home.is_empty() {
+            if let Ok(ak) = std::fs::read_to_string(std::path::Path::new(&home).join(".ssh").join("authorized_keys")) {
+                if ak.lines().filter_map(|l| l.split_whitespace().nth(1)).any(|b| b == body) {
+                    return Ok(Auth::Accept);
+                }
+            }
+        }
+        Ok(Auth::reject())
     }
 
     async fn auth_password(&mut self, _user: &str, password: &str) -> Result<Auth, Self::Error> {

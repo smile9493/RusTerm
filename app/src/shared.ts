@@ -21,7 +21,13 @@ export type ConnectionProfile = {
   port?: number;
   username?: string;
   authKind: AuthKind;
+  /** 私钥库条目 UUID（密钥正文加密存于 userData/keys/<id>.bin） */
+  privateKeyId?: string;
   privateKeyPath?: string;
+  /** 共享凭据 ID（userData/credentials.json），优先于按连接保存的 secretEnc */
+  secretId?: string;
+  /** 共享私钥口令凭据 ID */
+  passphraseId?: string;
   proxyJump?: string;
   /** 连接建立时自动启动的隧道 */
   tunnels?: TunnelSpec[];
@@ -55,6 +61,25 @@ export function sanitizeTmuxMode(raw: unknown): "off" | "auto" | "create" {
 export type StoredProfileSummary = ConnectionProfile & {
   hasSecret?: boolean;
   hasPassphrase?: boolean;
+  keyMissing?: boolean;
+};
+
+export type SharedCredentialSummary = {
+  id: string;
+  name: string;
+  kind: "password" | "passphrase";
+  usedBy: string[];
+};
+
+export type KeyEntrySummary = {
+  id: string;
+  name: string;
+  algorithm: string;
+  fingerprint: string;
+  encrypted: boolean;
+  sourceFileName: string;
+  importedAt: string;
+  usedBy: string[];
 };
 
 export type ThemeMode = "system" | "light" | "dark";
@@ -183,9 +208,14 @@ export function sanitizeProfile(raw: unknown): ConnectionProfile | null {
     profile.port = item.port;
   }
   if (typeof item.username === "string" && item.username.trim()) profile.username = item.username.trim();
+  if (typeof item.privateKeyId === "string" && item.privateKeyId.trim()) {
+    profile.privateKeyId = item.privateKeyId.trim();
+  }
   if (typeof item.privateKeyPath === "string" && item.privateKeyPath.trim()) {
     profile.privateKeyPath = item.privateKeyPath.trim();
   }
+  if (typeof item.secretId === "string" && item.secretId.trim()) profile.secretId = item.secretId.trim();
+  if (typeof item.passphraseId === "string" && item.passphraseId.trim()) profile.passphraseId = item.passphraseId.trim();
   if (typeof item.proxyJump === "string" && item.proxyJump.trim()) profile.proxyJump = item.proxyJump.trim();
   if (typeof item.group === "string" && item.group.trim()) profile.group = item.group.trim();
   if (typeof item.startupCommand === "string" && item.startupCommand.trim()) {
@@ -362,6 +392,24 @@ export type BridgeApi = {
   ) => Promise<{ ok: boolean; id?: string; error?: string; storedSecret?: boolean }>;
   deleteConnection: (key: string) => Promise<{ ok: boolean }>;
   savePassphrase: (key: string, passphrase: string | null) => Promise<{ ok: boolean }>;
+  updateVaultSecret: (key: string, secret: string) => Promise<{ ok: boolean; error?: string }>;
+  clearVaultSecret: (key: string) => Promise<{ ok: boolean }>;
+  clearVaultPassphrase: (key: string) => Promise<{ ok: boolean }>;
+  listKeys: () => Promise<KeyEntrySummary[]>;
+  syncKnownKeys: () => Promise<KeyEntrySummary[]>;
+  importKeyFile: (filePath?: string, name?: string, passphrase?: string | null) => Promise<{ ok: boolean; key?: KeyEntrySummary; error?: string; duplicate?: boolean }>;
+  renameKey: (id: string, name: string) => Promise<{ ok: boolean; error?: string }>;
+  deleteKey: (id: string) => Promise<{ ok: boolean; error?: string; usedBy?: string[] }>;
+  generateKey: (opts: { type: "ed25519" | "rsa"; bits?: number; name: string; passphrase?: string | null }) => Promise<{ ok: boolean; key?: KeyEntrySummary; error?: string }>;
+  getPublicKey: (id: string) => Promise<{ ok: boolean; publicKey?: string; error?: string }>;
+  deployPublicKey: (keyId: string, profileId: string) => Promise<{ ok: boolean; message?: string; error?: string }>;
+  listSharedCredentials: () => Promise<SharedCredentialSummary[]>;
+  saveSharedCredential: (input: { id?: string; name: string; kind: "password" | "passphrase"; secret?: string }) => Promise<{ ok: boolean; id?: string; error?: string }>;
+  deleteSharedCredential: (id: string) => Promise<{ ok: boolean; error?: string; usedBy?: string[] }>;
+  bindCredential: (profileId: string, kind: "password" | "passphrase", credId: string | null) => Promise<{ ok: boolean }>;
+  generatePassword: (length?: number) => Promise<string>;
+  exportVaultBackup: (password: string) => Promise<{ ok: boolean; filePath?: string; error?: string }>;
+  importVaultBackup: (args: { filePath?: string; password: string } | string) => Promise<{ ok: boolean; summary?: { keysAdded: number; credsAdded: number; profilesAdded: number }; error?: string }>;
   getSettings: () => Promise<AppSettings>;
   saveSettings: (settings: AppSettings) => Promise<AppSettings>;
   listSnippets: () => Promise<Snippet[]>;

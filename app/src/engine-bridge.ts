@@ -1,4 +1,5 @@
 import { MessageChannelMain, app, ipcMain, safeStorage } from "electron";
+import { getPublicKeyLine, isValidOpenSshPublicKeyLine } from "./key-store";
 import type { BrowserWindow, IpcMainInvokeEvent } from "electron";
 import { randomUUID } from "node:crypto";
 import {
@@ -19,6 +20,8 @@ export type VaultAccess = {
   list: () => StoredProfile[];
   find: (key: string) => StoredProfile | undefined;
   decrypt: (b64: string | undefined) => string | null;
+  getPrivateKey: (keyId: string) => string | null;
+  getSharedCredential: (id: string) => string | null;
 };
 
 type PendingRpc = { resolve: (v: unknown) => void; reject: (e: Error) => void };
@@ -56,6 +59,7 @@ export class EngineBridge {
   private dedicatedTunnels = new Map<string, string>();
   /** 引擎重启自愈用：主进程内按 healKey 保留本运行期的连接凭据（明文只在内存，不进渲染进程缓存） */
   private healCredentials = new Map<string, { profile: ConnectionProfile; secret: string; passphrase: string }>();
+  private activeInlineKeyLabel: string | null = null;
   private state: EngineStateInfo = { running: false, port: null };
 
   constructor(
@@ -192,7 +196,11 @@ export class EngineBridge {
       } else if (evt.event === "auth.kbdinteractive") {
         this.sendToRenderer("engine:auth-kbd", evt.data as unknown as KbdPrompt);
       } else if (evt.event === "auth.passphrase") {
-        this.sendToRenderer("engine:auth-passphrase", evt.data as unknown as PassphrasePrompt);
+        const data = { ...(evt.data as Record<string, unknown>) } as unknown as PassphrasePrompt & { prompt?: string };
+        if (this.activeInlineKeyLabel && typeof data.prompt === "string" && data.prompt.includes("内联私钥")) {
+          data.prompt = data.prompt.replace("内联私钥", this.activeInlineKeyLabel);
+        }
+        this.sendToRenderer("engine:auth-passphrase", data);
       } else if (evt.event === "session.exit") {
         const sid = String(evt.data.id);
         this.sessionLogSink?.(sid, null);
@@ -295,12 +303,21 @@ export class EngineBridge {
     switch (profile.authKind) {
       case "password":
         return { type: "password", password: secret };
-      case "key":
+      case "key": {
+        // 密钥库模式：只在主进程解密 PEM，以 inline privateKey 发给引擎，不暴露路径或明文给渲染进程
+        if (profile.privateKeyId) {
+          const pem = this.vault.getPrivateKey(profile.privateKeyId);
+          if (pem) {
+            this.activeInlineKeyLabel = `${profile.name || profile.host} 的私钥`;
+            return { type: "key", privateKey: pem, ...(passphrase ? { passphrase } : {}) };
+          }
+        }
         return {
           type: "key",
           ...(profile.privateKeyPath ? { privateKeyPath: profile.privateKeyPath } : {}),
           ...(passphrase ? { passphrase } : {}),
         };
+      }
       case "agent":
         return { type: "agent" };
       case "keyboard-interactive":
@@ -320,10 +337,19 @@ export class EngineBridge {
       if (!stored) throw new Error(`未找到已保存连接: ${input.profileId}`);
       const { secretEnc, passphraseEnc, ...clean } = stored;
       profile = clean;
-      secret = this.vault.decrypt(secretEnc) ?? "";
-      passphrase = this.vault.decrypt(passphraseEnc) ?? "";
+      secret = (stored.secretId ? this.vault.getSharedCredential(stored.secretId) : null)
+        ?? this.vault.decrypt(secretEnc)
+        ?? (input.secret ?? "");
+      passphrase = (stored.passphraseId ? this.vault.getSharedCredential(stored.passphraseId) : null)
+        ?? this.vault.decrypt(passphraseEnc)
+        ?? (input.passphrase ?? "");
+      // 若 profile 携带本次表单传入的新密码/口令，优先采用
+      if (input.secret) secret = input.secret;
+      if (input.passphrase) passphrase = input.passphrase;
     } else if (input.profile) {
       profile = input.profile;
+      if (profile.secretId) secret = secret || this.vault.getSharedCredential(profile.secretId) || "";
+      if (profile.passphraseId) passphrase = passphrase || this.vault.getSharedCredential(profile.passphraseId) || "";
     } else {
       throw new Error("openConnection 需要 profileId 或 profile");
     }
@@ -528,6 +554,48 @@ export class EngineBridge {
     ipcMain.handle("session:exec", (_e, args: { id: string; command: string }) =>
       this.request("session.exec", { id: args.id, command: args.command, timeoutSecs: 20 }),
     );
+
+    ipcMain.handle("keys:deploy", async (_e, args: { keyId: string; profileId: string }) => {
+      try {
+        const pubRes = getPublicKeyLine(args.keyId);
+        if (!pubRes.ok || !pubRes.publicKey) {
+          return { ok: false, error: pubRes.error || "无法读取该密钥公钥（加密私钥需先在凭据中保存口令）" };
+        }
+        const pubLine = pubRes.publicKey.trim();
+        if (!isValidOpenSshPublicKeyLine(pubLine)) {
+          return { ok: false, error: "公钥格式校验失败" };
+        }
+        // 1) 用已保存凭据打开临时 Connection（独立于标签页，用完即关）
+        const opened = await this.openConnection({ profileId: args.profileId, healKey: `deploy:${args.keyId}:${Date.now()}` });
+        try {
+          // 2) 固定脚本：umask 077 建 ~/.ssh，按 base64 去重追加公钥，收紧权限
+          const b64 = Buffer.from(pubLine, "utf8").toString("base64");
+          const cmd = [
+            "set -e",
+            "umask 077",
+            "mkdir -p \"$HOME/.ssh\"",
+            `PUB=$(printf '%s' '${b64}' | base64 -d)`,
+            "touch \"$HOME/.ssh/authorized_keys\"",
+            "chmod 600 \"$HOME/.ssh/authorized_keys\"",
+            "grep -qxF \"$PUB\" \"$HOME/.ssh/authorized_keys\" 2>/dev/null || printf '%s\\n' \"$PUB\" >> \"$HOME/.ssh/authorized_keys\"",
+            "echo RUS_TERM_DEPLOY_OK",
+          ].join("; ");
+          const res = await this.request<{ stdout?: string; stderr?: string; code?: number }>("session.exec", {
+            id: opened.connectionId,
+            command: cmd,
+            timeoutSecs: 25,
+          });
+          if (res.code === 0 || String(res.stdout || "").includes("RUS_TERM_DEPLOY_OK")) {
+            return { ok: true, message: "公钥已写入目标 ~/.ssh/authorized_keys" };
+          }
+          return { ok: false, error: (res.stderr || res.stdout || `退出码 ${res.code}`).toString().slice(0, 300) };
+        } finally {
+          await this.closeConnection(opened.connectionId).catch(() => undefined);
+        }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    });
 
     void safeStorage; // vault 加解密由 main.ts 持有，这里仅类型层保持
   }
