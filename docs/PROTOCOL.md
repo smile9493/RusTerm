@@ -364,3 +364,11 @@ Phase 7 同样**未新增、未修改**任何引擎 JSON-RPC 方法、事件或�
 
 - `PROTOCOL_VERSION = 1`（`engine.ping` 返回 `protocol: 1`）。
 - 不兼容变更时递增并更新本文档。
+
+## Phase 8（0.6.0）协议说明：仅新增向后兼容方法，PROTOCOL_VERSION 仍为 1
+
+| 方法 | 参数 | 结果 |
+|---|---|---|
+| `sftp.transfer` | `{id, sftpId, remotePath, dstConnectionId, dstRemotePath, overwrite?}` | `{id, total}`（异步服务器到服务器流式对拷，128 KiB 分块、边传边算 SHA256，不落本地磁盘；进度与完成复用 `sftp.progress` / `sftp.done`，done 额外携带 `sha256` 与 `direction: "transfer"`，支持 `sftp.cancel`） |
+
+- 广播输入、Batch Exec / Batch Push、Follow CWD（OSC 7）、OSC 52 写剪贴板、关键字正则高亮、生产命令护栏、工作区模板与 PIN 模糊锁屏全部在 Electron 主进程 / 渲染进程内编排，复用现有 `session.exec`、`sftp.upload`、`stats.now` 与二进制 `0x01` 帧，引擎 `PROTOCOL_VERSION` 保持 `1` 不变。

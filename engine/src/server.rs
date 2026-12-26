@@ -609,6 +609,23 @@ async fn dispatch(state: &Arc<ConnectionState>, text: &str) {
             }
         }
 
+        "sftp.transfer" => {
+            let params: sftp::SftpTransferParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => {
+                    state.send(protocol::error_response(req.id, protocol::INVALID_PARAMS, &format!("invalid sftp.transfer params: {err}")));
+                    return;
+                }
+            };
+            let st = state.clone();
+            tokio::spawn(async move {
+                match sftp::transfer(params, st.sftps.clone(), &st.connections, st.out_tx.clone()).await {
+                    Ok(r) => st.send(protocol::ok_response(req.id, r)),
+                    Err(e) => st.send(protocol::error_response(req.id, protocol::SESSION_ERROR, &e)),
+                }
+            });
+        }
+
         "sftp.cancel" => {
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]

@@ -5,6 +5,8 @@ import { WebglAddon } from "@xterm/addon-webgl";
 import "@xterm/xterm/css/xterm.css";
 import type { BridgeApi, AppSettings, ConnectionProfile } from "./shared";
 import { termPalette, resolveThemeMode } from "./theme";
+import { KeywordHighlighter, compileGuardPatterns, matchGuardPattern } from "./term-tools";
+import { confirmDialog } from "./ui-dialog";
 
 export type SessionState = "connecting" | "open" | "closed";
 
@@ -22,6 +24,12 @@ export class SessionView {
   private searchCount!: HTMLSpanElement;
   private settings: AppSettings;
   private webgl: WebglAddon | null = null;
+  private highlighter: KeywordHighlighter | null = null;
+  private inputLineBuf = "";
+  private guardPending = false;
+  /** 广播开启且本窗格属于广播目标组时回调（参数为本窗格与原始输入），由外层负责分发到其它目标 */
+  onBroadcastInput: ((sourceView: SessionView, data: string) => void) | null = null;
+  onCwdChange: ((path: string) => void) | null = null;
   private oscTitle = "";
   private logging = false;
   private mask: HTMLDivElement;
@@ -56,7 +64,7 @@ export class SessionView {
       fontFamily: settings.fontFamily,
       theme: termPalette(resolveThemeMode(settings.themeMode), settings.themeName),
       scrollback: Math.min(50000, Math.max(500, settings.scrollback || 5000)),
-      allowProposedApi: false,
+      allowProposedApi: true,
     });
     this.term.loadAddon(this.fit);
     this.search = new SearchAddon();
@@ -116,8 +124,73 @@ export class SessionView {
 
     this.el.hidden = true;
 
+    this.highlighter = new KeywordHighlighter(this.term);
+    this.highlighter.configure(settings.highlightEnabled, settings.highlightRules);
+
+    this.term.parser.registerOscHandler(7, (data) => {
+      // file://host/path
+      const m = data.match(/^file:\/\/[^/]*(\/.*)$/);
+      if (m && this.settings.osc7FollowEnabled) this.onCwdChange?.(decodeURIComponent(m[1]));
+      return true;
+    });
+    this.term.parser.registerOscHandler(52, (data) => {
+      if (this.settings.osc52Enabled === false) return true;
+      const semi = data.indexOf(";");
+      if (semi < 0) return true;
+      const payload = data.slice(semi + 1);
+      if (!payload || payload === "?") return true; // 禁止远端读取本机剪贴板
+      try {
+        const text = new TextDecoder().decode(Uint8Array.from(atob(payload), (c) => c.charCodeAt(0)));
+        void navigator.clipboard.writeText(text).catch(() => undefined);
+      } catch {}
+      return true;
+    });
+
     this.term.onData((data) => {
-      if (this.state === "open") this.sendInput(data);
+      if (this.state !== "open") return;
+      // 生产高危命令拦截（仅 envLevel === "prod"）
+      if (this.profile.envLevel === "prod" && !this.guardPending) {
+        if (data === "\r") {
+          const cmd = this.inputLineBuf.trim();
+          this.inputLineBuf = "";
+          const hit = cmd ? matchGuardPattern(cmd, compileGuardPatterns(this.settings.commandGuardPatterns)) : null;
+          if (hit) {
+            this.guardPending = true;
+            // 先发 Ctrl+U 清空远端行缓冲，避免拦截期间远端行残留导致后续重发粘连
+            this.dispatchRaw("\x15");
+            void confirmDialog("生产环境高危命令确认", `当前为生产（prod）会话，命令命中安全护栏：\n\n${cmd}\n\n确定仍要执行吗？`, "仍要执行")
+              .then((ok) => {
+                this.guardPending = false;
+                if (ok) {
+                  // 重发干净命令再回车（广播开启时亦分发同一份完整输入）
+                  this.dispatchGuarded(cmd);
+                  this.dispatchGuarded("\r");
+                  void this.client.addHistoryCommand(this.profile.id, this.profile.group, cmd).catch(() => undefined);
+                }
+                this.focus();
+              })
+              .catch(() => { this.guardPending = false; });
+            return;
+          }
+          if (cmd) void this.client.addHistoryCommand(this.profile.id, this.profile.group, cmd).catch(() => undefined);
+          this.dispatchGuarded(data);
+          return;
+        }
+        if (data === "\x03" || data === "\x15") { this.inputLineBuf = ""; }
+        else if (data === "\x7f" || data === "\b") { this.inputLineBuf = this.inputLineBuf.slice(0, -1); }
+        else if (/^[\x20-\x7e\u4e00-\u9fa5]+$/.test(data)) { this.inputLineBuf = (this.inputLineBuf + data).slice(-200); }
+      } else if (data === "\r") {
+        const cmd = this.inputLineBuf.trim();
+        this.inputLineBuf = "";
+        if (cmd) void this.client.addHistoryCommand(this.profile.id, this.profile.group, cmd).catch(() => undefined);
+      } else if (data === "\x03" || data === "\x15") {
+        this.inputLineBuf = "";
+      } else if (data === "\x7f" || data === "\b") {
+        this.inputLineBuf = this.inputLineBuf.slice(0, -1);
+      } else if (!data.startsWith("\x1b") && !/[\x00-\x1f]/.test(data)) {
+        this.inputLineBuf = (this.inputLineBuf + data).slice(-200);
+      }
+      this.dispatchGuarded(data);
     });
     this.term.onResize(({ cols, rows }) => {
       if (this.state === "open") void this.client.ptyResize(this.id, cols, rows).catch(() => undefined);
@@ -268,6 +341,7 @@ export class SessionView {
     this.term.options.fontFamily = settings.fontFamily;
     this.term.options.fontSize = settings.fontSize;
     this.term.options.scrollback = Math.min(50000, Math.max(500, settings.scrollback || 5000));
+    this.highlighter?.configure(settings.highlightEnabled, settings.highlightRules);
     this.fitNow();
   }
 
@@ -282,6 +356,28 @@ export class SessionView {
 
   get size(): { cols: number; rows: number } {
     return { cols: this.term.cols, rows: this.term.rows };
+  }
+
+  private dispatchGuarded(data: string): void {
+    if (this.onBroadcastInput) {
+      this.onBroadcastInput(this, data);
+      return;
+    }
+    this.sendInput(data);
+  }
+
+  /** 直接写入本窗格（不触发广播回调，避免循环分发） */
+  dispatchRaw(data: string): void {
+    if (this.state !== "open" || !data) return;
+    this.client.ptyWrite(this.id, data);
+  }
+
+  setBroadcastHighlight(active: boolean): void {
+    this.el.classList.toggle("broadcast-active", active);
+  }
+
+  appendHistoryText(text: string): void {
+    this.sendInput(text);
   }
 
   sendInput(data: string): void {
@@ -421,6 +517,8 @@ export class SessionView {
 
   dispose(): void {
     this.cancelTmuxSetup();
+    this.highlighter?.dispose();
+    this.highlighter = null;
     this.detachBinary?.();
     if (this.logging) {
       this.logging = false;

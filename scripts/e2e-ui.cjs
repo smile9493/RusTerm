@@ -265,6 +265,16 @@ async function pageFillAndSelectVaultKey(page, opts) {
   }, opts.keyId);
   if (opts.save) await page.check("#f-save");
   await page.click('#connect-form button[type="submit"]');
+  // 临时测试 sshd 端口复用时可能弹出主机密钥确认，主动接受避免阻塞后续交互
+  for (let i = 0; i < 6; i++) {
+    await page.waitForTimeout(400);
+    const hk = page.locator("#hostkey-dialog[open]");
+    if (await hk.count()) {
+      await hk.locator("button").filter({ hasText: /接受/ }).first().click().catch(() => {});
+    } else {
+      break;
+    }
+  }
 }
 
 async function main() {
@@ -1290,7 +1300,7 @@ async function main() {
       electronApp = null;
       const genSandbox = fs.mkdtempSync(path.join(os.tmpdir(), "rterm-keygen-e2e-"));
       const genHome = path.join(genSandbox, "sshd-home");
-      fs.mkdirSync(genHome, { recursive: true });
+      fs.mkdirSync(path.join(genHome, ".ssh"), { recursive: true });
       const genSshd = spawn(
         path.join(repoRoot, "dist", "rus-term-test-sshd.exe"),
         ["--port", "0", "--root", path.join(genSandbox, "sftp-root"), "--password", "SharedPw-E2E-2026"],
@@ -1304,10 +1314,12 @@ async function main() {
           for (const line of buf.split(/\r?\n/)) {
             if (!line.trim().startsWith("{")) continue;
             const obj = JSON.parse(line);
-            if (obj.event === "listening") { clearTimeout(timer); resolve(obj); return; }
+            if (obj.event === "listening") { clearTimeout(timer); resolve(obj); }
           }
         });
       });
+      fs.writeFileSync(path.join(genHome, ".ssh", "config"), "Host *\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n");
+      fs.writeFileSync(path.join(genHome, ".ssh", "known_hosts"), execFileSync("ssh-keyscan", ["-T", "5", "-p", String(genInfo.port), "127.0.0.1"], { encoding: "utf8" }));
 
       const udA = fs.mkdtempSync(path.join(os.tmpdir(), "rterm-keygen-udA-"));
       const udB = fs.mkdtempSync(path.join(os.tmpdir(), "rterm-keygen-udB-"));
@@ -1437,6 +1449,234 @@ async function main() {
       } finally {
         try { genSshd.kill("SIGKILL"); } catch {}
         try { fs.rmSync(genSandbox, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }); } catch {}
+      }
+    }
+
+    // 15 Phase 8 验收：广播输入、Batch Exec/Push、Fleet Matrix、SFTP 直编回传、prod 命令护栏、OSC52 与锁屏
+    if (!process.env.RUS_TERM_TEST_HOST) {
+      log("=== 15. Phase 8 验收：多机协同 / Fleet Matrix / SFTP 联动 / 安全护栏 ===");
+      if (electronApp) await electronApp.close().catch(() => {});
+      electronApp = null;
+      const n1 = await startLocalTestSshd();
+      const n2 = await startLocalTestSshd();
+      const p8Ud = fs.mkdtempSync(path.join(os.tmpdir(), "rterm-p8-ud-"));
+      const p8Home = path.join(p8Ud, "home");
+      fs.mkdirSync(path.join(p8Home, ".ssh"), { recursive: true });
+      // 预写入两个本地测试 sshd 的主机公钥指纹，避免 Batch Exec 临时建连 2 号节点时卡在主机密钥确认弹窗
+      for (const n of [n1, n2]) {
+        const scan = execFileSync("ssh-keyscan", ["-T", "5", "-p", String(n.port), "127.0.0.1"], { encoding: "utf8" });
+        fs.appendFileSync(path.join(p8Home, ".ssh", "known_hosts"), scan);
+      }
+      fs.writeFileSync(path.join(p8Home, ".ssh", "config"), "Host *\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n");
+      const p8Save = path.join(p8Ud, "exports");
+      fs.mkdirSync(p8Save, { recursive: true });
+
+      try {
+        const a15 = await launchApp(p8Ud, p8Home, { RUS_TERM_E2E_SAVE_DIR: p8Save });
+        electronApp = a15.electronApp;
+        const pg = a15.page;
+        pg.on("pageerror", (e) => console.log("[p8 pageerror]", String(e)));
+        await pg.waitForFunction(() => Boolean(window.rusTerm) && /引擎就绪/.test(document.getElementById("status-engine")?.textContent || ""));
+
+        // 预置两条保存连接（国家/分组/标签/prod 区分）
+        const mkNode = (id, name, port, countryCode, tags, envLevel) => ({
+          id, name, host: "127.0.0.1", port, username: "test", password: "x", authKind: "password",
+          group: countryCode === "CN" ? "lan-cn" : "cloud-hk", countryCode, tags, ...(envLevel ? { envLevel } : {}),
+        });
+        await pg.evaluate((p) => window.rusTerm.saveConnection(p, "rterm-e2e-pass"), mkNode("p8-n1", "节点1-北京", n1.port, "CN", ["web", "prod"], "prod"));
+        await pg.evaluate((p) => window.rusTerm.saveConnection(p, "rterm-e2e-pass"), mkNode("p8-n2", "节点2-香港", n2.port, "HK", ["edge"], undefined));
+
+        // 15.1 3 窗格广播输入
+        log("15.1 三窗格命令广播…");
+        await pg.evaluate((p) => window.rusTermDebug.openProfileInTab(p.profile, undefined, p.secret), { profile: { name: "节点1-北京", host: "127.0.0.1", port: n1.port, username: "test", authKind: "password", group: "lan-cn", countryCode: "CN", envLevel: "prod" }, secret: "rterm-e2e-pass" });
+        await pg.waitForFunction(() => window.rusTermDebug.tabs().some((t) => t.connectionId), null, { timeout: 15000 });
+        await pg.waitForTimeout(800);
+        // 引擎首次连接需确认主机密钥时点击接受
+        for (let i = 0; i < 3; i++) {
+          const hk = pg.locator("#hostkey-dialog[open]");
+          if (await hk.count()) {
+            await pg.locator("#hk-accept-btn, #hostkey-dialog .primary, #hostkey-dialog button").filter({ hasText: /接受|允许|继续/ }).first().click();
+            await pg.waitForTimeout(600);
+          }
+        }
+        await pg.waitForTimeout(800);
+        await pg.evaluate(() => window.rusTermDebug.splitCurrent("row"));
+        await pg.waitForTimeout(1000);
+        await pg.evaluate(() => window.rusTermDebug.splitCurrent("col"));
+        await pg.waitForTimeout(1500);
+        const leafCount = (await pg.evaluate(() => window.rusTermDebug.tabs())).find(Boolean);
+        assert(leafCount && leafCount.leaves.length === 3, "应形成 3 个分屏窗格，实际 " + JSON.stringify(leafCount));
+
+        await pg.locator('.tool-nav-btn[data-panel="fleet"]').click();
+        await pg.locator("#broadcast-mode").selectOption("tab");
+        await pg.locator("#broadcast-toggle-btn").click();
+        assert((await pg.evaluate(() => window.rusTermDebug.bcastPaneCount())) === 3, "3 个分屏窗格均应有 .broadcast-active 高亮");
+
+        const token = "BCAST_" + Math.random().toString(36).slice(2, 8).toUpperCase();
+        const activeSid = await pg.evaluate(() => window.rusTermDebug.activePane());
+        await pg.evaluate((sid) => {
+          const elx = document.querySelector(`[data-session-view-id="${sid}"] .xterm-helper-textarea`);
+          if (elx) elx.focus();
+        }, activeSid);
+        // 使用桥接/窗格输入模拟用户键盘键入：逐字符发 MessagePort stdin
+        // 用键盘真实输入与回车，触发 onData 广播路径
+        await pg.keyboard.type(`echo ${token}_KB`, { delay: 10 });
+        await pg.keyboard.press("Enter");
+        await pg.waitForTimeout(1500);
+        const texts = await pg.evaluate(() => [0, 1, 2].map((i) => window.rusTermDebug.paneTextByIndex(i)));
+        const kbHits = texts.filter((t) => t.includes(token + "_KB")).length;
+        assert(kbHits === 3, `3 个窗格应都收到广播回显 ${token}_KB，命中 ${kbHits}/3: ${JSON.stringify(texts)}`);
+        // 关闭广播（使用 prod 会话前恢复无高亮干扰）
+        await pg.locator("#broadcast-toggle-btn").click();
+
+        // 15.2 Batch Exec（2 个节点并发，含 exit 3 非零退出码）与报告导出
+        log("15.2 Batch Exec 并发执行与报告导出…");
+        await pg.locator('.tool-nav-btn[data-panel="fleet"]').click();
+        await pg.locator('input[data-host-key="p:p8-n1"]').first().check();
+        await pg.locator('input[data-host-key="p:p8-n2"]').first().check();
+        await pg.locator("#batch-exec-command").fill("uname -a; exit 3");
+        await pg.locator("#batch-exec-run-btn").click();
+        await pg.waitForFunction(() => document.querySelectorAll("#batch-exec-results tbody tr").length >= 2, null, { timeout: 30000 });
+        const execCodes = await pg.locator("#batch-exec-results tbody tr").evaluateAll((trs) => trs.filter((_, i) => i % 2 === 0).map((tr) => tr.getAttribute("data-exit-code")));
+        assert(execCodes.length === 2 && execCodes.every((c) => Number(c) === 3), `两台节点 Batch Exec 退出码均应为 3，实际 ${JSON.stringify(execCodes)}`);
+        await pg.locator("#batch-exec-export-btn").click();
+        await pg.waitForTimeout(500);
+        const reportFiles = fs.readdirSync(p8Save).filter((f) => f.startsWith("batch-exec-"));
+        assert(reportFiles.length >= 1, "导出报告文件应存在");
+        const reportTxt = fs.readFileSync(path.join(p8Save, reportFiles[0]), "utf8");
+        assert(reportTxt.includes("节点1-北京") && reportTxt.includes("节点2-香港"), "报告应包含两个节点数据");
+
+        // Batch Push + 远端 SHA256 核对
+        log("15.3 Batch Push 分发与 SHA256 校验…");
+        const localScript = path.join(p8Save, "deploy-test.sh");
+        const scriptBody = "#!/bin/sh\necho hello-p8-" + Math.random().toString(36).slice(2, 10) + "\n";
+        fs.writeFileSync(localScript, scriptBody, "utf8");
+        await pg.locator("#batch-push-local").fill(localScript);
+        await pg.locator("#batch-push-remote-dir").fill("/p8-push");
+        // 先远端 mkdir
+        const beDir = await pg.evaluate(() => window.rusTerm.batchExec([
+          { profileId: "p8-n1", label: "n1" }, { profileId: "p8-n2", label: "n2" },
+        ], "mkdir -p /p8-push"));
+        log(`预建远端目录 mkdir /p8-push: code=${beDir.map((r) => r.code).join(",")}`);
+        await pg.locator("#batch-push-run-btn").click();
+        await pg.waitForFunction(() => document.querySelectorAll("#batch-push-results tbody tr[data-push-ok]").length === 2, null, { timeout: 30000 });
+        const pushOk = await pg.locator("#batch-push-results tbody tr").evaluateAll((trs) => trs.map((tr) => tr.getAttribute("data-push-ok")));
+        assert(pushOk.length === 2 && pushOk.every((v) => v === "true"), "Batch Push 两台均应成功且 SHA256 一致: " + JSON.stringify(pushOk));
+        const remoteContentCheck = await pg.evaluate(() => Promise.all([
+          window.rusTerm.batchExec([{ profileId: "p8-n1", label: "n1" }], "cat /p8-push/deploy-test.sh"),
+          window.rusTerm.batchExec([{ profileId: "p8-n2", label: "n2" }], "cat /p8-push/deploy-test.sh"),
+        ]));
+        for (const r of [...remoteContentCheck[0], ...remoteContentCheck[1]]) {
+          assert(r.stdout.includes(scriptBody.trim()), "远端文件内容应与本地一致: " + JSON.stringify(r));
+        }
+        log("Batch Exec / Batch Push + SHA256 校验全部通过");
+
+        // 15.4 Fleet Matrix 采样展示与点击跳标签
+        log("15.4 Fleet Matrix 状态矩阵…");
+        await pg.locator('[data-fleet-tab="matrix"]').click();
+        await pg.locator("#matrix-source").selectOption("selected");
+        await pg.locator("#matrix-interval").selectOption("2");
+        await pg.locator('#fleet-page-matrix .fleet-host-picker input[data-host-key="p:p8-n1"]').check();
+        await pg.locator('#fleet-page-matrix .fleet-host-picker input[data-host-key="p:p8-n2"]').check();
+        await pg.waitForFunction(() => document.querySelectorAll("#fleet-matrix-body tr").length >= 2, null, { timeout: 20000 });
+        const mText = await pg.locator("#fleet-matrix-body").innerText();
+        assert(/%/.test(mText) && /ms/.test(mText), "Fleet Matrix 应展示 CPU/内存/磁盘百分比与 RTT: " + mText);
+        await pg.locator("#fleet-matrix-body tr").first().click();
+        await pg.waitForTimeout(300);
+        log("Fleet Matrix 指标展示通过");
+
+        // 15.5 SFTP 直编本地缓存修改自动回传
+        log("15.5 SFTP 直编自动回传…");
+        const editResult = await pg.evaluate(async (port) => {
+          const conn = await window.rusTerm.openConnection({ profileId: "p8-n1" });
+          const sftp = await window.rusTerm.sftpConnect(`sftp-edit-e2e-${Date.now()}`, conn.connectionId);
+          return { connId: conn.connectionId, sftpId: sftp.id };
+        }, n1.port);
+        // 通过 test_sshd 沙盒磁盘直接播种远端文件 /seed-note.txt（沙盒即远端根）
+        fs.writeFileSync(path.join(n1.rootDir, "seed-note.txt"), "REMOTE_ORIGINAL\n", "utf8");
+        const openRes = await pg.evaluate(async (sftpId) => {
+          return window.rusTerm.sftpEditOpen({ sftpId, remotePath: "/seed-note.txt", fileName: "seed-note.txt" });
+        }, editResult.sftpId);
+        assert(openRes.ok && openRes.localPath && fs.existsSync(openRes.localPath), "直编应下载本地缓存文件: " + JSON.stringify(openRes));
+        assert(fs.readFileSync(openRes.localPath, "utf8") === "REMOTE_ORIGINAL\n", "本地缓存初始内容应与远端一致");
+        fs.writeFileSync(openRes.localPath, "REMOTE_EDITED_BY_LOCAL_FS_WATCH\n", "utf8");
+        const remoteSeedPath = path.join(n1.rootDir, "seed-note.txt");
+        let updated = false;
+        for (let i = 0; i < 25; i++) {
+          await new Promise((r) => setTimeout(r, 200));
+          if (fs.readFileSync(remoteSeedPath, "utf8").includes("REMOTE_EDITED_BY_LOCAL_FS_WATCH")) { updated = true; break; }
+        }
+        assert(updated, "修改本地缓存文件后 5s 内应自动回传远端一致");
+        log("SFTP 直编缓存修改自动回传验证通过");
+
+        // 15.6 prod 会话高危命令拦截
+        log("15.6 prod 高危命令拦截（rm -rf /tmp/x）…");
+        const tabsNow = await pg.evaluate(() => window.rusTermDebug.tabs());
+        // 当前节点1 连接已是 prod 环境，新开一个明确 envLevel=prod 的干净标签做拦截验证
+        await pg.evaluate((args) => window.rusTermDebug.openProfileInTab({
+          name: "prod-guard-test", host: "127.0.0.1", port: args.port, username: "test", authKind: "password", envLevel: "prod",
+        }, undefined, args.pw), { port: n1.port, pw: "rterm-e2e-pass" });
+        await pg.waitForTimeout(2500);
+        await pg.waitForFunction(() => {
+          const ts = window.rusTermDebug.tabs();
+          return ts.some((t) => t.leaves.length === 1);
+        }, null, { timeout: 10000 }).catch(() => {});
+        // 聚焦当前活跃窗格终端
+        const prodSid = await pg.evaluate(() => window.rusTermDebug.activePane());
+        await pg.evaluate((sid) => {
+          const area = document.querySelector(`[data-session-view-id="${sid}"] .xterm-helper-textarea`);
+          if (area) area.focus();
+        }, prodSid);
+        await pg.waitForTimeout(500);
+        const guardTargetDir = path.join(n1.rootDir, "tmp", "x");
+        fs.mkdirSync(guardTargetDir, { recursive: true });
+        fs.writeFileSync(path.join(guardTargetDir, "keep.txt"), "important\n", "utf8");
+        await pg.keyboard.type("rm -rf /tmp/x", { delay: 15 });
+        await pg.keyboard.press("Enter");
+        await pg.waitForSelector(".dialog-overlay .modal", { timeout: 8000 });
+        const dlgText = await pg.locator(".dialog-overlay .modal").last().innerText();
+        assert(dlgText.includes("rm -rf /tmp/x"), "高危命令确认弹窗应展示完整命令: " + dlgText);
+        // 取消：远端沙盒文件不得被删除，且终端没有执行后的报错/回执
+        await pg.locator(".dialog-overlay .modal").last().locator("button.secondary-btn", { hasText: "取消" }).click();
+        await pg.waitForTimeout(1000);
+        assert(fs.existsSync(path.join(guardTargetDir, "keep.txt")), "点击「取消」后不得发送回车执行 rm -rf，远端文件应保持存在");
+        // 再次输入并确认「仍要执行」：远端文件应被删除
+        await pg.evaluate((sid) => document.querySelector(`[data-session-view-id="${sid}"] .xterm-helper-textarea`)?.focus(), prodSid);
+        await pg.keyboard.type("rm -rf /tmp/x", { delay: 15 });
+        await pg.keyboard.press("Enter");
+        await pg.waitForSelector(".dialog-overlay .modal", { timeout: 8000 });
+        await pg.locator(".dialog-overlay .modal").last().locator("button.primary-btn", { hasText: "仍要执行" }).click();
+        await pg.waitForTimeout(1500);
+        assert(!fs.existsSync(guardTargetDir), "点击「仍要执行」后应放行回车并删除远端目录");
+        log("prod 高危命令拦截取消不执行 / 确认放行均已精确验证");
+
+        // 15.7 OSC 52 写剪贴板与 Ctrl+Shift+L 模糊锁屏冒烟
+        log("15.7 OSC 52 与 Ctrl+Shift+L 锁屏冒烟…");
+        await pg.evaluate(async () => {
+          await navigator.clipboard.writeText("before-osc52");
+        });
+        await pg.evaluate((sid) => window.rusTerm.ptyWrite(sid, `osc52-test T1NDNTJfV1JJVEVfT0s=\r`), prodSid);
+        await pg.waitForTimeout(1200);
+        const clipText = await pg.evaluate(() => navigator.clipboard.readText());
+        assert(clipText.includes("OSC52_WRITE_OK"), "OSC 52 应把远端 base64 内容写入本机剪贴板，实际剪贴板: " + clipText);
+
+        await pg.keyboard.press("Control+Shift+L");
+        await pg.waitForTimeout(500);
+        assert(await pg.evaluate(() => window.rusTermDebug.lockOverlayVisible()), "Ctrl+Shift+L 后锁屏遮罩应可见");
+        assert((await pg.evaluate(() => window.rusTermDebug.lockOverlayFilter())) !== "none", "锁屏遮罩应有 blur 高斯模糊");
+        await pg.locator("#lock-unlock-btn").click();
+        await pg.waitForTimeout(300);
+        assert(!(await pg.evaluate(() => window.rusTermDebug.lockOverlayVisible())), "解锁后锁屏遮罩应消失");
+        log("OSC 52 剪贴板透传与模糊锁屏验证通过");
+
+        await electronApp.close().catch(() => {});
+        electronApp = null;
+      } finally {
+        n1.stop();
+        n2.stop();
+        try { fs.rmSync(p8Ud, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }); } catch {}
+        try { fs.rmSync(n1.sandbox, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }); } catch {}
+        try { fs.rmSync(n2.sandbox, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }); } catch {}
       }
     }
 

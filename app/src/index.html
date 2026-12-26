@@ -59,6 +59,7 @@
           <button type="button" class="tool-nav-btn" data-panel="stats">监控</button>
           <button type="button" class="tool-nav-btn" data-panel="snippets">片段</button>
           <button type="button" class="tool-nav-btn" data-panel="vault">凭据</button>
+          <button type="button" class="tool-nav-btn" data-panel="fleet">协同</button>
         </nav>
         <div class="tool-bodies">
           <div class="tool-body" id="panel-sftp"></div>
@@ -66,6 +67,7 @@
           <div class="tool-body" id="panel-stats" hidden></div>
           <div class="tool-body" id="panel-snippets" hidden></div>
           <div class="tool-body" id="panel-vault" hidden></div>
+          <div class="tool-body" id="panel-fleet" hidden></div>
         </div>
       </aside>
     </div>
@@ -185,6 +187,39 @@
           <span>接回 tmux 后开启鼠标（Shift+拖动可选中复制）</span>
         </label>
 
+        <div class="row">
+          <div class="field">
+            <label for="f-country">国家/地区（可选）</label>
+            <select id="f-country">
+              <option value="">未指定</option>
+              <option value="CN">🇨🇳 CN 中国</option>
+              <option value="HK">🇭🇰 HK 香港</option>
+              <option value="US">🇺🇸 US 美国</option>
+              <option value="SG">🇸🇬 SG 新加坡</option>
+              <option value="JP">🇯🇵 JP 日本</option>
+              <option value="KR">🇰🇷 KR 韩国</option>
+              <option value="DE">🇩🇪 DE 德国</option>
+              <option value="GB">🇬🇧 GB 英国</option>
+              <option value="RU">🇷🇺 RU 俄罗斯</option>
+              <option value="IN">🇮🇳 IN 印度</option>
+              <option value="AU">🇦🇺 AU 澳大利亚</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="f-env-level">环境级别</label>
+            <select id="f-env-level">
+              <option value="">普通（非生产）</option>
+              <option value="prod">生产 prod（启用命令护栏）</option>
+              <option value="staging">预发 staging</option>
+              <option value="dev">开发 dev</option>
+            </select>
+          </div>
+        </div>
+        <div class="field">
+          <label for="f-tags">标签（逗号分隔，最多 8 个）</label>
+          <input id="f-tags" placeholder="如 web, nginx, k8s" autocomplete="off" />
+        </div>
+
         <label class="checkbox">
           <input id="f-save" type="checkbox" />
           <span>保存连接（凭据用系统加密存储）</span>
@@ -262,6 +297,15 @@
         <button type="button" id="set-cancel">取消</button>
         <button type="button" class="primary" id="set-save">保存</button>
       </div>
+      <div class="field" style="margin-top:10px"><span class="field-label">效率与安全护栏（Phase 8）</span>
+        <label class="checkbox"><input type="checkbox" id="set-osc52" checked /><span>允许远端 OSC 52 写入剪贴板（禁止远端读取）</span></label>
+        <label class="checkbox"><input type="checkbox" id="set-osc7" /><span>终端 cd（OSC 7）时自动同步同连接 SFTP 目录</span></label>
+        <label class="checkbox"><input type="checkbox" id="set-highlight" checked /><span>开启关键字正则高亮（ERROR/WARN/OK/IP）</span></label>
+        <div style="display:flex;gap:8px;align-items:center;margin-top:6px">
+          <button type="button" class="secondary-btn" id="set-lock-pin-btn">设置/清除锁屏 PIN</button>
+          <span class="field-hint" id="lock-pin-state">未设置 PIN 时锁屏点击即解锁</span>
+        </div>
+      </div>
     </dialog>
 
     <dialog id="hostkey-dialog">
@@ -331,5 +375,14 @@
     </div>
 
     <script src="../dist/renderer.js"></script>
-  </body>
+    <div id="lock-overlay" class="lock-overlay" hidden>
+    <div class="lock-box">
+      <h2>终端已锁定</h2>
+      <p id="lock-hint">终端内容已模糊保护，内存口令缓存已清理。</p>
+      <input id="lock-pin-input" type="password" placeholder="输入解锁 PIN（未设 PIN 可直接点击解锁）" style="display:none" />
+      <button type="button" id="lock-unlock-btn" class="primary-btn">解锁</button>
+      <div id="lock-err" class="hint"></div>
+    </div>
+  </div>
+</body>
 </html>

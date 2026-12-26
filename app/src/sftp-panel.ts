@@ -377,8 +377,23 @@ export class SftpPanel {
         void this.downloadEntry(item);
       };
       actions.appendChild(dl);
-      const ren = el("button", "row-btn", "改名");
-      ren.type = "button";
+      const editBtn = el("button", "row-btn", "直编");
+      editBtn.type = "button";
+      editBtn.title = "下载到本地缓存用默认编辑器打开，保存后自动回传远端";
+      editBtn.onclick = (e) => {
+        e.stopPropagation();
+        void this.editRemoteEntry(item);
+      };
+      actions.appendChild(editBtn);
+      const sendBtn = el("button", "row-btn", "直传");
+      sendBtn.type = "button";
+      sendBtn.title = "发送到另一台已连接主机（服务器到服务器流式直传，不落本机磁盘）";
+      sendBtn.onclick = (e) => {
+        e.stopPropagation();
+        void this.transferToOtherHost(item);
+      };
+      actions.appendChild(sendBtn);
+      const ren = el("button", "row-btn", "改名");      ren.type = "button";
       ren.onclick = (e) => {
         e.stopPropagation();
         void this.renameEntry(item);
@@ -402,7 +417,7 @@ export class SftpPanel {
       };
       row.ondblclick = () => {
         if (item.kind === "dir" || item.kind === "symlink") void this.loadPath(item.path);
-        else void this.downloadEntry(item);
+        else void this.editRemoteEntry(item);
       };
       this.listEl.appendChild(row);
     }
@@ -719,6 +734,87 @@ export class SftpPanel {
       rec.statusEl.textContent = rec.total > 0 ? `${pct.toFixed(0)}% · ${fmtSize(rec.transferred)}/${fmtSize(rec.total)}` : fmtSize(rec.transferred);
     }
     this.renderTransfersDom();
+  }
+
+  /** Follow CWD：OSC 7 同步目录（仅同步当前活跃 connectionId 的 SFTP 视图） */
+  syncCwdForConnection(connectionId: string, path: string): void {
+    if (this.activeConnectionId !== connectionId || !this.sftpId) return;
+    void this.loadPath(path).catch(() => undefined);
+  }
+
+  getActiveSftpInfo(): { sftpId: string | null; connectionId: string | null; cwd: string } {
+    return { sftpId: this.sftpId, connectionId: this.activeConnectionId, cwd: this.cwd };
+  }
+
+  async editRemoteEntry(item: SftpEntry): Promise<void> {
+    const sid = this.requireSftp();
+    const api = this.getApi();
+    if (!sid || !api) return;
+    this.statusEl.textContent = `正在下载缓存并打开：${item.name}…`;
+    const res = await api.sftpEditOpen({ sftpId: sid, remotePath: item.path, fileName: item.name });
+    if (res.ok) {
+      this.statusEl.textContent = `编辑已开启（保存后自动回传）：${item.name}${res.error ? ` · ${res.error}` : ""}`;
+      this.statusEl.dataset.editLocalPath = res.localPath || "";
+    } else {
+      this.statusEl.textContent = `直编打开失败：${res.error || "未知错误"}`;
+    }
+  }
+
+  showEditStatus(message: string): void {
+    this.statusEl.textContent = message;
+  }
+
+  private async transferToOtherHost(item: SftpEntry): Promise<void> {
+    const sid = this.requireSftp();
+    const api = this.getApi();
+    if (!sid || !api) return;
+    const targets = (await api.listConnectedTargets()).filter((t) => t.connectionId !== this.activeConnectionId);
+    if (!targets.length) {
+      this.statusEl.textContent = "当前没有其他已连接的主机可用于跨机直传";
+      return;
+    }
+    // 先列出所有活跃目标供选择（多个时弹选择框）
+    let chosen = targets[0]!;
+    if (targets.length > 1) {
+      const picked = await inputDialog(`选择目标主机（输入序号 1-${targets.length}）\n${targets.map((t, i) => `${i + 1}. ${t.label}`).join("\n")}`, "1");
+      const idx = Number(picked) - 1;
+      if (!(idx >= 0 && idx < targets.length)) return;
+      chosen = targets[idx]!;
+    }
+    const dstDir = await inputDialog("目标远端目录（服务器到服务器直传）", "/tmp");
+    if (!dstDir) return;
+    const dstRemotePath = `${dstDir.replace(/\/+$/, "")}/${item.name}`;
+    if (!(await confirmDialog("跨机直传确认", `将远端「${item.path}」直接流式传输到另一台主机的：\n${dstRemotePath}\n\n（若目标已存在同名文件将被覆盖）`, "开始直传"))) return;
+    const id = `xfer-${Date.now()}`;
+    this.pushTransferRow(id, `直传 ${item.name}`);
+    try {
+      await api.sftpTransfer({ id, sftpId: sid, remotePath: item.path, dstConnectionId: chosen.connectionId, dstRemotePath, overwrite: true });
+      this.statusEl.textContent = `跨机直传已开始：${item.name} → ${chosen.label}`;
+    } catch (err) {
+      this.statusEl.textContent = `跨机直传失败：${String(err)}`;
+      this.removeTransferById(id);
+    }
+  }
+
+  private pushTransferRow(id: string, label: string): void {
+    const rowEl = el("div", "sftp-transfer-row");
+    const title = el("span", "sftp-transfer-name", label);
+    const statusEl = el("span", "sftp-transfer-status", "排队中");
+    const barEl = el("div", "sftp-transfer-bar-fill");
+    const cancelBtn = el("button", "row-btn", "取消") as HTMLButtonElement;
+    cancelBtn.type = "button";
+    rowEl.append(title, barEl, statusEl, cancelBtn);
+    this.transfersEl.prepend(rowEl);
+    this.transfers.set(id, {
+      id, connId: this.activeConnectionId, label, direction: "upload",
+      transferred: 0, total: 1, done: false, rowEl, barEl, statusEl, cancelBtn,
+    });
+    cancelBtn.onclick = () => { void this.getApi()?.sftpCall("sftp.cancel", { id }); };
+  }
+
+  private removeTransferById(id: string): void {
+    this.transfers.get(id)?.rowEl.remove();
+    this.transfers.delete(id);
   }
 
   handleEvent(evt: { event: string; data: Record<string, unknown> }): void {

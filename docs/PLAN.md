@@ -1,16 +1,16 @@
 # RusTerm 规划与现状实录
 
 > **本文档定位（2026-12-26，0.5.0 Phase 7 校准）**
-> 本文区分「当前 0.5.0 现状」与「历史阶段实施记录」：
-> - **第 1～5 节**：截至 Phase 7 / `0.5.0` 的真实架构、安全边界、平台与测试现状。
+> 本文区分「当前 0.6.0 现状」与「历史阶段实施记录」：
+> - **第 1～5 节与第 12 节**：截至 Phase 8 / `0.6.0`（工作区）的真实架构、多机协同与终端护栏能力、安全边界、平台与测试现状。
 > - **折叠归档区**：Phase 4（`0.2.0`）时期的问题诊断底稿（原第 1～7 节）。其中指出的连接复用、凭据泄露、单实例 SFTP、分屏手感、自包含测试等短板**已在 Phase 5 与 Phase 6 解决**，仅作决策历史留存，**不代表当前状态**。
 > - **文末第 8～11 节**（编号保留便于追溯）：Phase 5（`0.2.1`）、Phase 6（`0.4.0`）与 Phase 7（`0.5.0` tmux 探测/接回/鼠标透传）的完整实施与验证证据，以及第 11 节 Phase 8 `v0.5.0` 正式发布与检查更新验收记录。
 
 ---
 
-## 1. 一句话结论与当前完成度（0.5.0）
+## 1. 一句话结论与当前完成度（0.6.0 工作区）
 
-RusTerm 在 **`0.5.0`** 阶段是一个**架构分层清晰、凭据边界收口、支持远端 tmux 自动探测/会话接回与鼠标透传、支持 Windows 与 Linux 安装包、并有自包含自动化测试与 CI 保障的桌面 SSH 终端**。
+RusTerm 在 **`0.6.0`（工作区）** 阶段是一个**架构分层清晰、凭据边界收口、支持远端 tmux 自动探测/会话接回与鼠标透传、支持多机命令广播/批量执行与分发/集群状态总览/SFTP 跨机直传与生产护栏、支持 Windows 与 Linux 安装包、并有自包含自动化测试与 CI 保障的桌面 SSH 终端**。已发布正式版仍为 `0.5.0`。
 
 - **窄口径（各 Phase 计划项）**：Phase 0–7 计划项全部完成并附验证记录。
 - **宽口径（日常主力使用体验）**：已具备连接复用分屏、按连接隔离的 SFTP 缓存与目录递归、可配置自动隧道、分组/OSC 标题/标签排序、启动命令（如 `tmux new -As rusterm`）与工作区/引擎自愈恢复。与商业级终端的主要差距收敛在**代码签名、静默自动更新、真·断线会话续接（B2/daemon）和 macOS 平台分发**。
@@ -94,6 +94,7 @@ RusTerm 在 **`0.5.0`** 阶段是一个**架构分层清晰、凭据边界收口
 | Phase 5（A2 Connection 解耦、C 隧道/SFTP 一级化、D 唯一 WS 主进程收口、0.2.1 止血基线） | `0.2.1` | 已完成并推送提交 `43bdb5d`；记录见第 8 节 |
 | Phase 6（分屏比例/导航、OSC 标题/标签排序/分组/并行恢复/startupCommand、WebGL 与会话日志、SFTP 拖拽与递归、Snippets 增强、自包含 E2E、Windows Agent 实测、检查更新、Win+Linux 打包与 CI） | `0.4.0` | 已完成并发布 GitHub Release `v0.4.0`，CI 全绿；记录见第 9 节 |
 | Phase 7（远端 tmux `session.exec` 探测与 `list-sessions`、auto/create 接回与会话选择弹窗、多窗格会话名隔离、`tmux mouse on` 与 xterm 鼠标透传/Shift 选择、恢复与自愈同路、评审修复加固） | `0.5.0` | 已完成并发布 GitHub Release `v0.5.0`；实施与验证记录见第 10 节，发布记录见第 11 节 |
+| Phase 8（多机命令广播/批量执行/批量分发+SHA256、Fleet Matrix 与工作区模板、SFTP Follow CWD/直编自动回传/跨机流直传、关键字高亮/OSC52/生产命令护栏/跨机历史/模糊锁屏） | `0.6.0` | 功能完成（工作区未提交）；实施与验收见第 12 节 |
 
 ---
 
@@ -619,3 +620,13 @@ Phase 8 目标：不改桌面版本号（仍为 `0.5.0`）、不改 `PROTOCOL_VE
 - **测试服务器与 E2E**：
   - `engine/src/bin/test_sshd.rs` 新增 `try_exec_deploy_script` 仅识别 RusTerm 固定部署脚本（含 `RUS_TERM_DEPLOY_OK`），把公钥追加到该测试进程 `HOME/.ssh/authorized_keys`，并在 `auth_publickey` 校验该沙盒文件；通过构建机交叉编译拉回 `dist/`。
   - `scripts/e2e-ui.cjs` 第 14 段自包含验证：生成 ed25519/RSA 入库且无明文残留、`.tmp` 清空、共享凭据引用/删除保护/密码生成器、部署公钥后新密钥登录成功、备份文件不含明文、错误口令导入零写入拒绝、正确口令导入新 `userData` 后指纹与密码状态完整恢复。
+
+## 12. Phase 8 实施记录（多机集群协同、终端与 SFTP 深度效率，0.6.0，2026-12-27）
+
+- **数据与通道**：`ConnectionProfile` 新增 `countryCode`（ISO 两位大写，国旗 emoji + 国家代码，零联网 GeoIP）、`tags`（去重 ≤8）、`envLevel`（prod/staging/dev）。`AppSettings` 增加 `osc52Enabled`（默认开）、`osc7FollowEnabled`（默认关）、`highlightEnabled`/`highlightRules`、`commandGuardPatterns` 与 PIN 哈希字段。
+- **8.1 多机协同（`fleet-panel.ts`）**：命令广播支持「当前标签全部分屏」或勾选会话，目标窗格 `.broadcast-active` 黄色描边与角标，经 `0x01` 输入分发且排除重复发送；Batch Exec 复用活跃 `connectionId`（主进程维护 profileId→connectionId 集合）或临时建连（finally 关闭临时连接），并发池上限 16，表格展示主机/国家/退出码/耗时/展开输出并导出 Markdown 报告；Batch Push 并行 SFTP 上传后经远端 `sha256sum`（兜底 `shasum -a 256`）核对本地 SHA256。
+- **8.2 Fleet Matrix 与模板**：复用 `stats.now` 按 2/5/10/30s 轮询 CPU/内存/磁盘/网络速率/RTT，磁盘 >90%、连续 2 次 CPU>90% 或断连自动标红置顶，点击行跳对应终端标签；模板存 `userData/workspace-presets.json`（仅存布局/profileId，不存口令与回滚），`Ctrl+K` 选择器一键重建标签分屏。
+- **8.3 SFTP 深度联动**：OSC 7 `file://host/path` 开启时同步当前 connectionId 的 SFTP 目录；远程文件双击/「直编」下载到 `userData/sftp-edit-cache/<hash>/` 并用 `shell.openPath` 打开，主进程 `fs.watch`（300ms 防抖 + SHA256 比对）自动经 `sftp.upload(overwrite:true)` 静默回传并重试 2 次（E2E 模式跳过外部编辑器返回缓存路径）；「直传」通过引擎新增 `sftp.transfer` 在两端 SFTP 流之间直接 128 KiB 管道对拷并累计 SHA256（引擎内 sha2 计算），不落本机磁盘。
+- **8.4 终端效率与安全护栏**：可视行 80ms 节流正则高亮（默认 ERROR/WARN/OK/IPv4/状态码）；OSC 52 仅允许远端写本机剪贴板，查询 `?` 一律忽略；`envLevel === "prod"` 会话本地行缓冲匹配高危正则时拦截 `\r`，弹「仍要执行 / 取消」，取消不回车不执行；跨机历史写 `command-history.json`（≤2000 条，脱敏跳过密码赋值/sshpass/-p/PRIVATE KEY/过短行），`Ctrl+Alt+H` 模糊检索插入当前终端不回车；`Ctrl+Shift+L` 进入模糊锁屏遮罩并调主进程 `lock:enter` 清空 `healCredentials` 内存口令文本、锁定期间拒绝新连接/批量 IPC；设置 PIN（4–16 位）后需 scrypt 校验解锁。
+- **边界与说明**：国家/标签为手动维护元数据；锁屏 PIN 仅保护客户端 UI 与内存口令缓存（不改动 DPAPI/safeStorage 落盘格式），主进程原始引擎句柄对已通过其它进程直连的底层通道不做强制拆除；Batch Push 要求远端支持 `sha256sum` 或 `shasum`；跨机直传前显式确认目标路径覆盖。
+- **2026-12-27 验收实测**：构建机 `cargo check --tests` 零错误，交叉编译 `rus-term-engine.exe` 与 `rus-term-test-sshd.exe` 拉回 `dist/`；构建机 Linux 引擎 `tests/e2e/run.sh`（含 Stage 3 与真实 tmux 冒烟）全绿；本机 `cd app && npm run build` 零 TS 错误，`node scripts/e2e-ui.cjs` 第 1–15 段（含三窗格广播、2 节点 Batch Exec `exit 3` 采集与报告导出、Batch Push SHA256 核对、Fleet Matrix 采样与跳标签、SFTP 直编 5s 内自动回传、prod `rm -rf` 拦截取消/放行、OSC 52 写剪贴板与模糊锁屏）全部通过（`ALL E2E UI CHECKS PASSED`）。

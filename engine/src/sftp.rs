@@ -502,6 +502,123 @@ fn emit_progress(
     ));
 }
 
+use sha2::{Digest, Sha256};
+
+/** 服务器到服务器直传：两台 Connection 之间经 SFTP 流式管道对拷，不落本地磁盘 */
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SftpTransferParams {
+    pub id: String,
+    pub sftp_id: String,
+    pub remote_path: String,
+    pub dst_connection_id: String,
+    pub dst_remote_path: String,
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+pub async fn transfer(
+    params: SftpTransferParams,
+    sftps: Sftps,
+    connections: &Connections,
+    out_tx: mpsc::UnboundedSender<Message>,
+) -> Result<Value, String> {
+    let src_client = get_client(&sftps, &params.sftp_id).await?;
+    let dst_conn = connections
+        .lock()
+        .await
+        .get(&params.dst_connection_id)
+        .cloned()
+        .ok_or_else(|| format!("unknown dst connection: {}", params.dst_connection_id))?;
+
+    // 目标 SFTP 会话：优先复用同一目标连接上已有的 sftp 句柄
+    let existing_dst = {
+        let map = sftps.lock().await;
+        map.values().find(|c| c.conn.id == dst_conn.id).map(|c| (c.sftp.clone(), c.transfers.clone()))
+    };
+    let (dst_sftp, dst_transfers, owns_session) = if let Some((s, t)) = existing_dst {
+        (s, t, false)
+    } else {
+        let ch = dst_conn
+            .shared
+            .handle
+            .channel_open_session()
+            .await
+            .map_err(|e| format!("dst sftp channel: {e}"))?;
+        ch.request_subsystem(true, "sftp")
+            .await
+            .map_err(|e| format!("dst sftp subsystem: {e}"))?;
+        let s = SftpSession::new(ch.into_stream())
+            .await
+            .map_err(|e| format!("dst sftp init: {e}"))?;
+        (Arc::new(s), Arc::new(Mutex::new(HashMap::new())), true)
+    };
+
+    if !params.overwrite && dst_sftp.try_exists(&params.dst_remote_path).await.unwrap_or(false) {
+        if owns_session { let _ = dst_sftp.close().await; }
+        return Err(format!("远端文件已存在: {}", params.dst_remote_path));
+    }
+
+    let total = src_client
+        .sftp
+        .metadata(&params.remote_path)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
+
+    let (tx, mut rx) = watch::channel(false);
+    src_client.transfers.lock().await.insert(params.id.clone(), tx.clone());
+    dst_transfers.lock().await.insert(params.id.clone(), tx);
+
+    let out_tx2 = out_tx.clone();
+    let src_transfers = src_client.transfers.clone();
+    let p = params.clone();
+    tokio::spawn(async move {
+        let src = src_client.sftp.clone();
+        let dst = dst_sftp.clone();
+            let result: Result<(u64, String), String> = async {
+            let mut rf = src.open(&p.remote_path).await.map_err(|e| format!("src open {}: {e}", p.remote_path))?;
+            let mut wf = dst.create(&p.dst_remote_path).await.map_err(|e| format!("dst create {}: {e}", p.dst_remote_path))?;
+            let mut buf = vec![0u8; 128 * 1024];
+            let mut hasher = Sha256::new();
+            let mut sent = 0u64;
+            let mut last_emit = Instant::now();
+            loop {
+                if *rx.borrow() { return Err("cancelled".into()); }
+                let n = tokio::select! {
+                    _ = rx.changed() => return Err("cancelled".into()),
+                    r = rf.read(&mut buf) => r.map_err(|e| format!("src read: {e}"))?,
+                };
+                if n == 0 { break; }
+                hasher.update(&buf[..n]);
+                wf.write_all(&buf[..n]).await.map_err(|e| format!("dst write: {e}"))?;
+                sent += n as u64;
+                if last_emit.elapsed() >= Duration::from_millis(150) {
+                    emit_progress(&out_tx2, &p.id, "transfer", sent, total);
+                    last_emit = Instant::now();
+                }
+            }
+            wf.close().await.map_err(|e| format!("dst close: {e}"))?;
+            emit_progress(&out_tx2, &p.id, "transfer", sent, total);
+            let digest = data_encoding::HEXLOWER.encode(&hasher.finalize());
+            Ok((sent, digest))
+        }.await;
+        if owns_session { let _ = dst.close().await; }
+        src_transfers.lock().await.remove(&p.id);
+        let data = match &result {
+            Ok((bytes, sha)) => json!({
+                "id": p.id, "ok": true, "bytes": bytes, "sha256": sha,
+                "remotePath": p.dst_remote_path, "direction": "transfer",
+            }),
+            Err(err) => json!({ "id": p.id, "ok": false, "error": err, "direction": "transfer" }),
+        };
+        let _ = out_tx2.send(Message::Text(protocol::event("sftp.done", data).into()));
+        drop((src, dst));
+    });
+
+    Ok(json!({ "id": params.id, "total": total }))
+}
+
 fn emit_done(out_tx: &mpsc::UnboundedSender<Message>, params: &TransferParams, result: &Result<u64, String>) {
     let data = match result {
         Ok(bytes) => json!({

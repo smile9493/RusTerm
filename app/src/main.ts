@@ -1,5 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, safeStorage, shell } from "electron";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
@@ -29,8 +29,12 @@ import {
   upsertCredential,
 } from "./credential-store";
 import { decryptBackupPayload, encryptBackupPayload } from "./vault-backup";
+import { SftpEditManager } from "./sftp-edit";
+import { WorkspacePresetStore } from "./workspace-presets";
 import {
   emptyWorkspace,
+  DEFAULT_GUARD_PATTERNS,
+  DEFAULT_HIGHLIGHT_RULES,
   sanitizeTmuxMode,
   sanitizeTmuxSessionName,
   sanitizeWorkspace,
@@ -54,6 +58,13 @@ const DEFAULT_SETTINGS: AppSettings = {
   copyOnSelect: false,
   rightClickPaste: false,
   sessionLogEnabled: false,
+  osc52Enabled: true,
+  osc7FollowEnabled: false,
+  highlightEnabled: true,
+  highlightRules: DEFAULT_HIGHLIGHT_RULES,
+  commandGuardPatterns: DEFAULT_GUARD_PATTERNS,
+  lockPinHash: "",
+  lockPinEnabled: false,
 };
 
 function sanitizeSettings(raw: Partial<AppSettings>): AppSettings {
@@ -68,6 +79,17 @@ function sanitizeSettings(raw: Partial<AppSettings>): AppSettings {
     copyOnSelect: Boolean(raw.copyOnSelect),
     rightClickPaste: Boolean(raw.rightClickPaste),
     sessionLogEnabled: Boolean(raw.sessionLogEnabled),
+    osc52Enabled: raw.osc52Enabled !== false,
+    osc7FollowEnabled: Boolean(raw.osc7FollowEnabled),
+    highlightEnabled: raw.highlightEnabled !== false,
+    highlightRules: Array.isArray(raw.highlightRules) && raw.highlightRules.length
+      ? raw.highlightRules.filter((r) => r && typeof r.pattern === "string" && typeof r.color === "string")
+      : DEFAULT_HIGHLIGHT_RULES,
+    commandGuardPatterns: Array.isArray(raw.commandGuardPatterns) && raw.commandGuardPatterns.length
+      ? raw.commandGuardPatterns.filter((p): p is string => typeof p === "string")
+      : DEFAULT_GUARD_PATTERNS,
+    lockPinHash: typeof raw.lockPinHash === "string" ? raw.lockPinHash : "",
+    lockPinEnabled: Boolean(raw.lockPinEnabled && typeof raw.lockPinHash === "string" && raw.lockPinHash.includes("$")),
   };
 }
 
@@ -954,6 +976,107 @@ function workspaceFile(): string {
   return path.join(app.getPath("userData"), "workspace.json");
 }
 
+function registerPhase8Ipc(): void {
+  const presetStore = new WorkspacePresetStore(app.getPath("userData"));
+  const settingsFile = () => path.join(app.getPath("userData"), "settings.json");
+  const readSettingsFile = (): AppSettings => {
+    try { return sanitizeSettings(JSON.parse(readFileSync(settingsFile(), "utf8")) as Partial<AppSettings>); }
+    catch { return { ...DEFAULT_SETTINGS }; }
+  };
+  const writeSettingsFile = (s: AppSettings): void => {
+    writeFileSync(settingsFile(), JSON.stringify(sanitizeSettings(s), null, 2), "utf8");
+  };
+
+  // 锁屏 PIN（scrypt）与锁屏状态
+  ipcMain.handle("lock:set-pin", (_e, pin: string | null) => {
+    const s = readSettingsFile();
+    if (pin === null || pin === "") {
+      s.lockPinEnabled = false;
+      s.lockPinHash = "";
+      writeSettingsFile(s);
+      return { ok: true };
+    }
+    if (!/^[\w!@#$%^&*-]{4,16}$/.test(pin)) return { ok: false, error: "PIN 需为 4–16 位字母、数字或常用符号" };
+    const salt = randomBytes(16).toString("hex");
+    const h = scryptSync(pin, salt, 32).toString("hex");
+    s.lockPinHash = `${salt}$${h}`;
+    s.lockPinEnabled = true;
+    writeSettingsFile(s);
+    return { ok: true };
+  });
+  ipcMain.handle("lock:enter", () => {
+    engineBridge.setLockState(true);
+    return { ok: true };
+  });
+  ipcMain.handle("lock:verify", (_e, pin: string) => {
+    const s = readSettingsFile();
+    let ok = true;
+    if (s.lockPinEnabled && s.lockPinHash?.includes("$")) {
+      const [salt, hashHex] = s.lockPinHash.split("$");
+      const actual = scryptSync(pin, salt, 32);
+      const expected = Buffer.from(hashHex, "hex");
+      ok = actual.length === expected.length && timingSafeEqual(actual, expected);
+    }
+    if (ok) engineBridge.setLockState(false);
+    return ok;
+  });
+  ipcMain.handle("lock:get-state", () => {
+    const s = readSettingsFile();
+    return { locked: engineBridge.locked, hasPin: Boolean(s.lockPinEnabled && s.lockPinHash) };
+  });
+
+  // 跨机命令历史（脱敏，上限 2000 条）
+  const historyFile = path.join(app.getPath("userData"), "command-history.json");
+  const readHistory = (): Array<{ profileId?: string; group?: string; command: string; ts: number }> => {
+    try {
+      const raw = JSON.parse(readFileSync(historyFile, "utf8")) as unknown;
+      return Array.isArray(raw) ? (raw as Array<{ command: string; ts: number }>).filter((x) => x && typeof x.command === "string") : [];
+    } catch { return []; }
+  };
+  const isSensitiveCmd = (c: string): boolean => {
+    if (c.trim().length < 2) return true;
+    return /(--password|password\s*=|passwd\s*=|-p\s*[^\s-]\S*|sshpass|PRIVATE KEY)/i.test(c);
+  };
+  ipcMain.handle("history:add", (_e, args: { profileId?: string; group?: string; command: string }) => {
+    const cmd = args.command.trim();
+    if (isSensitiveCmd(cmd)) return { ok: true, skipped: true };
+    const list = readHistory().filter((x) => !(x.command === cmd && (x.group ?? "") === (args.group ?? "")));
+    list.unshift({ ...(args.profileId ? { profileId: args.profileId } : {}), ...(args.group ? { group: args.group } : {}), command: cmd, ts: Date.now() });
+    const trimmed = list.slice(0, 2000);
+    writeFileSync(historyFile, JSON.stringify(trimmed), "utf8");
+    return { ok: true };
+  });
+  ipcMain.handle("history:search", (_e, args: { query: string; limit?: number }) => {
+    const q = (args.query || "").toLowerCase().trim();
+    const list = readHistory();
+    const matched = q ? list.filter((x) => x.command.toLowerCase().includes(q)) : list;
+    return matched.slice(0, args.limit ?? 100).map((x) => ({ command: x.command, ...(x.group ? { group: x.group } : {}), ts: x.ts }));
+  });
+
+  ipcMain.handle("presets:list", () => presetStore.list());
+  ipcMain.handle("presets:save", (_e, input: { id?: string; name: string; workspace: WorkspaceState }) => ({
+    ok: true,
+    presets: presetStore.save(input),
+  }));
+  ipcMain.handle("presets:delete", (_e, id: string) => ({ ok: true, presets: presetStore.delete(id) }));
+
+  ipcMain.handle("file:pick-one", async (_e, title?: string) => {
+    const win = mainWindow;
+    if (!win) return null;
+    const r = await dialog.showOpenDialog(win, { title: title || "选择文件", properties: ["openFile"] });
+    return r.canceled ? null : (r.filePaths[0] ?? null);
+  });
+
+  // SFTP 远程文件直编自动回传
+  const sftpEdit = new SftpEditManager(
+    () => path.join(app.getPath("userData"), "sftp-edit-cache"),
+    (method, params) => engineBridge.request(method, params),
+    (payload) => mainWindow?.webContents.send("sftp-edit:status", payload),
+  );
+  sftpEdit.registerIpc();
+  engineBridge.addEventListener((evt) => sftpEdit.feedEvent(evt));
+}
+
 function readWorkspace(): WorkspaceState {
   try {
     return sanitizeWorkspace(JSON.parse(readFileSync(workspaceFile(), "utf8")) as unknown);
@@ -1036,6 +1159,7 @@ app.whenReady().then(() => {
   registerVaultIpc();
   registerWorkspaceIpc();
   registerSessionLog();
+  registerPhase8Ipc();
   startEngine();
   createWindow();
 

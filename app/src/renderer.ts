@@ -5,8 +5,11 @@ import { SnippetsPanel } from "./snippets-panel";
 import { StatsPanel } from "./stats-panel";
 import { TunnelPanel } from "./tunnel-panel";
 import { VaultPanel } from "./vault-panel";
+import { FleetPanel } from "./fleet-panel";
+import { flagEmoji } from "./term-tools";
+import { DEFAULT_GUARD_PATTERNS, DEFAULT_HIGHLIGHT_RULES } from "./shared";
 import { applyUiTheme } from "./theme";
-import { choiceDialog, confirmDialog } from "./ui-dialog";
+import { choiceDialog, confirmDialog, inputDialog } from "./ui-dialog";
 import {
   allocateTmuxSessionName,
   buildNewTmuxSessionCommand,
@@ -79,6 +82,9 @@ const f = {
   ppCred: el<HTMLSelectElement>("f-pp-cred"),
   proxyJump: el<HTMLInputElement>("f-proxy-jump"),
   group: el<HTMLInputElement>("f-group"),
+  country: el<HTMLSelectElement>("f-country"),
+  tags: el<HTMLInputElement>("f-tags"),
+  envLevel: el<HTMLSelectElement>("f-env-level"),
   startupCommand: el<HTMLInputElement>("f-startup-cmd"),
   tmuxMode: el<HTMLSelectElement>("f-tmux-mode"),
   tmuxSession: el<HTMLInputElement>("f-tmux-session"),
@@ -122,6 +128,11 @@ let settings: AppSettings = {
   copyOnSelect: false,
   rightClickPaste: false,
   sessionLogEnabled: false,
+  osc52Enabled: true,
+  osc7FollowEnabled: false,
+  highlightEnabled: true,
+  highlightRules: DEFAULT_HIGHLIGHT_RULES,
+  commandGuardPatterns: DEFAULT_GUARD_PATTERNS,
 };
 
 type ClosedTabSnapshot = {
@@ -616,7 +627,7 @@ function renderConnections(): void {
   const query = filterEl.value.trim().toLowerCase();
   const list = savedProfiles.filter((profile) => {
     if (!query) return true;
-    return `${profile.name} ${profile.host} ${profile.username} ${profile.group ?? ""}`.toLowerCase().includes(query);
+    return `${profile.name} ${profile.host} ${profile.username} ${profile.group ?? ""} ${profile.countryCode ?? ""} ${(profile.tags ?? []).join(" ")}`.toLowerCase().includes(query);
   });
 
   connListEl.replaceChildren();
@@ -658,11 +669,11 @@ function renderConnections(): void {
 
     const name = document.createElement("div");
     name.className = "conn-name";
-    name.textContent = profile.name;
+    name.textContent = `${profile.countryCode ? flagEmoji(profile.countryCode) + " " : ""}${profile.name}${profile.envLevel === "prod" ? " 🔴PROD" : ""}`;
 
     const meta = document.createElement("div");
     meta.className = "conn-meta";
-    meta.textContent = targetLabel(profile);
+    meta.textContent = targetLabel(profile) + (profile.tags?.length ? ` · #${profile.tags.join(" #")}` : "");
     body.append(name, meta);
 
     const actions = document.createElement("div");
@@ -776,6 +787,9 @@ function resetForm(): void {
   f.passphrase.value = "";
   f.proxyJump.value = "";
   f.group.value = "";
+  f.country.value = "";
+  f.tags.value = "";
+  f.envLevel.value = "";
   f.startupCommand.value = "";
   f.tmuxMode.value = "off";
   f.tmuxSession.value = "";
@@ -797,6 +811,9 @@ function fillForm(profile: ConnectionProfile): void {
   f.passphrase.value = "";
   f.proxyJump.value = profile.proxyJump ?? "";
   f.group.value = profile.group ?? "";
+  f.country.value = profile.countryCode ?? "";
+  f.tags.value = (profile.tags ?? []).join(",");
+  f.envLevel.value = profile.envLevel ?? "";
   f.startupCommand.value = profile.startupCommand ?? "";
   f.tmuxMode.value = profile.tmuxMode ?? "off";
   f.tmuxSession.value = profile.tmuxSession ?? "";
@@ -871,6 +888,9 @@ async function submitConnect(): Promise<void> {
     privateKeyPath: undefined,
     proxyJump: f.proxyJump.value.trim() || undefined,
     group: f.group.value.trim() || undefined,
+    countryCode: f.country.value || undefined,
+    tags: [...new Set(f.tags.value.split(",").map((t) => t.trim()).filter(Boolean))].slice(0, 8),
+    envLevel: (f.envLevel.value as "prod" | "staging" | "dev") || undefined,
     startupCommand: f.startupCommand.value.trim() || undefined,
     tmuxMode: f.tmuxMode.value as "off" | "auto" | "create",
     tmuxSession: f.tmuxSession.value.trim() || undefined,
@@ -934,6 +954,11 @@ function bindViewCallbacks(view: SessionView): void {
       if (activeTabId !== tab.id) activateTab(tab.id);
       else renderTabsAndPanes();
     }
+  };
+  view.onBroadcastInput = (src, data) => handleBroadcastFromView(src, data);
+  view.onCwdChange = (p) => {
+    const tab = findTabBySession(view.id);
+    if (tab?.connectionId) sftpPanel?.syncCwdForConnection(tab.connectionId, p);
   };
   view.onOscTitle = () => {
     const tab = findTabBySession(view.id);
@@ -1494,6 +1519,9 @@ function openSettingsDialog(): void {
   el<HTMLInputElement>("set-copy-on-select").checked = Boolean(settings.copyOnSelect);
   el<HTMLInputElement>("set-right-click-paste").checked = Boolean(settings.rightClickPaste);
   el<HTMLInputElement>("set-session-log").checked = Boolean(settings.sessionLogEnabled);
+  el<HTMLInputElement>("set-osc52").checked = settings.osc52Enabled !== false;
+  el<HTMLInputElement>("set-osc7").checked = Boolean(settings.osc7FollowEnabled);
+  el<HTMLInputElement>("set-highlight").checked = settings.highlightEnabled !== false;
   el("update-hint").textContent = "仅检查 GitHub Release，不自动下载";
   settingsDialog.showModal();
 }
@@ -1543,6 +1571,13 @@ async function saveSettingsDialog(): Promise<void> {
     copyOnSelect: el<HTMLInputElement>("set-copy-on-select").checked,
     rightClickPaste: el<HTMLInputElement>("set-right-click-paste").checked,
     sessionLogEnabled: el<HTMLInputElement>("set-session-log").checked,
+    osc52Enabled: el<HTMLInputElement>("set-osc52").checked,
+    osc7FollowEnabled: el<HTMLInputElement>("set-osc7").checked,
+    highlightEnabled: el<HTMLInputElement>("set-highlight").checked,
+    highlightRules: settings.highlightRules,
+    commandGuardPatterns: settings.commandGuardPatterns,
+    lockPinHash: settings.lockPinHash,
+    lockPinEnabled: settings.lockPinEnabled,
   };
   settings = await api.saveSettings(next);
   applySettingsToAll();
@@ -1561,6 +1596,7 @@ function selectToolPanel(name: string): void {
   }
   if (name === "snippets") void refreshSnippetShortcuts();
   if (name === "vault") void vaultPanel?.onShow();
+  if (name === "fleet") fleetPanel?.onShown();
   if (name === "sftp") {
     const tab = activeTab();
     const view = activeSessionView();
@@ -1705,8 +1741,160 @@ function matchShortcut(ev: KeyboardEvent, combo: string): boolean {
   );
 }
 
+
+// ---------- Phase 8：广播、协同面板、工作区模板、锁屏与历史 ----------
+let fleetPanel: FleetPanel | null = null;
+let broadcastMode: "none" | "tab" | "custom" = "none";
+let broadcastSessionIds = new Set<string>();
+let lockedUi = false;
+
+function broadcastTargetsForSource(src: SessionView): string[] {
+  if (broadcastMode === "tab") {
+    const tab = findTabBySession(src.id);
+    if (!tab) return [src.id];
+    return collectLeaves(tab.layout).filter((id) => sessions.has(id));
+  }
+  if (broadcastMode === "custom") {
+    const ids = new Set<string>(broadcastSessionIds);
+    ids.add(src.id);
+    return [...ids];
+  }
+  return [src.id];
+}
+
+function handleBroadcastFromView(src: SessionView, data: string): void {
+  const targets = broadcastTargetsForSource(src);
+  for (const sid of targets) {
+    if (sid === src.id) continue;
+    sessions.get(sid)?.dispatchRaw(data);
+  }
+  src.dispatchRaw(data);
+}
+
+function applyBroadcastHighlights(): void {
+  for (const view of sessions.values()) {
+    const tab = findTabBySession(view.id);
+    const active = (broadcastMode === "tab" && tab && tab.id === activeTabId) ||
+      (broadcastMode === "custom" && broadcastSessionIds.has(view.id));
+    view.setBroadcastHighlight(Boolean(active));
+  }
+}
+
+function setBroadcastState(mode: "none" | "tab" | "custom", keys: string[]): void {
+  broadcastMode = mode;
+  broadcastSessionIds = new Set<string>();
+  if (mode === "custom") {
+    for (const k of keys) {
+      for (const t of tabs.values()) {
+        const match = (k.startsWith("p:") && t.profile.id === k.slice(2)) || (k.startsWith("c:") && t.connectionId === k.slice(2));
+        if (match) for (const sid of collectLeaves(t.layout)) broadcastSessionIds.add(sid);
+      }
+      if (sessions.has(k)) broadcastSessionIds.add(k);
+    }
+  }
+  applyBroadcastHighlights();
+}
+
+function openSessionTargets() {
+  const out: Array<{ sessionId: string; connectionId: string; label: string; profileId?: string; profile?: ConnectionProfile }> = [];
+  for (const t of tabs.values()) {
+    if (!t.connectionId) continue;
+    for (const sid of collectLeaves(t.layout)) {
+      out.push({ sessionId: sid, connectionId: t.connectionId, label: t.profile.name, ...(t.profile.id ? { profileId: t.profile.id } : {}), profile: t.profile });
+    }
+  }
+  return out;
+}
+
+async function applyPresetWorkspace(ws: WorkspaceState): Promise<void> {
+  if (!api) return;
+  for (const id of [...tabs.keys()]) await closeTab(id).catch(() => undefined);
+  await rebuildFromWorkspace(sanitizeWorkspace(ws));
+  schedulePersist();
+}
+
+function openHistoryOverlay(): void {
+  if (!api || document.getElementById("history-overlay")) return;
+  const overlay = document.createElement("div");
+  overlay.className = "dialog-overlay";
+  overlay.id = "history-overlay";
+  const modal = document.createElement("div");
+  modal.className = "modal";
+  modal.style.width = "620px";
+  modal.innerHTML = "<h2>跨机历史命令（模糊检索，插入当前终端不回车）</h2>";
+  const input = document.createElement("input");
+  input.placeholder = "输入关键字过滤历史命令…";
+  input.style.cssText = "width:100%;box-sizing:border-box;margin-bottom:8px;";
+  const list = document.createElement("div");
+  list.style.cssText = "max-height:360px;overflow:auto;display:flex;flex-direction:column;gap:4px;";
+  modal.append(input, list);
+  overlay.appendChild(modal);
+  document.body.appendChild(overlay);
+  const render = async () => {
+    const rows = await api!.searchHistoryCommands(input.value, 60);
+    list.replaceChildren();
+    for (const r of rows) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "secondary-btn";
+      b.style.cssText = "text-align:left;font-family:monospace;font-size:12px;white-space:normal;";
+      b.textContent = `${r.group ? "[" + r.group + "] " : ""}${r.command}`;
+      b.onclick = () => {
+        const view = activeSessionView();
+        if (view && view.state === "open") { view.appendHistoryText(r.command); view.focus(); }
+        overlay.remove();
+      };
+      list.appendChild(b);
+    }
+    if (!list.children.length) list.textContent = "暂无匹配历史记录";
+  };
+  void render();
+  input.oninput = () => void render();
+  input.onkeydown = (e) => { if (e.key === "Escape") overlay.remove(); };
+  setTimeout(() => input.focus(), 20);
+}
+
+async function enterLockScreen(): Promise<void> {
+  if (lockedUi || !api) return;
+  lockedUi = true;
+  await api.lockEnter();
+  const overlay = el("lock-overlay");
+  overlay.hidden = false;
+  const st = await api.getLockState();
+  const pinInput = el<HTMLInputElement>("lock-pin-input");
+  pinInput.style.display = st.hasPin ? "" : "none";
+  pinInput.value = "";
+  el("lock-err").textContent = "";
+  setTimeout(() => (st.hasPin ? pinInput : el("lock-unlock-btn")).focus(), 20);
+}
+
+async function tryUnlockScreen(): Promise<void> {
+  if (!api) return;
+  const pinInput = el<HTMLInputElement>("lock-pin-input");
+  const pin = pinInput.style.display === "none" ? "" : pinInput.value;
+  const ok = await api.lockVerify(pin);
+  if (!ok) { el("lock-err").textContent = "PIN 不正确，请重试"; return; }
+  lockedUi = false;
+  el("lock-overlay").hidden = true;
+}
+
 window.addEventListener("keydown", (event) => {
+  if (lockedUi) { event.preventDefault(); event.stopPropagation(); return; }
   const key = event.key.toLowerCase();
+  if (event.ctrlKey && event.shiftKey && key === "l") {
+    event.preventDefault(); event.stopPropagation();
+    void enterLockScreen();
+    return;
+  }
+  if (event.ctrlKey && !event.shiftKey && !event.altKey && key === "k") {
+    if (!document.querySelector("dialog[open]")) { event.preventDefault(); fleetPanel?.openPresetSwitcher(); }
+    return;
+  }
+  if (event.ctrlKey && event.altKey && key === "h") {
+    event.preventDefault();
+    openHistoryOverlay();
+    return;
+  }
   if (event.altKey && !event.ctrlKey && !event.shiftKey && ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) {
     const dialogOpen = [connectDialog, settingsDialog, hostkeyDialog, kbdDialog, passDialog].some((d) => d.open);
     if (dialogOpen) return;
@@ -1974,6 +2162,32 @@ void (async () => {
     setSessionStatus,
   );
   statsPanel = new StatsPanel(el("panel-stats"), () => api, settings);
+  fleetPanel = new FleetPanel(el("panel-fleet"), () => api, {
+    getProfiles: () => savedProfiles,
+    getOpenSessionTargets: () => openSessionTargets(),
+    getTabsLayoutWorkspace: () => snapshotWorkspace(),
+    setBroadcastState: (mode, ids) => setBroadcastState(mode, ids),
+    onJumpToConnection: (cid, profile) => {
+      for (const t of tabs.values()) {
+        if (cid && t.connectionId === cid) { activateTab(t.id); return; }
+      }
+      if (profile) void connectSaved(profile, false);
+    },
+    applyWorkspacePreset: (ws) => applyPresetWorkspace(ws),
+    onStatus: setSessionStatus,
+  });
+  el("lock-unlock-btn").addEventListener("click", () => void tryUnlockScreen());
+  el("set-lock-pin-btn").addEventListener("click", async () => {
+    if (!api) return;
+    const st = await api.getLockState();
+    const hint = document.getElementById("lock-pin-state");
+    const pin = await inputDialog(st.hasPin ? "输入新 PIN 修改（留空则清除 PIN）" : "设置锁屏 PIN（4–16 位，留空取消）", "", "保存", true);
+    if (pin === null) return;
+    const res = await api.setLockPin(pin || null);
+    if (!res.ok) { if (hint) hint.textContent = res.error || "PIN 设置失败"; return; }
+    if (hint) hint.textContent = pin ? "已设置锁屏 PIN" : "已清除锁屏 PIN";
+    settings = { ...settings, lockPinEnabled: Boolean(pin) };
+  });
   vaultPanel = new VaultPanel(
     el("panel-vault"),
     () => api,
@@ -2039,5 +2253,15 @@ void (async () => {
       })),
     uploadPaths: (paths: string[]) => sftpPanel.uploadLocalPaths(paths),
     activePane: () => activeSessionId(),
+    openProfileInTab: (profile: ConnectionProfile, profileId?: string, secret?: string) => {
+      void openTabWithProfile(profile, { newTab: true, ...(profileId ? { profileId } : {}), ...(secret ? { secret } : {}) });
+    },
+    splitCurrent: (dir: "row" | "col") => { const id = activeSessionId(); if (id) return splitSession(id, dir); return Promise.resolve(); },
+    paneTextByIndex: (idx: number) => [...sessions.values()].filter((v) => v.el.offsetParent !== null)[idx]?.screenText(200) ?? "",
+    bcastPaneCount: () => [...document.querySelectorAll(".term-wrap.broadcast-active")].length,
+    lockOverlayVisible: () => !document.getElementById("lock-overlay")?.hidden,
+    lockOverlayFilter: () => getComputedStyle(document.getElementById("lock-overlay")!).backdropFilter,
+    sftpStatusText: () => document.querySelector(".sftp-panel .panel-hint")?.textContent || "",
+    sftpInfo: () => sftpPanel.getActiveSftpInfo(),
   };
 })();

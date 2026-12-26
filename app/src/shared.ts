@@ -41,6 +41,12 @@ export type ConnectionProfile = {
   tmuxSession?: string;
   /** 接回后开启 tmux mouse on 并透传鼠标事件（tmux 模式下默认 true） */
   tmuxMouse?: boolean;
+  /** 国家/地区代码（ISO-3166 两位大写，如 CN/US/HK），手动维护 */
+  countryCode?: string;
+  /** 自定义标签（最多 8 个） */
+  tags?: string[];
+  /** 环境级别：prod 会话启用高危命令拦截 */
+  envLevel?: "prod" | "staging" | "dev";
 };
 
 export const DEFAULT_TMUX_SESSION = "rusterm";
@@ -101,7 +107,40 @@ export type AppSettings = {
   rightClickPaste: boolean;
   /** PTY 原始输出落盘到 userData/session-logs/（默认关） */
   sessionLogEnabled: boolean;
+  /** OSC 52 远端写本机剪贴板（默认开，禁止远端读取） */
+  osc52Enabled: boolean;
+  /** 终端 cd 时经 OSC 7 同步 SFTP 目录（默认关） */
+  osc7FollowEnabled: boolean;
+  /** 关键字正则高亮 */
+  highlightEnabled: boolean;
+  highlightRules: HighlightRule[];
+  /** 生产高危命令拦截正则列表 */
+  commandGuardPatterns: string[];
+  /** 锁屏 PIN 的 scrypt 哈希（salt$hash），无则空 */
+  lockPinHash?: string;
+  /** 锁屏 PIN 是否已启用 */
+  lockPinEnabled?: boolean;
 };
+
+export type HighlightRule = { id: string; pattern: string; color: string; bg?: string; enabled: boolean };
+
+export const DEFAULT_HIGHLIGHT_RULES: HighlightRule[] = [
+  { id: "err", pattern: "\\b(ERROR|FATAL|CRITICAL|panic)\\b", color: "#f85149", enabled: true },
+  { id: "warn", pattern: "\\b(WARN|WARNING)\\b", color: "#d29922", enabled: true },
+  { id: "ok", pattern: "\\b(OK|SUCCESS|DONE)\\b", color: "#3fb950", enabled: true },
+  { id: "ip", pattern: "\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b", color: "#58a6ff", enabled: true },
+  { id: "http5", pattern: "\\b5\\d{2}\\b", color: "#f85149", enabled: true },
+  { id: "http2", pattern: "\\b200\\b", color: "#3fb950", enabled: true },
+];
+
+export const DEFAULT_GUARD_PATTERNS: string[] = [
+  "\\brm\\s+-[^\\s]*r[^\\s]*f|\\brm\\s+-[^\\s]*f[^\\s]*r",
+  "\\bmkfs(?:\\.[a-z0-9]+)?\\b",
+  "\\bdd\\s+[^\\n]*of=/dev/"
+  , ":\\(\\)\\s*\\{.*\\};:",
+  "\\b(reboot|poweroff|shutdown)\\b",
+  "\\biptables\\s+-F\\b",
+];
 
 export type Snippet = {
   id: string;
@@ -218,6 +257,12 @@ export function sanitizeProfile(raw: unknown): ConnectionProfile | null {
   if (typeof item.passphraseId === "string" && item.passphraseId.trim()) profile.passphraseId = item.passphraseId.trim();
   if (typeof item.proxyJump === "string" && item.proxyJump.trim()) profile.proxyJump = item.proxyJump.trim();
   if (typeof item.group === "string" && item.group.trim()) profile.group = item.group.trim();
+  if (typeof item.countryCode === "string" && /^[A-Za-z]{2}$/.test(item.countryCode.trim())) profile.countryCode = item.countryCode.trim().toUpperCase();
+  if (Array.isArray(item.tags)) {
+    const tags = [...new Set(item.tags.filter((t): t is string => typeof t === "string").map((t) => t.trim()).filter(Boolean))].slice(0, 8);
+    if (tags.length) profile.tags = tags;
+  }
+  if (item.envLevel === "prod" || item.envLevel === "staging" || item.envLevel === "dev") profile.envLevel = item.envLevel;
   if (typeof item.startupCommand === "string" && item.startupCommand.trim()) {
     profile.startupCommand = item.startupCommand.trim();
   }
@@ -353,6 +398,11 @@ export type KbdPrompt = {
 
 export type PassphrasePrompt = { id: string; keyPath?: string; attempt?: number };
 
+
+export type BatchExecRow = { profileId?: string; name: string; countryCode?: string; code: number | null; durationMs: number; stdout: string; stderr: string; error?: string };
+export type BatchPushRow = { profileId?: string; name: string; countryCode?: string; ok: boolean; bytes: number; sha256Ok?: boolean; error?: string };
+export type WorkspacePreset = { id: string; name: string; createdAt: string; workspace: WorkspaceState };
+
 export type BridgeApi = {
   getEngineState: () => Promise<EngineStateInfo>;
   onEngineState: (cb: (state: EngineStateInfo) => void) => void;
@@ -434,6 +484,26 @@ export type BridgeApi = {
   localListDir: (dir: string) => Promise<Array<{ name: string; path: string; isDir: boolean; size: number }>>;
   localMkdirp: (dir: string) => Promise<void>;
   localStat: (p: string) => Promise<{ exists: boolean; isDir: boolean; size: number }>;
+  // Phase 8
+  broadcastInput: (sessionIds: string[], text: string) => Promise<{ ok: boolean; count: number }>;
+  batchExec: (targets: Array<{ profileId?: string; connectionId?: string; label: string; countryCode?: string }>, command: string, timeoutSecs?: number) => Promise<BatchExecRow[]>;
+  batchPush: (targets: Array<{ profileId?: string; connectionId?: string; label: string; countryCode?: string }>, localPath: string, remoteDir: string) => Promise<BatchPushRow[]>;
+  exportTextReport: (defaultName: string, content: string) => Promise<{ ok: boolean; filePath?: string }>;
+  statsNow: (connectionId: string) => Promise<ServerStats>;
+  sftpTransfer: (params: { id: string; sftpId: string; remotePath: string; dstConnectionId: string; dstRemotePath: string; overwrite: boolean }) => Promise<unknown>;
+  listConnectedTargets: () => Promise<Array<{ connectionId: string; profileId?: string; label: string }>>;
+  pickFile: (title?: string) => Promise<string | null>;
+  sftpEditOpen: (params: { sftpId: string; remotePath: string; fileName: string }) => Promise<{ ok: boolean; localPath?: string; error?: string }>;
+  sftpEditClose: (localPath: string) => Promise<void>;
+  listWorkspacePresets: () => Promise<WorkspacePreset[]>;
+  saveWorkspacePreset: (preset: { id?: string; name: string; workspace: WorkspaceState }) => Promise<{ ok: boolean; presets: WorkspacePreset[] }>;
+  deleteWorkspacePreset: (id: string) => Promise<{ ok: boolean; presets: WorkspacePreset[] }>;
+  addHistoryCommand: (profileId: string | undefined, group: string | undefined, command: string) => Promise<void>;
+  searchHistoryCommands: (query: string, limit?: number) => Promise<Array<{ command: string; group?: string; ts: number }>>;
+  setLockPin: (pin: string | null) => Promise<{ ok: boolean; error?: string }>;
+  lockEnter: () => Promise<void>;
+  lockVerify: (pin: string) => Promise<boolean>;
+  getLockState: () => Promise<{ locked: boolean; hasPin: boolean }>;
   /** 供旧脚本/兼容检查保留（不返回敏感数据） */
   getEnginePort?: () => Promise<number | null>;
 };

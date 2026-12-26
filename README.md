@@ -79,9 +79,29 @@ scp -i ~/.ssh/rterm_1panel root@192.168.2.227:/root/work/RusTerm/engine/target/r
 - [docs/RELEASE.md](docs/RELEASE.md)：发布检查清单（CI、产物核对、打包冒烟、GitHub Release 与检查更新验收）
 - [docs/STYLE.md](docs/STYLE.md)：界面风格参考（提取自 Argus 应用视觉体系）
 
-## 安装与打包（0.5.0，支持 Windows + Linux；macOS 仅预留配置）
+## Phase 8（0.6.0）多机集群协同、终端与 SFTP 深度效率
 
-当前版本：`0.5.0`（桌面端版本号，见 `app/package.json`）。安装包**未代码签名**，Windows SmartScreen 可能提示「Windows 已保护你的电脑」，选「更多信息」→「仍要运行」即可。
+- **多机协同面板（右侧工具栏「协同」）**：
+  - 命令广播：支持「当前标签全部分屏」或勾选会话广播，目标窗格黄色高亮 + 角标提示，键盘输入同步分发。
+  - 批量执行（Batch Exec）：按国家/分组/标签筛选多选主机，并发执行脚本（优先复用已连会话，未连按需临时建连后关闭），展示主机/国家/退出码/耗时与可展开输出，支持导出 Markdown 报告。
+  - 批量分发（Batch Push）：选择本地脚本/配置/证书并行 SFTP 推送到多台主机指定目录，自动用远端 `sha256sum`（或 `shasum -a 256`）核对本地文件 SHA256。
+- **集群总览（Fleet Matrix）与工作区模板**：
+  - Fleet Matrix 实时展示各主机 CPU、内存、根分区磁盘、网络速率与 RTT；磁盘 >90%、持续高 CPU 或断连节点自动标红置顶，点击行直接跳转对应终端标签。
+  - 工作区模板支持将当前标签与分屏布局保存为命名模板（存 `userData/workspace-presets.json`，不含口令与回滚），按 `Ctrl+K` 快速切换。
+- **SFTP 深度联动**：开启「设置 → OSC 7 同步 SFTP 目录」后终端 `cd` 自动同步 SFTP 路径；双击远端文件（或点「直编」）下载到本地缓存并用默认编辑器打开，保存后 300ms 防抖 + SHA256 比对自动静默回传远端（保留行内「下载」按钮普通下载）；点「直传」可将文件直接流式推送到另一台已连接主机（引擎内 SFTP 管道对拷并计算 SHA256，不占用本机磁盘 IO）。
+- **终端效率与安全护栏**：
+  - 连接支持手动维护国家/地区代码（显示国旗 emoji + 国家代码）、标签与环境级别（prod/staging/dev）。
+  - 关键字正则高亮（内置 ERROR/FATAL 红、WARN 黄、OK 绿、IPv4 与状态码高亮，可在设置开关）。
+  - OSC 52 支持远端 tmux/vim 直接写本机剪贴板（严格禁止远端读取剪贴板）。
+  - `envLevel = prod` 生产会话开启高危命令护栏：输入 `rm -rf`、`mkfs`、`dd of=/dev`、`reboot`、`iptables -F` 等命令按回车会弹二次确认，取消则不会发送回车执行。
+  - `Ctrl+Alt+H` 打开跨机命令历史（自动脱敏跳过密码/私钥口令类命令），模糊检索后插入当前终端（不自动回车）。
+  - `Ctrl+Shift+L` 一键高斯模糊锁屏；主进程同步清空内存口令缓存并拒绝新连接/批量操作。可在 `settings.json` 或界面中配置 4–16 位 PIN（scrypt 哈希存储）解锁。
+
+## 安装与打包（0.6.0 工作区，支持 Windows + Linux；macOS 仅预留配置）
+
+当前工作区版本：`0.6.0`（桌面端版本号，见 `app/package.json`；`v0.5.0` 为已发布正式版）。
+
+历史发布版本 `0.5.0` 说明：安装包**未代码签名**，Windows SmartScreen 可能提示「Windows 已保护你的电脑」，选「更多信息」→「仍要运行」即可。
 
 ### Windows（NSIS 安装包 + 便携版）
 
@@ -173,6 +193,7 @@ bash scripts/pack-linux.sh
 - [x] Phase 5：Connection 与 PTY 解耦（A2）、隧道/SFTP 一级化（C）、唯一 WS 收到主进程 + MessagePort（D）；0.2.1
 - [x] Phase 6：日常手感与生产力（分屏比例/Alt 导航/Ctrl+Shift+T、OSC 标题/标签拖拽/分组/并行恢复/`startupCommand`、WebGL/会话日志、SFTP 拖拽与目录递归、Snippets 增强）+ 自包含测试 + Windows/Linux 打包与 CI + GitHub Release 检查更新（0.4.0）
 - [x] Phase 7：tmux 探测、接回与鼠标透传（`tmuxMode` auto/create、多会话选择弹窗、多窗格独立会话名、`mouse on` 透传与 Shift 选择、无 tmux 回退、恢复/自愈同路接回；0.5.0）
+- [x] Phase 8：多机协同（广播/Batch Exec/Batch Push+SHA256）、Fleet Matrix 与工作区模板、SFTP 跟随/直编/跨机直传、关键字高亮/OSC 52/生产命令护栏/历史/模糊锁屏（0.6.0）
 
 ## tmux 会话接回与鼠标（0.5.0）
 
