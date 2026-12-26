@@ -14,7 +14,8 @@ import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ws_client import Client, TemporaryAuthorizedKey, start_engine  # noqa: E402
+from ws_client import Client, start_engine  # noqa: E402
+from sshd_fixture import temporary_sshd  # noqa: E402
 
 HOST = "127.0.0.1"
 
@@ -148,9 +149,6 @@ def socks5_exchange(proxy_host, proxy_port, atyp, target_host, target_port, payl
 
 def main():
     bin_path = sys.argv[1]
-    user = os.environ.get("TEST_USER", "root")
-    key_path = os.path.join(os.path.expanduser("~"), ".ssh", "rterm_e2e_key")
-    auth = {"type": "key", "privateKeyPath": key_path}
     seq = 100
 
     def rpc(c, method, params, timeout=30, on_event=None):
@@ -159,7 +157,11 @@ def main():
         c.send_req(seq, method, params)
         return c.response(seq, timeout=timeout, on_event=on_event)
 
-    with TemporaryAuthorizedKey(key_path):
+    with temporary_sshd() as sshd:
+        user = sshd["user"]
+        key_path = sshd["key_path"]
+        s_port = sshd["port"]
+        auth = {"type": "key", "privateKeyPath": key_path}
         proc, port, token = start_engine(bin_path)
         tmpdir = tempfile.mkdtemp(prefix="rterm-stage3-")
         echo_srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), EchoHandler)
@@ -176,7 +178,7 @@ def main():
             c = Client(port, token)
             hk = c.auto_hostkey(True, remember=False)
             r = rpc(c, "session.open", {
-                "id": "s3", "host": HOST, "port": 22, "username": user,
+                "id": "s3", "host": HOST, "port": s_port, "username": user,
                 "auth": auth, "cols": 80, "rows": 24,
             }, on_event=hk)
             assert "result" in r, r
@@ -277,7 +279,7 @@ def main():
             print("OK sftp.cancel 取消进行中的传输")
 
             # 独立连接 SFTP（不复用会话）
-            r = rpc(c, "sftp.connect", {"id": "fs2", "host": HOST, "port": 22, "username": user, "auth": auth}, on_event=hk)
+            r = rpc(c, "sftp.connect", {"id": "fs2", "host": HOST, "port": s_port, "username": user, "auth": auth}, on_event=hk)
             assert "result" in r, r
             rpc(c, "sftp.disconnect", {"id": "fs2"}, on_event=hk)
 
@@ -355,7 +357,7 @@ def main():
 
             # 8) A2：Connection 解耦 —— 同一 connectionId 开两个 PTY + SFTP + 隧道，关 PTY 不影响兄弟通道
             r = rpc(c, "connection.open", {
-                "host": HOST, "port": 22, "username": user, "auth": auth, "keepaliveSecs": 30,
+                "host": HOST, "port": s_port, "username": user, "auth": auth, "keepaliveSecs": 30,
             }, on_event=hk)
             assert "result" in r and r["result"]["connectionId"], r
             cid = r["result"]["connectionId"]

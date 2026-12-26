@@ -1,4 +1,4 @@
-# Pack RusTerm for Windows: NSIS installer + portable exe.
+﻿# Pack RusTerm for Windows: NSIS installer + portable exe.
 # Requires dist/rus-term-engine.exe (built on the LAN builder; this machine does not run cargo).
 $ErrorActionPreference = "Stop"
 
@@ -18,7 +18,9 @@ try {
     exit $LASTEXITCODE
   }
 
-  npx electron-builder --win nsis portable
+  # 按平台指定 extraResources，避免 Linux 构建残留旧配置；Windows 打包显式传 exe 路径
+  $env:RUS_TERM_ENGINE_FILE = "rus-term-engine.exe"
+  npx electron-builder --win nsis portable --config electron-builder.config.cjs
   if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
   }

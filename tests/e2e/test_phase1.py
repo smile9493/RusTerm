@@ -10,15 +10,16 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ws_client import Client, WS, TemporaryAuthorizedKey, start_engine  # noqa: E402
+from ws_client import Client, WS, start_engine  # noqa: E402
+from sshd_fixture import temporary_sshd  # noqa: E402
 
 HOST = "127.0.0.1"
 
 
-def run_open(c, seq, id_, auth, on_event=None, timeout=25):
+def run_open(c, seq, id_, auth, on_event=None, timeout=25, port=22, user="root"):
     c.send_req(seq, "session.open", {
-        "id": id_, "host": HOST, "port": 22,
-        "username": os.environ.get("TEST_USER", "root"),
+        "id": id_, "host": HOST, "port": port,
+        "username": user,
         "auth": auth, "cols": 80, "rows": 24,
     })
     return c.response(seq, timeout=timeout, on_event=on_event)
@@ -26,10 +27,10 @@ def run_open(c, seq, id_, auth, on_event=None, timeout=25):
 
 def main():
     bin_path = sys.argv[1]
-    key_path = os.path.join(os.path.expanduser("~"), ".ssh", "rterm_e2e_key")
-
-    with TemporaryAuthorizedKey(key_path):
-        proc, port, token = start_engine(bin_path)
+    with temporary_sshd() as sshd:
+        key_path = sshd["key_path"]
+        s_port, s_user = sshd["port"], sshd["user"]
+        proc, port, token = start_engine(bin_path, env_extra={"HOME": sshd["home"]})
         try:
             for bad in (None, "wrong-token"):
                 try:
@@ -48,7 +49,7 @@ def main():
 
             pw = os.environ.get("TEST_SSH_PW")
             if pw:
-                r = run_open(c, 2, "pw", {"type": "password", "password": pw}, hk)
+                r = run_open(c, 2, "pw", {"type": "password", "password": pw}, hk, port=s_port, user=s_user)
                 assert "result" in r, r
                 print("OK 口令认证打开会话:", r["result"])
                 c.send_req(3, "session.close", {"id": "pw"})
@@ -57,7 +58,7 @@ def main():
                     lambda cl: any(e["event"] == "session.exit" and e["data"]["id"] == "pw" for e in cl.events),
                     10, hk)
 
-            r = run_open(c, 10, "k1", {"type": "key", "privateKeyPath": key_path}, hk)
+            r = run_open(c, 10, "k1", {"type": "key", "privateKeyPath": key_path}, hk, port=s_port, user=s_user)
             assert "result" in r, r
             ch = r["result"]["channel"]
             print("OK 公钥认证打开会话:", r["result"])
@@ -85,7 +86,7 @@ def main():
             assert [e for e in c.events if e["event"] == "session.exit"][-1]["data"]["code"] == 0
             print("OK session.exit code=0")
 
-            r = run_open(c, 20, "bad", {"type": "key", "privateKeyPath": "/nonexistent-key"}, hk)
+            r = run_open(c, 20, "bad", {"type": "key", "privateKeyPath": "/nonexistent-key"}, hk, port=s_port, user=s_user)
             assert "error" in r and r["error"]["code"] == -32000, r
             print("OK 失败认证返回 -32000")
 

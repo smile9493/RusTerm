@@ -197,11 +197,14 @@ class Client:
         self.ws.close()
 
 
-def start_engine(bin_path, cwd=None):
+def start_engine(bin_path, cwd=None, env_extra=None):
     """以子进程启动引擎并保持 stdin 打开，返回 (proc, port, token)。"""
+    env = os.environ.copy()
+    if env_extra:
+        env.update(env_extra)
     proc = subprocess.Popen(
         [bin_path], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=open("/tmp/rterm-e2e-engine.err", "wb"), text=True, cwd=cwd,
+        stderr=open("/tmp/rterm-e2e-engine.err", "wb"), text=True, cwd=cwd, env=env,
     )
     line = proc.stdout.readline()
     info = json.loads(line)
