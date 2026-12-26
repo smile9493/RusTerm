@@ -143,10 +143,29 @@
             <input id="f-group" placeholder="如 生产环境 / 个人" autocomplete="off" />
           </div>
           <div class="field">
-            <label for="f-startup-cmd">启动命令（可选）</label>
-            <input id="f-startup-cmd" placeholder="如 tmux new -As rusterm" autocomplete="off" />
+            <label for="f-startup-cmd">启动命令（可选，接回 tmux 后发送）</label>
+            <input id="f-startup-cmd" placeholder="如 htop（也可直接填任意命令）" autocomplete="off" />
           </div>
         </div>
+
+        <div class="row">
+          <div class="field">
+            <label for="f-tmux-mode">tmux 接入（可选）</label>
+            <select id="f-tmux-mode">
+              <option value="off">不使用 tmux（默认）</option>
+              <option value="auto">自动探测并接回已有会话</option>
+              <option value="create">直接新建 / 附着指定会话</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="f-tmux-session">tmux 会话名</label>
+            <input id="f-tmux-session" placeholder="rusterm" autocomplete="off" />
+          </div>
+        </div>
+        <label class="checkbox" id="f-tmux-mouse-row">
+          <input id="f-tmux-mouse" type="checkbox" checked />
+          <span>接回 tmux 后开启鼠标（Shift+拖动可选中复制）</span>
+        </label>
 
         <label class="checkbox">
           <input id="f-save" type="checkbox" />

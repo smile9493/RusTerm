@@ -29,7 +29,27 @@ export type ConnectionProfile = {
   group?: string;
   /** PTY attach 成功后自动发送的命令（如 tmux new -As rusterm），前端行为 */
   startupCommand?: string;
+  /** tmux 会话接入模式（Phase 7）：off=不处理（默认），auto=优先接回已有会话，create=直接新建/附着指定会话 */
+  tmuxMode?: "off" | "auto" | "create";
+  /** tmux 会话名（缺省 rusterm），仅允许字母数字与 _-. */
+  tmuxSession?: string;
+  /** 接回后开启 tmux mouse on 并透传鼠标事件（tmux 模式下默认 true） */
+  tmuxMouse?: boolean;
 };
+
+export const DEFAULT_TMUX_SESSION = "rusterm";
+
+export function sanitizeTmuxSessionName(raw: unknown): string {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (/^[A-Za-z0-9_.-]{1,64}$/.test(trimmed)) return trimmed;
+  }
+  return DEFAULT_TMUX_SESSION;
+}
+
+export function sanitizeTmuxMode(raw: unknown): "off" | "auto" | "create" {
+  return raw === "auto" || raw === "create" || raw === "off" ? raw : "off";
+}
 
 /** vault:list 返回项：只暴露是否存在凭据，绝不回传明文 */
 export type StoredProfileSummary = ConnectionProfile & {
@@ -170,6 +190,18 @@ export function sanitizeProfile(raw: unknown): ConnectionProfile | null {
   if (typeof item.group === "string" && item.group.trim()) profile.group = item.group.trim();
   if (typeof item.startupCommand === "string" && item.startupCommand.trim()) {
     profile.startupCommand = item.startupCommand.trim();
+  }
+  const tmuxMode = sanitizeTmuxMode(item.tmuxMode);
+  if (tmuxMode !== "off") {
+    profile.tmuxMode = tmuxMode;
+    profile.tmuxSession = sanitizeTmuxSessionName(item.tmuxSession);
+    profile.tmuxMouse = item.tmuxMouse !== false;
+  } else {
+    if (item.tmuxMode === "off") profile.tmuxMode = "off";
+    if (typeof item.tmuxSession === "string" && item.tmuxSession.trim()) {
+      profile.tmuxSession = sanitizeTmuxSessionName(item.tmuxSession);
+    }
+    if (typeof item.tmuxMouse === "boolean") profile.tmuxMouse = item.tmuxMouse;
   }
   if (Array.isArray(item.tunnels)) {
     const specs: TunnelSpec[] = [];

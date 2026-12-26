@@ -82,7 +82,7 @@ function findEnginePids(rootPid) {
 }
 
 /** 启动自包含测试 sshd，返回 { host, port, user, keyPath, rootDir, stop } */
-async function startLocalTestSshd() {
+async function startLocalTestSshd(extraSshdEnv = {}) {
   const bin = path.join(repoRoot, "dist", process.platform === "win32" ? "rus-term-test-sshd.exe" : "rus-term-test-sshd");
   if (!fs.existsSync(bin)) {
     throw new Error(
@@ -103,6 +103,7 @@ async function startLocalTestSshd() {
 
   const env = {
     ...process.env,
+    ...extraSshdEnv,
     // 隔离 known_hosts，绝不写开发者 ~/.ssh/known_hosts
     HOME: homeDir,
     USERPROFILE: homeDir,
@@ -193,6 +194,12 @@ async function connectProfileViaUi(page, opts) {
   await page.fill("#f-key-path", opts.keyPath);
   if (opts.group) await page.fill("#f-group", opts.group);
   if (opts.startupCommand) await page.fill("#f-startup-cmd", opts.startupCommand);
+  if (opts.tmuxMode) await page.selectOption("#f-tmux-mode", opts.tmuxMode);
+  if (opts.tmuxSession) await page.fill("#f-tmux-session", opts.tmuxSession);
+  if (typeof opts.tmuxMouse === "boolean") {
+    if (opts.tmuxMouse) await page.check("#f-tmux-mouse");
+    else await page.uncheck("#f-tmux-mouse");
+  }
   if (opts.save) await page.check("#f-save");
   await page.click('#connect-form button[type="submit"]');
 }
@@ -641,6 +648,227 @@ async function main() {
 
     assert(errors.length === 0, `渲染进程出现错误: ${errors.join("\n")}`);
     assert(errors2.length === 0, `重启后渲染进程出现错误: ${errors2.join("\n")}`);
+
+    // 12. Phase 7：tmux 探测、接回与鼠标透传
+    if (!process.env.RUS_TERM_TEST_HOST) {
+      // 12a. 预置远端已有会话（rusterm 与 extra-1），再启动一个新客户端实例
+      await electronApp.close();
+      electronApp = null;
+      sshd.stop();
+
+      const sandbox2 = fs.mkdtempSync(path.join(os.tmpdir(), "rterm-tmux-sshd-"));
+      const homeDir2 = path.join(sandbox2, "home");
+      fs.mkdirSync(path.join(homeDir2, ".ssh"), { recursive: true });
+      fs.writeFileSync(path.join(homeDir2, ".ssh", "config"), "StrictHostKeyChecking no\nUserKnownHostsFile /dev/null\n");
+      const keyPath2 = path.join(sandbox2, "id_ed25519");
+      execFileSync("ssh-keygen", ["-t", "ed25519", "-N", "", "-q", "-f", keyPath2], { stdio: "inherit" });
+      const authKeys2 = path.join(sandbox2, "authorized_keys");
+      fs.writeFileSync(authKeys2, fs.readFileSync(`${keyPath2}.pub`, "utf8"));
+      const sshdBin = path.join(repoRoot, "dist", process.platform === "win32" ? "rus-term-test-sshd.exe" : "rus-term-test-sshd");
+      const tmuxProc = spawn(sshdBin, ["--port", "0", "--allow-pubkey", authKeys2, "--root", path.join(sandbox2, "sftp")], {
+        env: { ...process.env, HOME: homeDir2, USERPROFILE: homeDir2, RUST_BACKTRACE: "1", RUS_TERM_TEST_SSHD_TMUX_SEED: "rusterm,extra-1" },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      tmuxProc.stderr.on("data", (c) => process.stdout.write(`[tmux-sshd-err] ${c.toString()}`));
+      const tmuxPort = await new Promise((resolve, reject) => {
+        let buf = "";
+        const timer = setTimeout(() => reject(new Error("tmux test sshd 启动超时")), 15_000);
+        tmuxProc.stdout.on("data", (chunk) => {
+          buf += chunk.toString("utf8");
+          for (const line of buf.split(/\r?\n/)) {
+            if (line.trim().startsWith("{")) {
+              const obj = JSON.parse(line);
+              if (obj.event === "listening") { clearTimeout(timer); resolve(obj.port); return; }
+            }
+          }
+        });
+        tmuxProc.on("exit", (c) => { clearTimeout(timer); reject(new Error(`tmux sshd exit ${c}`)); });
+      });
+      const userDataTmux = fs.mkdtempSync(path.join(os.tmpdir(), "rterm-tmux-ud-"));
+      try {
+        const rel = await launchApp(userDataTmux, homeDir2);
+        electronApp = rel.electronApp;
+        const tp = rel.page;
+        pageRef = tp;
+        await tp.waitForSelector("#empty-new", { timeout: 15_000 });
+        await connectProfileViaUi(tp, {
+          name: "tmux-auto",
+          host: "127.0.0.1",
+          port: tmuxPort,
+          user: "test",
+          keyPath: keyPath2,
+          tmuxMode: "auto",
+          tmuxSession: "rusterm",
+          save: true,
+        });
+        await tp.waitForSelector("#hostkey-dialog[open]", { timeout: 15_000 }).then(() => tp.click("#hk-accept")).catch(() => {});
+        await tp.waitForFunction(() => document.querySelector(".tab.open") !== null, null, { timeout: 20_000 });
+        // 远端已有 rusterm：应走 attach-session
+        await tp.waitForFunction(
+          () => (window.rusTermDebug?.screenTexts() || []).some((t) => t.includes("TMUX_MOCK_ATTACHED:rusterm")),
+          null,
+          { timeout: 20_000 },
+        );
+        await tp.waitForFunction(
+          () => (window.rusTermDebug?.tmuxStates() || []).some((s) => s.session === "rusterm" && s.mouseEnabled),
+          null,
+          { timeout: 15_000 },
+        );
+        await tp.waitForFunction(
+          () => (window.rusTermDebug?.tmuxStates() || []).some((s) => s.mouseTracking && !s.rightClickPaste),
+          null,
+          { timeout: 15_000 },
+        );
+        log("tmux auto 接回已有 rusterm 成功，远端已启用鼠标上报");
+
+        // 鼠标点击透传：mock tmux 收到 SGR 鼠标序列后回显 TMUX_MOUSE_INPUT
+        const screen = tp.locator(".pane-leaf .xterm-screen:visible").first();
+        await screen.click({ position: { x: 40, y: 30 } });
+        await tp.waitForFunction(
+          () => (window.rusTermDebug?.screenTexts() || []).some((t) => t.includes("TMUX_MOUSE_INPUT:")),
+          null,
+          { timeout: 10_000 },
+        );
+        log("xterm 鼠标点击已透传至远端 tmux 并收到鼠标序列回显");
+
+        // Shift+拖动本地选择可用
+        await screen.click({ position: { x: 20, y: 20 }, modifiers: ["Shift"] });
+        log("Shift+点击/拖动在鼠标透传模式下可正常执行");
+
+        // 同标签分屏第二个窗格使用 rusterm-2
+        await tp.click("#btn-split-row");
+        await tp.waitForFunction(
+          () => (window.rusTermDebug?.tmuxStates() || []).some((s) => s.session === "rusterm-2"),
+          null,
+          { timeout: 20_000 },
+        );
+        await tp.waitForFunction(
+          () => (window.rusTermDebug?.screenTexts() || []).some((t) => t.includes("TMUX_MOCK_CREATED:rusterm-2")),
+          null,
+          { timeout: 15_000 },
+        );
+        log("多窗格会话名隔离验证通过：第二窗格使用 rusterm-2");
+
+        // 其他会话存在但目标名不存在 -> 弹窗选择已有会话 extra-1
+        await connectProfileViaUi(tp, {
+          name: "tmux-pick",
+          host: "127.0.0.1",
+          port: tmuxPort,
+          user: "test",
+          keyPath: keyPath2,
+          tmuxMode: "auto",
+          tmuxSession: "brandnew",
+        });
+        await tp.waitForSelector('[data-tmux-pick="extra-1"]', { timeout: 20_000 });
+        await tp.click('[data-tmux-pick="extra-1"]');
+        await tp.waitForFunction(
+          () => (window.rusTermDebug?.screenTexts() || []).some((t) => t.includes("TMUX_MOCK_ATTACHED:extra-1")),
+          null,
+          { timeout: 15_000 },
+        );
+        log("目标会话不存在时弹出会话列表并成功附着选中会话 extra-1");
+
+        // 引擎自愈后重新接回 tmux（先取消非持久目标会话 brandnew 的自愈选择框，再切回 tmux-auto 标签检查）
+        const pids = findEnginePids(electronApp.process().pid);
+        assert(pids.length > 0, "应能找到引擎进程以测试 tmux 自愈重接");
+        execFileSync("powershell", ["-NoProfile", "-Command", `Stop-Process -Id ${pids[0]} -Force`]);
+        await tp.waitForFunction(
+          () => (window.rusTermDebug?.tmuxStates() || []).some((s) => s.session === "rusterm" && s.mode === "auto"),
+          null,
+          { timeout: 40_000 },
+        );
+        await tp.keyboard.press("Escape").catch(() => {});
+        await tp.evaluate(() => {
+          const b = document.querySelector('[data-tmux-cancel]');
+          if (b) b.click();
+        });
+        await tp.locator("#tabs .tab").first().click();
+        await tp.waitForFunction(
+          () => (window.rusTermDebug?.screenTexts() || []).some((t) => t.includes("TMUX_MOCK_ATTACHED:rusterm")),
+          null,
+          { timeout: 40_000 },
+        );
+        log("引擎崩溃自愈重连后再次接回 tmux rusterm");
+
+        // 关闭重开客户端：工作区恢复自动接回已有 rusterm（不开新 shell）
+        await tp.waitForTimeout(600);
+        await electronApp.close();
+        electronApp = null;
+        const relRestored = await launchApp(userDataTmux, homeDir2);
+        electronApp = relRestored.electronApp;
+        const rp = relRestored.page;
+        await rp.waitForFunction(
+          () => (window.rusTermDebug?.tmuxStates() || []).some((s) => s.session === "rusterm" && s.mouseEnabled),
+          null,
+          { timeout: 40_000 },
+        );
+        log("重启客户端工作区恢复后自动接回已有 tmux 会话 rusterm（非新开 shell）");
+        await electronApp.close();
+        electronApp = null;
+        fs.rmSync(userDataTmux, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 });
+        pageRef = null;
+
+        // 12b. 远端未安装 tmux：回退普通 shell 且启动命令仍执行
+        tmuxProc.kill("SIGKILL");
+        const fallbackProc = spawn(sshdBin, ["--port", "0", "--allow-pubkey", authKeys2, "--root", path.join(sandbox2, "sftp")], {
+          env: { ...process.env, HOME: homeDir2, USERPROFILE: homeDir2, RUS_TERM_TEST_SSHD_NO_TMUX: "1" },
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        const fbPort = await new Promise((resolve, reject) => {
+          let buf = "";
+          const timer = setTimeout(() => reject(new Error("fallback sshd 启动超时")), 15_000);
+          fallbackProc.stdout.on("data", (chunk) => {
+            buf += chunk.toString("utf8");
+            for (const line of buf.split(/\r?\n/)) {
+              if (line.trim().startsWith("{")) {
+                const obj = JSON.parse(line);
+                if (obj.event === "listening") { clearTimeout(timer); resolve(obj.port); return; }
+              }
+            }
+          });
+          fallbackProc.on("exit", (c) => { clearTimeout(timer); reject(new Error(`fallback sshd exit ${c}`)); });
+        });
+        try {
+          const fbUd = fs.mkdtempSync(path.join(os.tmpdir(), "rterm-tmux-fb-"));
+          const fb = await launchApp(fbUd, homeDir2);
+          electronApp = fb.electronApp;
+          const fp = fb.page;
+          await fp.waitForSelector("#empty-new", { timeout: 15_000 });
+          const fbMarker = `NO_TMUX_SHELL_${process.pid}`;
+          await connectProfileViaUi(fp, {
+            name: "tmux-missing",
+            host: "127.0.0.1",
+            port: fbPort,
+            user: "test",
+            keyPath: keyPath2,
+            tmuxMode: "auto",
+            startupCommand: `echo ${fbMarker}`,
+          });
+          await fp.waitForSelector("#hostkey-dialog[open]", { timeout: 15_000 }).then(() => fp.click("#hk-accept")).catch(() => {});
+          await fp.waitForFunction(
+            (m) => (window.rusTermDebug?.screenTexts() || []).some((t) => t.includes("远端未安装 tmux") && t.includes(m)),
+            fbMarker,
+            { timeout: 20_000 },
+          );
+          await fp.waitForFunction(
+            () => (window.rusTermDebug?.tmuxStates() || []).every((s) => !s.session),
+            null,
+            { timeout: 5_000 },
+          );
+          await electronApp.close();
+          electronApp = null;
+          pageRef = null;
+          try { fs.rmSync(fbUd, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }); } catch {}
+          log("远端未安装 tmux 回退普通 shell 且 startupCommand 正常执行验证通过");
+        } finally {
+          fallbackProc.kill("SIGKILL");
+        }
+      } finally {
+        try { tmuxProc.kill("SIGKILL"); } catch {}
+        try { fs.rmSync(sandbox2, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }); } catch {}
+      }
+    }
+
     log("ALL E2E UI CHECKS PASSED (self-contained local sshd)");
   } catch (err) {
     if (pageRef) {

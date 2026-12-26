@@ -7,6 +7,12 @@ import { TunnelPanel } from "./tunnel-panel";
 import { applyUiTheme } from "./theme";
 import { choiceDialog, confirmDialog } from "./ui-dialog";
 import {
+  enableRemoteTmuxMouse,
+  pickTmuxSessionDialog,
+  probeRemoteTmux,
+  tmuxSessionNameForPane,
+} from "./tmux";
+import {
   clampRatio,
   emptyWorkspace,
   layoutPaneKeys,
@@ -69,6 +75,9 @@ const f = {
   proxyJump: el<HTMLInputElement>("f-proxy-jump"),
   group: el<HTMLInputElement>("f-group"),
   startupCommand: el<HTMLInputElement>("f-startup-cmd"),
+  tmuxMode: el<HTMLSelectElement>("f-tmux-mode"),
+  tmuxSession: el<HTMLInputElement>("f-tmux-session"),
+  tmuxMouse: el<HTMLInputElement>("f-tmux-mouse"),
   save: el<HTMLInputElement>("f-save"),
   hint: el<HTMLDivElement>("f-hint"),
 };
@@ -241,23 +250,112 @@ async function openPtyOnView(
       rows: rows > 0 ? rows : 30,
       profileName: view.profile.name || view.profile.host,
     });
+    view.tmuxSessionName = null;
+    view.tmuxMouseEnabled = false;
     view.attach(res.channel, view.id === activeSessionId());
     const bootCmd = view.profile.startupCommand?.trim();
-    if (bootCmd) {
-      // 前端行为：PTY attach 成功后发送启动命令并回车（如 tmux new -As rusterm）
+    const tmuxMode = view.profile.tmuxMode ?? "off";
+    const runStartupLater = (delay: number) => {
+      if (!bootCmd) return;
       setTimeout(() => {
         if (view.state === "open") view.sendInput(`${bootCmd}\r`);
-      }, 80);
-    }
+      }, delay);
+    };
     if (view.id === activeSessionId()) setSessionStatus(view.profile.name || targetLabel(view.profile));
     renderTabs();
     syncPaneTitles();
     syncPanelsToActive();
+
+    if (tmuxMode !== "auto" && tmuxMode !== "create") {
+      // 与 0.4.0 完全一致：仅延时 80ms 发送 startupCommand
+      runStartupLater(80);
+      return true;
+    }
+
+    // 异步探测与接回（不阻塞 openPtyOnView 返回）
+    void setupTmuxForView(bridge, view, connectionId, tmuxMode, runStartupLater);
     return true;
   } catch (err) {
     view.fail(String(err));
     return false;
   }
+}
+
+async function setupTmuxForView(
+  bridge: BridgeApi,
+  view: SessionView,
+  connectionId: string,
+  tmuxMode: "auto" | "create",
+  runStartupLater: (delay: number) => void,
+): Promise<void> {
+  const tab = findTabBySession(view.id);
+  const leaves = tab ? collectLeaves(tab.layout) : [];
+  const paneIndex = Math.max(0, leaves.indexOf(view.id));
+  let targetName = tmuxSessionNameForPane(view.profile, paneIndex);
+
+  let installed = false;
+  let sessions: import("./tmux").TmuxSessionEntry[] = [];
+  try {
+    const probed = await probeRemoteTmux(bridge, connectionId);
+    installed = probed.installed;
+    sessions = probed.sessions;
+  } catch {
+    installed = false;
+  }
+  if (view.state !== "open") return;
+
+  let attachCmd: string | null = null;
+  if (!installed) {
+    view.notice("[tmux] 远端未安装 tmux，已回退普通 shell");
+    if (view.id === activeSessionId()) {
+      setSessionStatus(`${view.profile.name || targetLabel(view.profile)} · 未安装 tmux 已回退`);
+    }
+  } else {
+    const exists = sessions.some((s) => s.name === targetName);
+    if (tmuxMode === "create") {
+      attachCmd = `tmux new-session -A -s ${targetName}`;
+    } else if (exists) {
+      attachCmd = `tmux attach-session -t ${targetName}`;
+    } else if (sessions.length === 0) {
+      attachCmd = `tmux new-session -s ${targetName}`;
+    } else if (paneIndex === 0) {
+      const picked = await pickTmuxSessionDialog(targetName, sessions);
+      if (view.state !== "open") return;
+      if (picked === null) {
+        view.notice("[tmux] 已取消会话接回，停留在普通 shell");
+      } else if (picked === "") {
+        attachCmd = `tmux new-session -s ${targetName}`;
+      } else {
+        targetName = picked;
+        attachCmd = `tmux attach-session -t ${targetName}`;
+      }
+    } else {
+      attachCmd = `tmux new-session -s ${targetName}`;
+    }
+  }
+
+  if (!attachCmd) {
+    runStartupLater(80);
+    return;
+  }
+
+  const finalName = targetName;
+  const finalCmd = attachCmd;
+  setTimeout(() => {
+    if (view.state !== "open") return;
+    view.sendInput(`${finalCmd}\r`);
+    view.tmuxSessionName = finalName;
+    if (view.profile.tmuxMouse !== false) {
+      setTimeout(() => {
+        if (view.state !== "open") return;
+        void enableRemoteTmuxMouse(bridge, connectionId, finalName).then((ok) => {
+          view.tmuxMouseEnabled = ok;
+          if (!ok) view.notice(`[tmux] 会话 ${finalName} 开启鼠标模式失败`);
+        });
+      }, 450);
+    }
+    runStartupLater(600);
+  }, 120);
 }
 
 /** 引擎重启后按标签重登 Connection，再把每个窗格挂为新 PTY（主进程持有凭据，渲染进程不传口令） */
@@ -606,6 +704,9 @@ function resetForm(): void {
   f.proxyJump.value = "";
   f.group.value = "";
   f.startupCommand.value = "";
+  f.tmuxMode.value = "off";
+  f.tmuxSession.value = "";
+  f.tmuxMouse.checked = true;
   f.save.checked = false;
   f.hint.textContent = "";
   setAuthKind("password");
@@ -622,6 +723,9 @@ function fillForm(profile: ConnectionProfile): void {
   f.proxyJump.value = profile.proxyJump ?? "";
   f.group.value = profile.group ?? "";
   f.startupCommand.value = profile.startupCommand ?? "";
+  f.tmuxMode.value = profile.tmuxMode ?? "off";
+  f.tmuxSession.value = profile.tmuxSession ?? "";
+  f.tmuxMouse.checked = profile.tmuxMouse !== false;
   f.save.checked = true;
   setAuthKind(profile.authKind);
 }
@@ -656,6 +760,9 @@ async function submitConnect(): Promise<void> {
     proxyJump: f.proxyJump.value.trim() || undefined,
     group: f.group.value.trim() || undefined,
     startupCommand: f.startupCommand.value.trim() || undefined,
+    tmuxMode: f.tmuxMode.value as "off" | "auto" | "create",
+    tmuxSession: f.tmuxSession.value.trim() || undefined,
+    tmuxMouse: f.tmuxMouse.checked,
   };
   if (editingProfileId) {
     profile.id = editingProfileId;
@@ -1401,6 +1508,8 @@ document.getElementById("terminal-host")?.addEventListener("contextmenu", (event
   const view = activeSessionView();
   if (!view || view.state !== "open") return;
   event.preventDefault();
+  // tmux 鼠标透传期间右键交给终端（本地菜单/粘贴改由 Shift+右键或菜单入口触发）
+  if (view.mouseTrackingActive && !event.shiftKey) return;
   if (view.rightClickPasteEnabled) {
     view.pasteClipboard();
     return;
@@ -1753,6 +1862,15 @@ void (async () => {
     closedCount: () => closedTabStack.length,
     paneTitles: () => [...sessions.values()].map((v) => ({ id: v.id, title: v.title, state: v.state, webgl: v.hasWebgl })),
     screenTexts: () => [...sessions.values()].filter((v) => v.el.offsetParent !== null).map((v) => v.screenText()),
+    tmuxStates: () =>
+      [...sessions.values()].map((v) => ({
+        id: v.id,
+        session: v.tmuxSessionName,
+        mouseEnabled: v.tmuxMouseEnabled,
+        mouseTracking: v.mouseTrackingActive,
+        rightClickPaste: v.rightClickPasteEnabled,
+        mode: v.profile.tmuxMode ?? "off",
+      })),
     uploadPaths: (paths: string[]) => sftpPanel.uploadLocalPaths(paths),
     activePane: () => activeSessionId(),
   };

@@ -219,8 +219,18 @@ export class SessionView {
     }
   }
 
+  /** tmux 接回状态（仅前端可观测标记，不影响终端语义） */
+  tmuxSessionName: string | null = null;
+  tmuxMouseEnabled = false;
+
+  /** 远端（如 tmux）是否开启了鼠标上报 */
+  get mouseTrackingActive(): boolean {
+    return this.term.modes.mouseTrackingMode !== "none";
+  }
+
   get rightClickPasteEnabled(): boolean {
-    return this.settings.rightClickPaste;
+    // tmux 鼠标开启期间右键交给终端，不直接触发本地粘贴
+    return this.settings.rightClickPaste && !this.mouseTrackingActive;
   }
 
   get title(): string {
