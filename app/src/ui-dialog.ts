@@ -1,5 +1,15 @@
 /** Electron 渲染进程不支持原生 window.prompt / confirm，使用应用内 Argus 风格对话框替代。 */
 
+/** 挂到当前打开的原生 <dialog> 内（modal <dialog> 在 top layer 会拦截非子树指针事件），否则挂 body */
+function mountTopLayer(overlay: HTMLDivElement): () => void {
+  const openDialogs = document.querySelectorAll("dialog[open]");
+  const parent = openDialogs.length > 0 ? openDialogs[openDialogs.length - 1]! : document.body;
+  parent.appendChild(overlay);
+  return () => {
+    overlay.remove();
+  };
+}
+
 export function inputDialog(title: string, initialValue = "", okLabel = "确定"): Promise<string | null> {
   return new Promise((resolve) => {
     const overlay = document.createElement("div");
@@ -30,10 +40,10 @@ export function inputDialog(title: string, initialValue = "", okLabel = "确定"
     actions.append(cancel, ok);
     modal.appendChild(actions);
     overlay.appendChild(modal);
-    document.body.appendChild(overlay);
+    const closeOverlay = mountTopLayer(overlay);
 
     const finish = (value: string | null): void => {
-      overlay.remove();
+      closeOverlay();
       resolve(value);
     };
     cancel.onclick = () => finish(null);
@@ -89,14 +99,14 @@ export function choiceDialog(
     });
     modal.appendChild(actions);
     overlay.appendChild(modal);
-    document.body.appendChild(overlay);
+    const closeOverlay = mountTopLayer(overlay);
 
     let done = false;
     const finish = (idx: number): void => {
       if (done) return;
       done = true;
       window.removeEventListener("keydown", onKey);
-      overlay.remove();
+      closeOverlay();
       resolve(idx);
     };
     overlay.onmousedown = (e) => {
@@ -105,10 +115,11 @@ export function choiceDialog(
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopPropagation();
         finish(cancelIndex);
       }
     };
-    window.addEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
     btns[0]?.focus();
   });
 }
@@ -141,10 +152,11 @@ export function confirmDialog(title: string, message: string, okLabel = "确定"
     actions.append(cancel, ok);
     modal.appendChild(actions);
     overlay.appendChild(modal);
-    document.body.appendChild(overlay);
+    const closeOverlay = mountTopLayer(overlay);
 
     const finish = (value: boolean): void => {
-      overlay.remove();
+      window.removeEventListener("keydown", onKey);
+      closeOverlay();
       resolve(value);
     };
     cancel.onclick = () => finish(false);
@@ -154,11 +166,12 @@ export function confirmDialog(title: string, message: string, okLabel = "确定"
     };
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === "Escape") {
-        window.removeEventListener("keydown", onKey);
+        e.preventDefault();
+        e.stopPropagation();
         finish(false);
       }
     };
-    window.addEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
     ok.focus();
   });
 }

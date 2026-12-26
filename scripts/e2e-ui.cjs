@@ -647,10 +647,45 @@ async function main() {
     assert(Math.abs(ratioAfterRestore - ratioAfterDrag) < 0.05, `重启后分屏比例应还原为 ${ratioAfterDrag}，实际 ${ratioAfterRestore}`);
     log(`工作区重启恢复 + 分屏比例持久化验证通过：ratio=${ratioAfterRestore}`);
 
-    // 检查更新接口在无 Release / 网络受限时不抛异常阻断启动
+    // 检查更新接口：ok=true 时校验真实 Release tag（>= v0.5.0）；网络 403/超时不阻断启动但明确记录告警
     const updateRes = await page2.evaluate(() => window.rusTerm.checkUpdates());
     assert(updateRes && typeof updateRes === "object", "checkUpdates 应返回结构化结果");
-    log(`检查更新接口返回: hasUpdate=${updateRes.hasUpdate} error=${updateRes.error || "none"}`);
+    if (updateRes.ok) {
+      const tagMatch = /^v(\d+)\.(\d+)\.(\d+)/.exec(String(updateRes.latest || ""));
+      assert(tagMatch, `checkUpdates ok=true 但 latest 非合法版本 tag: ${JSON.stringify(updateRes)}`);
+      const nums = tagMatch.slice(1).map(Number);
+      assert(nums[0] > 0 || nums[1] >= 5, `checkUpdates latest 应 >= v0.5.0，实际 ${updateRes.latest}`);
+      assert(typeof updateRes.hasUpdate === "boolean", "checkUpdates 应返回布尔 hasUpdate");
+      log(`检查更新接口实测成功: current=${updateRes.current} latest=${updateRes.latest} hasUpdate=${updateRes.hasUpdate}`);
+    } else {
+      assert(updateRes.hasUpdate === false && typeof updateRes.error === "string" && updateRes.error.length > 0,
+        `checkUpdates 失败态必须携带非空 error 且不误报 hasUpdate: ${JSON.stringify(updateRes)}`);
+      log(`WARN 检查更新未完成（网络受限/403/超时，不阻断 E2E）: current=${updateRes.current} error=${updateRes.error}`);
+    }
+
+    // 设置面板（原生 modal <dialog>）内手动检查更新：弹出的 choiceDialog 必须挂在 dialog[open] 内可被点击
+    await page2.click("#foot-settings");
+    await page2.click("#btn-check-update");
+    await page2.waitForFunction(
+      () => {
+        const hint = document.getElementById("update-hint")?.textContent || "";
+        return hint.includes("当前已是最新版本") || hint.includes("检查未完成") || Boolean(document.querySelector("dialog[open] .dialog-overlay button"));
+      },
+      null,
+      { timeout: 15_000 },
+    );
+    const overlayInDialog = await page2.evaluate(() => {
+      const inDlg = document.querySelector("dialog[open] .dialog-overlay");
+      if (inDlg) {
+        const btn = inDlg.querySelector("button");
+        btn?.click();
+        return { kind: "dialog", closed: !document.querySelector("dialog[open] .dialog-overlay") };
+      }
+      return { kind: "hint", closed: true, hint: document.getElementById("update-hint")?.textContent || "" };
+    });
+    assert(overlayInDialog.closed, "设置面板内更新提示弹窗必须挂载在 dialog[open] 内且按钮可点击关闭");
+    log(`设置面板内检查更新交互验证通过: ${JSON.stringify(overlayInDialog)}`);
+    await page2.click("#set-cancel").catch(() => {});
 
     assert(errors.length === 0, `渲染进程出现错误: ${errors.join("\n")}`);
     assert(errors2.length === 0, `重启后渲染进程出现错误: ${errors2.join("\n")}`);
