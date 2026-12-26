@@ -18,6 +18,10 @@ jobs:
           rustup toolchain install 1.91.0 --profile minimal
           rustup default 1.91.0
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+
       - name: Install system & desktop dependencies
         run: |
           sudo apt-get update
@@ -93,6 +97,10 @@ jobs:
         run: |
           rustup toolchain install 1.91.0 --profile minimal --target x86_64-pc-windows-msvc
           rustup default 1.91.0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
 
       - name: Install native build tools for aws-lc-sys
         run: |

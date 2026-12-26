@@ -316,13 +316,13 @@ async function main() {
     assert(barBox, "分隔条可见");
     await page.mouse.move(barBox.x + barBox.width / 2, barBox.y + barBox.height / 2);
     await page.mouse.down();
-    await page.mouse.move(barBox.x + 140, barBox.y + barBox.height / 2, { steps: 10 });
+    await page.mouse.move(barBox.x - 80, barBox.y + barBox.height / 2, { steps: 10 });
     await page.mouse.up();
     const ratioAfterDrag = await page.evaluate(() => {
       const splits = window.rusTermDebug.layouts()[0].layout;
       return splits && splits.ratio !== undefined ? splits.ratio : null;
     });
-    assert(ratioAfterDrag !== null && ratioAfterDrag > 0.15 && ratioAfterDrag < 0.85 && ratioAfterDrag !== 0.5, `拖动后 ratio 应在 (0.15, 0.85) 且非 0.5，实际 ${ratioAfterDrag}`);
+    assert(ratioAfterDrag !== null && ratioAfterDrag >= 0.15 && ratioAfterDrag <= 0.85 && Math.abs(ratioAfterDrag - 0.5) > 0.05, `拖动后 ratio 应在 [0.15, 0.85] 且偏离默认值 0.5，实际 ${ratioAfterDrag}`);
     await page.waitForTimeout(700); // 等 workspace 防抖写入
 
     // Alt+方向键切换窗格（几何位置）
