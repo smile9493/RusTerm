@@ -444,7 +444,25 @@ RusTerm 目前的真实定位是：**内核协议栈扎实、重型功能齐全�
 - **B2 / 断线 PTY 续接 / 渲染刷新无缝重接**：仍未做；`startupCommand`（如 `tmux new -As rusterm`）是用户在远端自行接回会话的入口，不是引擎层断线回放。
 - **tmux 自动探测/鼠标适配、多跳以外的云同步、代码签名、静默自动更新**：按计划不做。
 - **macOS**：只有 `electron-builder` 配置预留，无 Mac runner、无产物与公证验证。
-- **Windows 系统级 OpenSSH Agent 服务（`\\.\pipe\openssh-ssh-agent`）**：本机该服务处于 `Disabled` 且当前 shell 无管理员提升权限，测试改用命名管道上的 SSH Agent 协议端点验证同一客户端代码路径；CI runner 若已启用系统 `ssh-agent` 服务，`scripts/e2e-win-agent.cjs` 会直接走真实系统服务管道测试。
-- **GitHub Releases 实际有新版本弹窗**：本仓库当前 API 请求返回 HTTP 403（未认证速率限制/无公开 Release），已验证错误兜底与界面不阻断；未在真实存在更高版本 Release 的账号下实测点击跳转 Release 页（打开 URL 使用 Electron 标准 `shell.openExternal`）。
+- **Windows 系统级 OpenSSH Agent 服务（`\\.\pipe\openssh-ssh-agent`）**：已在 CI `windows-latest`（管理员权限，临时启用并恢复服务）实测真实系统服务命名管道通过；本机无管理员权限时自动回退临时命名管道端点验证同一客户端代码。
+- ~~GitHub Releases 实际有新版本弹窗~~：**已消除**，`v0.4.0` 发布后线上 API 与真实弹窗/跳转均验证通过（见 9.7 节）。
 - **Pageant**：本机未运行 `pageant.exe`，仅验证跳过记录与代码中的回退顺序（先 OpenSSH 管道后 Pageant），未做 Pageant 实机握手。
 - 发布前已完成提交推送、远端 GitHub Actions CI 实跑、`v0.4.0` Release 发布与客户端真实「检查更新」链路验证（结果见第 9.7 节）。
+
+### 9.7 提交、CI 实跑与 `v0.4.0` Release 发布实录（2026-12-26）
+
+- **代码提交与推送**：Phase 6 改动拆分为 Conventional Commits 推送至 `main`（`07f5515` engine test-server / agent pipe、`c950246` app Phase 6 0.4.0、`04b8168` 自包含测试与打包脚本、`4ef54b4` 文档刷新与 CI 工作流；后续 CI 修复提交 `388ecb5`、`5a74711`、`c1295db` 已一并推送）。工作区干净。
+- **文档基线清理**：`docs/PLAN.md` 文首与第 1–5 节刷新为 `0.4.0` 现状；原 Phase 4 问题诊断底稿（原第 1–7 节）折叠进 `<details>` 归档区并醒目标注「非 0.4.0 现状」，文末第 8–9 节验证记录保留原编号。
+- **CI 首次实跑与排障（GitHub 远端真实 runner）**：
+  1. 首轮暴露两处 CI 特有问题并修复：
+     - `cargo test` 默认 features 下 `engine/tests/stage2.rs` 找不到可选依赖 `tokio_stream`（`E0433`）→ 将 `tokio-stream` 改为非可选依赖，默认 `cargo test` 在构建机实测 4 单测 + 4 集成测试全过。
+     - Windows UI E2E 分屏比例断言写死 `< 0.85`，在 runner 上拖动后恰好等于上限 `0.85` 触发误判 → 断言改为 `>=0.15 && <=0.85` 且偏离 `0.5`。
+  2. 加入 `Swatinem/rust-cache@v2` 缓存，第二轮 CI run（commit `c1295db`，run id `51895465691`）**两条 job 全部 `success`**：
+     - **Linux job（`ubuntu-latest`）**：`cargo test` → 临时 sshd Python E2E（`test_hostkey` / `test_phase1` / `test_stage3`）→ Linux AppImage + deb 打包 → AppImage 解包验证 `resources/rus-term-engine` 与 `xvfb` 拉起冒烟。
+     - **Windows job（`windows-latest`）**：runner 上安装 Rust 1.91.0 + nasm 编译 Windows 引擎与测试 sshd → `npm run build` → 自包含 UI E2E（`ALL E2E UI CHECKS PASSED`）→ **Windows Agent 测试在管理员权限下临时启用系统 `ssh-agent` 服务，在标准命名管道 `\\.\pipe\openssh-ssh-agent` 完成真实 Agent 认证**（日志：`已临时启用 Windows 系统 ssh-agent 服务（管理员权限）` → `system-openssh-service-pipe: Agent 公钥认证成功且 PTY 回显通过`，测完自动恢复原服务启动状态）→ NSIS + portable 打包 → 打包冒烟（`packaged smoke ok: 引擎就绪 ... engine=D:\a\...\win-unpacked\resources\rus-term-engine.exe`）。
+- **`v0.4.0` GitHub Release 已发布**：
+  - 地址：<https://github.com/smile9493/RusTerm/releases/tag/v0.4.0>（非 draft、非 prerelease、标记为 Latest）。
+  - 附件直接采用 CI run `51895465691` 产出的 4 个文件：`RusTerm-Setup-0.4.0.exe`、`RusTerm-0.4.0-portable.exe`、`RusTerm-0.4.0-x86_64.AppImage`、`rus-term-app_0.4.0_amd64.deb`。
+- **客户端「检查更新」真实链路验证通过**：
+  - 公开匿名请求 `https://api.github.com/repos/smile9493/RusTerm/releases/latest` 实测 HTTP 200，返回 `"tag_name": "v0.4.0"` 及全部 4 个资产下载链接（消除此前 404/403 兜底态）。
+  - 在本机打包应用中将当前版本模拟为 `0.3.0` 运行真实 `checkUpdates()`：返回 `ok: true, latest: "v0.4.0", hasUpdate: true`；设置面板点击「检查更新」弹出应用内对话框：`发现 RusTerm v0.4.0（当前 0.3.0）。是否前往 GitHub Release 下载？`（按钮：查看 Release / 稍后 / 取消）；点击「查看 Release」确认调用 `openExternal("https://github.com/smile9493/RusTerm/releases/tag/v0.4.0")`。

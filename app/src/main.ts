@@ -384,8 +384,7 @@ function registerVaultIpc(): void {
 
   // GitHub Releases 检查更新（不静默下载/安装，无 Release 或断网不抛异常）
   ipcMain.handle("update:check", async (): Promise<UpdateCheckResult> => {
-    // RUS_TERM_E2E_APP_VERSION 仅用于自动化测试模拟旧版本客户端检查线上 Release，不影响正常启动
-    const current = (app.isPackaged ? process.env.RUS_TERM_E2E_APP_VERSION : undefined) || app.getVersion();
+    const current = app.getVersion();
     try {
       const res = await fetch("https://api.github.com/repos/smile9493/RusTerm/releases/latest", {
         headers: { Accept: "application/vnd.github+json", "User-Agent": `RusTerm/${current}` },
