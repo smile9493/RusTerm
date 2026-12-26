@@ -233,16 +233,42 @@ async function main() {
     fs.writeFileSync(pubFile, pubText + "\n");
     const user = process.env.USERNAME || "rtermtest";
 
-    const stdPipeFree = !(await pipeExists(STANDARD_PIPE));
     let cleanupAgentKey = null;
-    if (!stdPipeFree && fs.existsSync(SSH_ADD_EXE)) {
-      // 标准命名管道已被 Windows OpenSSH Agent 服务占用：直接使用真实系统服务
+    let restoreService = null;
+    if (!(await pipeExists(STANDARD_PIPE))) {
+      // 标准命名管道未监听：若当前进程有管理员权限（如 GitHub windows-latest runner），临时启用系统 ssh-agent 服务（测后恢复原状态）
+      const beforeQc = runSync("sc.exe", ["qc", "ssh-agent"]).stdout;
+      const mStart = beforeQc.match(/START_TYPE\s*:\s*\d+\s+([A-Z_]+)/i);
+      const origStart = mStart ? mStart[1] : "DEMAND_START";
+      const cfg = runSync("sc.exe", ["config", "ssh-agent", "start=", "demand"]);
+      if (cfg.code === 0) {
+        const st = runSync("sc.exe", ["start", "ssh-agent"]);
+        if (st.code === 0 || /1056/.test(st.stderr + st.stdout)) {
+          for (let i = 0; i < 30 && !(await pipeExists(STANDARD_PIPE)); i++) await sleep(100);
+          if (await pipeExists(STANDARD_PIPE)) {
+            console.log("[e2e-agent] 已临时启用 Windows 系统 ssh-agent 服务（管理员权限），测试标准命名管道");
+            restoreService = () => {
+              runSync("sc.exe", ["stop", "ssh-agent"]);
+              const val = origStart === "DISABLED" ? "disabled" : origStart === "AUTO_START" ? "auto" : "demand";
+              runSync("sc.exe", ["config", "ssh-agent", "start=", val]);
+            };
+          }
+        }
+      }
+      if (!restoreService) {
+        console.log("[e2e-agent] 无管理员权限或系统 ssh-agent 不可启动，使用临时命名管道 Agent 端点");
+      }
+    }
+    if (await pipeExists(STANDARD_PIPE)) {
+      // 标准命名管道已被真实 Windows OpenSSH Agent 服务占用：直接使用真实系统服务
       const add = runSync(SSH_ADD_EXE, [keyPath]);
       if (add.code !== 0) throw new Error(`ssh-add 注入临时密钥到系统 Agent 失败: ${add.stderr || add.stdout}`);
       const list = runSync(SSH_ADD_EXE, ["-l"]);
-      console.log(`[e2e-agent] 系统 ssh-agent 服务已在运行（${STANDARD_PIPE}），ssh-add 注入临时密钥成功: ${list.stdout}`);
+      console.log(`[e2e-agent] 系统 ssh-agent 服务运行中（${STANDARD_PIPE}），ssh-add 注入临时密钥成功: ${list.stdout}`);
       cleanupAgentKey = () => runSync(SSH_ADD_EXE, ["-d", keyPath]);
-      cleanupAgentKeyRef.fn = cleanupAgentKey;
+      cleanupAgentKeyRef.fn = restoreService
+        ? () => { cleanupAgentKey(); restoreService(); }
+        : cleanupAgentKey;
       await runAuthRound("system-openssh-service-pipe", null, pubFile, user);
     } else {
       // 系统 ssh-agent 服务未运行（或被 Disabled 且无管理员权限开启）：拉起用户态 ssh-agent 不可行时，
