@@ -158,8 +158,8 @@
             </select>
           </div>
           <div class="field">
-            <label for="f-tmux-session">tmux 会话名</label>
-            <input id="f-tmux-session" placeholder="rusterm" autocomplete="off" />
+            <label for="f-tmux-session">tmux 会话名（字母/数字/_-.，留空用 rusterm）</label>
+            <input id="f-tmux-session" placeholder="rusterm" pattern="[A-Za-z0-9_.\-]{1,64}" autocomplete="off" />
           </div>
         </div>
         <label class="checkbox" id="f-tmux-mouse-row">

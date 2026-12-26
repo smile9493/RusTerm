@@ -7,10 +7,12 @@ import { TunnelPanel } from "./tunnel-panel";
 import { applyUiTheme } from "./theme";
 import { choiceDialog, confirmDialog } from "./ui-dialog";
 import {
+  allocateTmuxSessionName,
+  buildNewTmuxSessionCommand,
   enableRemoteTmuxMouse,
   pickTmuxSessionDialog,
   probeRemoteTmux,
-  tmuxSessionNameForPane,
+  waitForTmuxAttached,
 } from "./tmux";
 import {
   clampRatio,
@@ -255,12 +257,6 @@ async function openPtyOnView(
     view.attach(res.channel, view.id === activeSessionId());
     const bootCmd = view.profile.startupCommand?.trim();
     const tmuxMode = view.profile.tmuxMode ?? "off";
-    const runStartupLater = (delay: number) => {
-      if (!bootCmd) return;
-      setTimeout(() => {
-        if (view.state === "open") view.sendInput(`${bootCmd}\r`);
-      }, delay);
-    };
     if (view.id === activeSessionId()) setSessionStatus(view.profile.name || targetLabel(view.profile));
     renderTabs();
     syncPaneTitles();
@@ -268,12 +264,16 @@ async function openPtyOnView(
 
     if (tmuxMode !== "auto" && tmuxMode !== "create") {
       // 与 0.4.0 完全一致：仅延时 80ms 发送 startupCommand
-      runStartupLater(80);
+      if (bootCmd) {
+        setTimeout(() => {
+          if (view.state === "open") view.sendInput(`${bootCmd}\r`);
+        }, 80);
+      }
       return true;
     }
 
-    // 异步探测与接回（不阻塞 openPtyOnView 返回）
-    void setupTmuxForView(bridge, view, connectionId, tmuxMode, runStartupLater);
+    // 异步探测与接回（不阻塞 openPtyOnView 返回），返回取消句柄供 closeSession 等清理
+    void setupTmuxForView(bridge, view, connectionId, tmuxMode, bootCmd);
     return true;
   } catch (err) {
     view.fail(String(err));
@@ -281,28 +281,49 @@ async function openPtyOnView(
   }
 }
 
+function isViewStillOpen(view: SessionView, signal: AbortSignal): boolean {
+  return !signal.aborted && view.state === "open" && sessions.has(view.id);
+}
+
 async function setupTmuxForView(
   bridge: BridgeApi,
   view: SessionView,
   connectionId: string,
   tmuxMode: "auto" | "create",
-  runStartupLater: (delay: number) => void,
+  bootCmd?: string,
 ): Promise<void> {
+  view.cancelTmuxSetup();
+  const abort = new AbortController();
+  view.tmuxAbort = abort;
+
+  // 首次分配时挑未被同标签其它存活窗格占用的名字并固化；重连/自愈直接复用原会话名
   const tab = findTabBySession(view.id);
   const leaves = tab ? collectLeaves(tab.layout) : [];
-  const paneIndex = Math.max(0, leaves.indexOf(view.id));
-  let targetName = tmuxSessionNameForPane(view.profile, paneIndex);
+  const isPrimaryPane = leaves.length === 0 || leaves[0] === view.id;
+  if (!view.tmuxTargetName) {
+    const used = leaves
+      .filter((id) => id !== view.id)
+      .map((id) => sessions.get(id)?.tmuxTargetName)
+      .filter((n): n is string => Boolean(n));
+    view.tmuxTargetName = allocateTmuxSessionName(view.profile, used);
+  }
+  let targetName = view.tmuxTargetName;
+  const wantMouse = view.profile.tmuxMouse !== false;
+
+  // 等 shell 初始提示符就绪后再发交互命令，避免 .bashrc 慢启动吞掉 attach 命令
+  await new Promise((r) => setTimeout(r, 250));
+  if (!isViewStillOpen(view, abort.signal)) return;
 
   let installed = false;
-  let sessions: import("./tmux").TmuxSessionEntry[] = [];
+  let remoteSessions: import("./tmux").TmuxSessionEntry[] = [];
   try {
     const probed = await probeRemoteTmux(bridge, connectionId);
     installed = probed.installed;
-    sessions = probed.sessions;
+    remoteSessions = probed.sessions;
   } catch {
     installed = false;
   }
-  if (view.state !== "open") return;
+  if (!isViewStillOpen(view, abort.signal)) return;
 
   let attachCmd: string | null = null;
   if (!installed) {
@@ -311,51 +332,63 @@ async function setupTmuxForView(
       setSessionStatus(`${view.profile.name || targetLabel(view.profile)} · 未安装 tmux 已回退`);
     }
   } else {
-    const exists = sessions.some((s) => s.name === targetName);
+    const exists = remoteSessions.some((s) => s.name === targetName);
     if (tmuxMode === "create") {
       attachCmd = `tmux new-session -A -s ${targetName}`;
     } else if (exists) {
       attachCmd = `tmux attach-session -t ${targetName}`;
-    } else if (sessions.length === 0) {
-      attachCmd = `tmux new-session -s ${targetName}`;
-    } else if (paneIndex === 0) {
-      const picked = await pickTmuxSessionDialog(targetName, sessions);
-      if (view.state !== "open") return;
+    } else if (remoteSessions.length === 0) {
+      attachCmd = buildNewTmuxSessionCommand(targetName, wantMouse);
+    } else if (isPrimaryPane) {
+      const picked = await pickTmuxSessionDialog(targetName, remoteSessions, abort.signal);
+      if (!isViewStillOpen(view, abort.signal)) return;
       if (picked === null) {
         view.notice("[tmux] 已取消会话接回，停留在普通 shell");
       } else if (picked === "") {
-        attachCmd = `tmux new-session -s ${targetName}`;
+        attachCmd = buildNewTmuxSessionCommand(targetName, wantMouse);
       } else {
         targetName = picked;
         attachCmd = `tmux attach-session -t ${targetName}`;
       }
     } else {
-      attachCmd = `tmux new-session -s ${targetName}`;
+      attachCmd = buildNewTmuxSessionCommand(targetName, wantMouse);
     }
   }
 
   if (!attachCmd) {
-    runStartupLater(80);
+    if (bootCmd && isViewStillOpen(view, abort.signal)) view.sendInput(`${bootCmd}\r`);
     return;
   }
 
   const finalName = targetName;
-  const finalCmd = attachCmd;
-  setTimeout(() => {
-    if (view.state !== "open") return;
-    view.sendInput(`${finalCmd}\r`);
-    view.tmuxSessionName = finalName;
-    if (view.profile.tmuxMouse !== false) {
-      setTimeout(() => {
-        if (view.state !== "open") return;
-        void enableRemoteTmuxMouse(bridge, connectionId, finalName).then((ok) => {
-          view.tmuxMouseEnabled = ok;
-          if (!ok) view.notice(`[tmux] 会话 ${finalName} 开启鼠标模式失败`);
-        });
-      }, 450);
+  view.sendInput(`${attachCmd}\r`);
+  view.tmuxSessionName = finalName;
+
+  const confirmed = await waitForTmuxAttached(bridge, connectionId, finalName, 8_000, abort.signal);
+  if (!isViewStillOpen(view, abort.signal)) return;
+
+  if (wantMouse) {
+    let ok = confirmed && (await enableRemoteTmuxMouse(bridge, connectionId, finalName));
+    if (!ok && !abort.signal.aborted) {
+      // 慢启动时确认超时：短延迟后补试一次，失败明确提示而不谎报成功
+      if (await new Promise<boolean>((r) => {
+        const t = setTimeout(() => r(!abort.signal.aborted), 800);
+        abort.signal.addEventListener("abort", () => { clearTimeout(t); r(false); }, { once: true });
+      })) {
+        ok = await enableRemoteTmuxMouse(bridge, connectionId, finalName);
+      }
     }
-    runStartupLater(600);
-  }, 120);
+    if (!isViewStillOpen(view, abort.signal)) return;
+    view.tmuxMouseEnabled = ok;
+    if (!ok) view.notice(`[tmux] 会话 ${finalName} 开启鼠标模式失败`);
+  }
+
+  if (bootCmd && isViewStillOpen(view, abort.signal)) {
+    if (!confirmed) {
+      view.notice(`[tmux] 未能确认会话 ${finalName} 已接回，启动命令仍在当前终端执行`);
+    }
+    view.sendInput(`${bootCmd}\r`);
+  }
 }
 
 /** 引擎重启后按标签重登 Connection，再把每个窗格挂为新 PTY（主进程持有凭据，渲染进程不传口令） */
@@ -773,6 +806,12 @@ async function submitConnect(): Promise<void> {
     f.hint.textContent = "主机必填（可填 IP 或 ssh config 别名）";
     return;
   }
+  const rawTmuxSession = f.tmuxSession.value.trim();
+  if (rawTmuxSession && !/^[A-Za-z0-9_.-]{1,64}$/.test(rawTmuxSession)) {
+    f.hint.textContent = "tmux 会话名只能包含字母、数字、_、-、.（1–64 字符）";
+    return;
+  }
+  profile.tmuxSession = rawTmuxSession || undefined;
   if (profile.authKind === "key" && !profile.privateKeyPath) {
     f.hint.textContent = "请填写私钥路径";
     return;

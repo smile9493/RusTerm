@@ -507,4 +507,13 @@ RusTerm 目前的真实定位是：**内核协议栈扎实、重型功能齐全�
 - **多窗格独立会话名**：第二窗格默认后缀 `-2` 避免互抢同一 tmux 会话，需要手工在多个窗格看同一 tmux 会话的用户仍可手动输入 `tmux attach-session -t <名>`（远端 tmux 自身支持多客户端同尺寸/独立尺寸策略）。
 - 仍未做 `tmux -CC`、代码签名、静默自动更新与 macOS 产物。
 
+### 10.4 评审后加固（2026-12-26，0.5.0 补丁提交）
+- **修复 `parseExecOutcome` 字段名**：引擎 `session.exec` 返回 `code`（非 `exitCode`），此前误读导致恒为 0；修正为优先读 `code`，且 `null`（信号终止）或非数字一律视为 `-1` 失败。E2E 新增 `RUS_TERM_TEST_SSHD_TMUX_FAIL_MOUSE=1` 用例断言失败时 `mouseEnabled === false` 且终端提示失败。
+- **补齐 `.dialog-overlay` / `.modal` / `.secondary-btn` / `.hostkey-body` 等 Argus 样式**：修复应用内 tmux 会话选择弹窗及既有 `choiceDialog`/`confirmDialog`/`inputDialog` 无 CSS 裸渲染的问题；E2E 增加 `getComputedStyle` 断言（`position: fixed`、非透明遮罩、对话框宽度 400–480px）。
+- **tmux 目标会话名固化**：`SessionView.tmuxTargetName` 首次分配时挑同标签未占用的 `<base>` / `<base>-2`…，后续重连/自愈/工作区恢复直接复用，不受其他窗格关闭导致的下标变化影响。
+- **消除固定延时竞态**：新建会话命令内联 `\; set-option mouse on`；发送接回命令后通过 `waitForTmuxAttached` 轮询 `list-sessions` 确认 `attached >= 1` 再开启鼠标校验和发送 `startupCommand`。
+- **弹窗生命周期托管**：会话选择弹窗支持 `AbortSignal` 取消；`SessionView` 在重开/断线/关闭/`dispose` 时自动中止接回流程并移除 overlay，不留孤儿遮罩。
+- **会话名输入校验**：表单层对非空非法会话名直接报错拦截，`vault:save` 主进程侧统一消毒，不再静默替换为默认名去 attach。
+- **测试补强**：`test_tmux_smoke.py` 修正 `ch1` 误取 exec 响应的问题并断言 PTY 收到 `\x1b[?1049h` 界面字节；`scripts/e2e-ui.cjs` 新增孤儿弹窗关闭销毁、非法会话名拦截、关主窗格后自愈保持 `rusterm-2` 不漂移、`mouse on` 失败不误报等断言。
+
 - **远端 GitHub Actions CI（run [51910629514](https://github.com/smile9493/RusTerm/actions/runs/51910629514)，commit `c9b49d1`）**：Linux 与 Windows 两条 job 全部 `success`（Windows 首轮曾因子窗格窄导致 `TMUX_MOCK_CREATED:rusterm-2` 折行触发断言超时，改为去空白归一化比较后通过）。

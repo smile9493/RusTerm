@@ -7,6 +7,8 @@ import path from "node:path";
 import { EngineBridge } from "./engine-bridge";
 import {
   emptyWorkspace,
+  sanitizeTmuxMode,
+  sanitizeTmuxSessionName,
   sanitizeWorkspace,
   type AppSettings,
   type ConnectionProfile,
@@ -208,7 +210,15 @@ function registerVaultIpc(): void {
       const current = readVault();
       const old = current.find((item) => item.id === id);
       const list = current.filter((item) => item.id !== id);
-      const stored: StoredProfile = { ...profile, id };
+      const tmuxMode = sanitizeTmuxMode(profile.tmuxMode);
+      const tmuxSession = sanitizeTmuxSessionName(profile.tmuxSession);
+      const stored: StoredProfile = {
+        ...profile,
+        id,
+        ...(tmuxMode !== "off" ? { tmuxMode } : { tmuxMode: "off" as const }),
+        tmuxSession,
+        tmuxMouse: profile.tmuxMouse !== false,
+      };
       if (old?.passphraseEnc) stored.passphraseEnc = old.passphraseEnc;
       let storedSecret = false;
       if (secret) {

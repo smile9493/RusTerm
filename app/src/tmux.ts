@@ -12,15 +12,16 @@ export type TmuxSessionEntry = {
 
 export type ExecOutcome = { stdout: string; stderr: string; code: number };
 
-/** 兼容引擎 session.exec 返回字段（stdout / exitCode 或 exit_code） */
+/** 兼容引擎 session.exec 返回字段（引擎实际返回 stdout / stderr / code） */
 export function parseExecOutcome(raw: unknown): ExecOutcome {
   if (!raw || typeof raw !== "object") return { stdout: "", stderr: "", code: -1 };
   const obj = raw as Record<string, unknown>;
   const stdout = typeof obj.stdout === "string" ? obj.stdout : "";
   const stderr = typeof obj.stderr === "string" ? obj.stderr : "";
-  const codeRaw = obj.exitCode ?? obj.exit_code;
-  const code = typeof codeRaw === "number" ? codeRaw : Number(codeRaw ?? 0);
-  return { stdout, stderr, code: Number.isFinite(code) ? code : 0 };
+  const codeRaw = obj.code ?? obj.exitCode ?? obj.exit_code;
+  // 引擎被信号杀死时 code 为 null：视为失败而非 0，绝不默认成功
+  const code = typeof codeRaw === "number" && Number.isFinite(codeRaw) ? codeRaw : -1;
+  return { stdout, stderr, code };
 }
 
 export async function runRemoteExec(bridge: BridgeApi, connectionId: string, command: string): Promise<ExecOutcome> {
@@ -56,11 +57,26 @@ export function parseTmuxSessions(stdout: string): TmuxSessionEntry[] {
   return out;
 }
 
-/** 同一标签第 0 个窗格用配置名，后续窗格用 name-2 / name-3 避免互抢 tmux 客户端 */
-export function tmuxSessionNameForPane(profile: ConnectionProfile, paneIndex: number): string {
+/**
+ * 在 base 及其 -2/-3 序号中挑第一个未被其它存活窗格占用的会话名（64 字符上限内）。
+ * 窗格首次分配后由调用方固化在 SessionView 上，重连/自愈不再按当前叶子下标漂移。
+ */
+export function allocateTmuxSessionName(profile: ConnectionProfile, usedNames: Iterable<string>): string {
   const base = sanitizeTmuxSessionName(profile.tmuxSession);
-  if (paneIndex <= 0) return base;
-  return `${base}-${paneIndex + 1}`.slice(0, 64);
+  const used = new Set(usedNames);
+  if (!used.has(base)) return base;
+  for (let n = 2; n < 100; n++) {
+    const suffix = `-${n}`;
+    const candidate = `${base.slice(0, 64 - suffix.length)}${suffix}`;
+    if (!used.has(candidate)) return candidate;
+  }
+  return base;
+}
+
+/** 新建会话命令：需要鼠标时在同一个 tmux 调用里直接 set-option，消除 server 冷启动竞态 */
+export function buildNewTmuxSessionCommand(sessionName: string, withMouse: boolean): string {
+  const safe = sanitizeTmuxSessionName(sessionName);
+  return withMouse ? `tmux new-session -s ${safe} \\; set-option mouse on` : `tmux new-session -s ${safe}`;
 }
 
 export async function probeRemoteTmux(
@@ -89,12 +105,65 @@ export async function enableRemoteTmuxMouse(
   return res.code === 0;
 }
 
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve(false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/** 轮询 list-sessions 直到目标会话 attached >= 1（确认 tmux 已真正接管 PTY，而非盲等固定毫秒数） */
+export async function waitForTmuxAttached(
+  bridge: BridgeApi,
+  connectionId: string,
+  sessionName: string,
+  timeoutMs = 8_000,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline && !signal?.aborted) {
+    const list = await runRemoteExec(
+      bridge,
+      connectionId,
+      "tmux list-sessions -F '#{session_name} #{session_windows} #{session_attached}'",
+    );
+    if (signal?.aborted) return false;
+    if (list.code === 0) {
+      const attached = parseTmuxSessions(list.stdout).some(
+        (s) => s.name === sessionName && s.attached >= 1,
+      );
+      if (attached) return true;
+    }
+    if (!(await sleepAbortable(200, signal))) return false;
+  }
+  return false;
+}
+
 /**
  * 目标名不存在但远端已有其他 tmux 会话时，让用户选择附着哪个会话、新建目标名或取消。
  * 返回会话名（字符串）表示附着该会话；返回 "" 表示新建 targetName；返回 null 表示取消停在普通 shell。
  */
-export function pickTmuxSessionDialog(targetName: string, sessions: TmuxSessionEntry[]): Promise<string | null> {
+export function pickTmuxSessionDialog(
+  targetName: string,
+  sessions: TmuxSessionEntry[],
+  signal?: AbortSignal,
+): Promise<string | null> {
   return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve(null);
+      return;
+    }
     const overlay = document.createElement("div");
     overlay.className = "dialog-overlay";
     overlay.dataset.tmuxPicker = "1";
@@ -145,10 +214,13 @@ export function pickTmuxSessionDialog(targetName: string, sessions: TmuxSessionE
     const finish = (value: string | null): void => {
       if (done) return;
       done = true;
+      signal?.removeEventListener("abort", onAbort);
       window.removeEventListener("keydown", onKey, true);
       overlay.remove();
       resolve(value);
     };
+    const onAbort = (): void => finish(null);
+    signal?.addEventListener("abort", onAbort, { once: true });
     overlay.onmousedown = (e) => {
       if (e.target === overlay) finish(null);
     };

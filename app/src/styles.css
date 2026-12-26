@@ -1515,6 +1515,77 @@ pre#hk-detail {
   margin: 0;
 }
 
+/* Argus 风格模态浮层：实底对话框 + --scrim 遮罩 + 允许投影（菜单不加投影） */
+.dialog-overlay {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--scrim);
+  z-index: 50;
+}
+
+.modal {
+  width: min(440px, calc(100vw - 48px));
+  max-height: calc(100vh - 96px);
+  overflow-y: auto;
+  padding: 20px 20px 16px;
+  border: 1px solid var(--stroke-strong);
+  border-radius: 8px;
+  background: var(--dialog);
+  color: var(--ink);
+  box-shadow: var(--shadow);
+}
+
+.modal h2 {
+  margin: 0 0 8px;
+  font-size: 16px;
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.hostkey-body {
+  margin: 0 0 14px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.secondary-btn {
+  padding: 7px 14px;
+  border: 1px solid var(--stroke-strong);
+  border-radius: 4px;
+  background: var(--control);
+  color: var(--ink);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.secondary-btn:hover {
+  background: var(--control-hover);
+}
+
+.secondary-btn:active {
+  background: var(--press);
+}
+
+.primary-btn:focus-visible,
+.secondary-btn:focus-visible,
+.tmux-session-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 .tmux-session-list {
   display: flex;
   flex-direction: column;
@@ -1528,6 +1599,14 @@ pre#hk-detail {
   text-align: left;
   justify-content: flex-start;
   font-family: var(--font-mono, monospace);
+  font-size: 12px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dialog-overlay,
+  .modal {
+    transition: none !important;
+  }
 }
 
 .snippet-item {

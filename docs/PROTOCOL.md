@@ -346,12 +346,12 @@ Phase 7 同样**未新增、未修改**任何引擎 JSON-RPC 方法、事件或�
 1. **探测（`session.exec`，挂接在 `connectionId` 上）**
    - `command -v tmux`：退出码非 0 或 `stdout` 为空 → 前端提示「远端未安装 tmux，已回退普通 shell」并保持普通交互 shell。
    - `tmux list-sessions -F '#{session_name} #{session_windows} #{session_attached}'`：解析每行 `<name> <windows> <attached>`；无会话（退出码 1）按空列表处理。
-   - 开启鼠标：`tmux set-option -t <name> mouse on`（通过 `session.exec` 在独立非交互通道执行；失败只在终端提示，不打断 PTY）。
+   - 开启鼠标：新建会话时通过 `tmux new-session -s <name> \; set-option mouse on` 内联开启，并在确认会话已 attached 后通过 `session.exec` 执行 `tmux set-option -t <name> mouse on`（幂等，核对 `code === 0`，失败仅在终端提示，不打断 PTY）。
 2. **接回 / 新建（前端向已 attach 的 PTY 发送命令）**
    - `tmuxMode = "create"`：发送 `tmux new-session -A -s <name>\r`。
    - `tmuxMode = "auto"`：目标会话已存在 → `tmux attach-session -t <name>\r`；无任何会话 → `tmux new-session -s <name>\r`；存在其他会话但目标不存在 → 弹出应用内会话选择对话框（可附着已有会话、新建目标会话或取消留在普通 shell）。
-   - 同一标签多个启用 tmux 的分屏窗格：首个窗格使用 `<tmuxSession>`（默认 `rusterm`），后续窗格使用 `<tmuxSession>-2`、`-3` 后缀，避免多 PTY 同时 attach 同一 tmux 会话互抢客户端。
-   - `startupCommand` 在 tmux 接回命令之后延时发送；`tmuxMode` 缺省 `"off"` 时保持 0.4.0 行为。
+   - 同一标签多个启用 tmux 的分屏窗格：首次分配未被占用的 `<tmuxSession>` / `<tmuxSession>-2` / `-3` 并固化在窗格 `tmuxTargetName` 上，重连/自愈不按当前叶子下标重算；非主窗格不弹全局选择框，直接新建独立会话名。
+   - `startupCommand` 在 PTY 发出接回命令并经 `list-sessions` 轮询确认目标会话 `attached >= 1` 后发送；`tmuxMode` 缺省 `"off"` 时保持 0.4.0 行为。
 3. **鼠标透传与本地交互**
 
    远端 tmux 进入 mouse mode 后向 xterm 发送 DECSET `1000`/`1002`/`1003`/`1006`，xterm 自动把点击/拖动/滚轮编码为鼠标序列经 PTY 传给 tmux：

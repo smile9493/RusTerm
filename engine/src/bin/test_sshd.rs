@@ -50,6 +50,7 @@ struct MockTmuxSession {
 struct MockTmuxState {
     installed: bool,
     sessions: HashMap<String, MockTmuxSession>,
+    fail_mouse: bool,
 }
 
 impl MockTmuxState {
@@ -87,6 +88,9 @@ impl MockTmuxState {
             return (out, 0);
         }
         if rest.starts_with("set-option") {
+            if self.fail_mouse && rest.contains("mouse on") {
+                return ("mouse option rejected by mock\n".into(), 1);
+            }
             if let Some(name) = Self::parse_session_arg(rest, "-t") {
                 if let Some(s) = self.sessions.get_mut(&name) {
                     if rest.contains("mouse on") {
@@ -612,10 +616,14 @@ impl russh::server::Handler for TestSession {
                                 let had = st.sessions.contains_key(&name);
                                 let entry = st.sessions.entry(name.clone()).or_insert(MockTmuxSession { windows: 1, attached: 0, mouse_on: false });
                                 entry.attached += 1;
+                                if trimmed_line.contains("set-option") && trimmed_line.contains("mouse on") && !st.fail_mouse {
+                                    entry.mouse_on = true;
+                                }
                                 self.active_tmux.lock().await.insert(channel, name.clone());
                                 let tag = if is_attach { "ATTACHED" } else if had { "ATTACHED_EXISTING" } else { "CREATED" };
+                                let mouse_flag = if entry.mouse_on { "\x1b[?1000h\x1b[?1006h" } else { "" };
                                 let out = format!(
-                                    "\r\n\x1b[?1049h\x1b[?1000h\x1b[?1006h\r\nTMUX_MOCK_{tag}:{name}\r\n[tmux:{name}]$ "
+                                    "\r\n\x1b[?1049h{mouse_flag}\r\nTMUX_MOCK_{tag}:{name}\r\n[tmux:{name}]$ "
                                 );
                                 out_opt = Some(out);
                             }
@@ -824,9 +832,11 @@ async fn main_sshd(args: Vec<String>) -> anyhow::Result<()> {
             );
         }
     }
+    let fail_mouse = std::env::var("RUS_TERM_TEST_SSHD_TMUX_FAIL_MOUSE").map(|v| v == "1").unwrap_or(false);
     let tmux_state = Arc::new(AsyncMutex::new(MockTmuxState {
         installed: !no_tmux,
         sessions: initial_sessions,
+        fail_mouse,
     }));
     let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
     let make_config = || {

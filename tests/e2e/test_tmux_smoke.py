@@ -70,20 +70,34 @@ def main():
             assert session_name in r["result"]["stdout"], r
             print(f"OK session.exec 探测真实 tmux 成功，list-sessions 包含 {session_name}")
 
-            # 1) 第一次 PTY 关闭后远端 tmux 会话仍在，重新开 PTY 二次 attach 接回
+            # 1) 第一次 PTY 打开并真正进入 tmux（断言 PTY 输出含 alternate-screen / 状态栏），关闭后重开二次 attach 接回
             ch1 = r["result"].get("channel") or r["result"].get("ch")
-            c.pump_until(lambda cl: cl.bins.get(ch1) is not None, 5.0, hk)
-            rpc(c, "session.write", {"id": "tmux-s1", "data": f"export TMUX_TMPDIR={tmux_tmpdir}\r"}, on_event=hk)
-            rpc(c, "session.write", {"id": "tmux-s1", "data": f"tmux attach-session -t {session_name}\r"}, on_event=hk)
-            time.sleep(1.2)
+            assert isinstance(ch1, int), f"session.open 未返回有效 channel: {r}"
+            assert c.pump_until(lambda cl: cl.bins.get(ch1) is not None, 8.0, hk), "首个 PTY 未收到 shell 输出"
+            c.bins.pop(ch1, None)
+            rpc(c, "session.write", {"id": "tmux-s1", "data": f"export TMUX_TMPDIR={tmux_tmpdir}; tmux attach-session -t {session_name}\r"}, on_event=hk)
+            assert c.pump_until(
+                lambda cl: b"\x1b[?1049h" in cl.bins.get(ch1, b"") or b"rusterm" in cl.bins.get(ch1, b"").lower(),
+                10.0, hk,
+            ), f"首次 attach 后 PTY 未进入 tmux 界面: {bytes(c.bins.get(ch1, b''))[-200:]!r}"
             rpc(c, "session.close", {"id": "tmux-s1"}, on_event=hk)
+            c.pump_until(
+                lambda cl: any(e.get("event") == "session.exit" and e.get("data", {}).get("id") == "tmux-s1" for e in cl.events),
+                8.0, hk,
+            )
 
             r = rpc(c, "session.open", {
                 "id": "tmux-s2", "host": sshd["host"], "port": s_port, "username": user,
                 "auth": {"type": "key", "privateKeyPath": key_path}, "cols": 100, "rows": 30,
             }, on_event=hk)
             assert "result" in r, r
+            ch2 = r["result"]["channel"]
+            assert c.pump_until(lambda cl: cl.bins.get(ch2) is not None, 8.0, hk), "第二个 PTY 未收到 shell 输出"
+            c.bins.pop(ch2, None)
             rpc(c, "session.write", {"id": "tmux-s2", "data": f"export TMUX_TMPDIR={tmux_tmpdir}; tmux attach-session -t {session_name}\r"}, on_event=hk)
+            assert c.pump_until(lambda cl: b"\x1b[?1049h" in cl.bins.get(ch2, b""), 12.0, hk), (
+                f"二次 attach 后 PTY 未收到 tmux 终端序列: {bytes(c.bins.get(ch2, b''))[-200:]!r}"
+            )
             deadline = time.time() + 12
             seen = False
             while time.time() < deadline:

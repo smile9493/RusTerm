@@ -760,6 +760,56 @@ async function main() {
           tmuxSession: "brandnew",
         });
         await tp.waitForSelector('[data-tmux-pick="extra-1"]', { timeout: 20_000 });
+        // 样式防回归：弹窗遮罩必须 fixed 定位、带 --scrim 背景、.modal 宽度 400-480px（防止无 CSS 裸奔到页面底部）
+        const pickerStyle = await tp.evaluate(() => {
+          const overlay = document.querySelector(".dialog-overlay");
+          const modal = document.querySelector('[data-tmux-picker] .modal');
+          if (!overlay || !modal) return null;
+          const os = getComputedStyle(overlay);
+          const ms = getComputedStyle(modal);
+          const rect = modal.getBoundingClientRect();
+          return { position: os.position, bg: os.backgroundColor, width: rect.width, left: rect.left, top: rect.top };
+        });
+        assert(pickerStyle, "应存在 tmux 选择弹窗 DOM");
+        assert.strictEqual(pickerStyle.position, "fixed", `弹窗遮罩 position 应为 fixed: ${JSON.stringify(pickerStyle)}`);
+        assert.notStrictEqual(pickerStyle.bg, "rgba(0, 0, 0, 0)", `弹窗遮罩不应透明: ${JSON.stringify(pickerStyle)}`);
+        assert(pickerStyle.width >= 400 && pickerStyle.width <= 480, `弹窗宽度应在 400-480px: ${pickerStyle.width}`);
+        assert(pickerStyle.top >= 0, `弹窗应居中在可视区内: ${JSON.stringify(pickerStyle)}`);
+
+        // 取消未关标签时的孤儿弹窗验证：先按 Escape 关闭当前选择框，重新触发后关闭标签，确认 overlay 自动销毁
+        await tp.keyboard.press("Escape");
+        await tp.waitForFunction(() => !document.querySelector("[data-tmux-picker]"), null, { timeout: 5_000 });
+        // 重新打开连接同一 brandnew 配置触发选择框，然后直接关掉该标签
+        await connectProfileViaUi(tp, {
+          name: "tmux-pick-orphan",
+          host: "127.0.0.1",
+          port: tmuxPort,
+          user: "test",
+          keyPath: keyPath2,
+          tmuxMode: "auto",
+          tmuxSession: "brandnew",
+        });
+        await tp.waitForSelector('[data-tmux-picker="1"]', { timeout: 20_000 });
+        await tp.evaluate(() => {
+          const activeTab = document.querySelector("#tabs .tab.active") || document.querySelector("#tabs .tab:last-of-type");
+          const closeBtn = activeTab?.querySelector(".tab-close");
+          closeBtn?.click();
+        });
+        await tp.waitForFunction(() => !document.querySelector("[data-tmux-picker]"), null, { timeout: 8_000 });
+        log("关闭标签时未决的 tmux 选择弹窗自动销毁（无孤儿遮罩）");
+
+        // 重新触发一次选择弹窗并选中 extra-1
+        await tp.locator("#tabs .tab").first().click();
+        await connectProfileViaUi(tp, {
+          name: "tmux-pick",
+          host: "127.0.0.1",
+          port: tmuxPort,
+          user: "test",
+          keyPath: keyPath2,
+          tmuxMode: "auto",
+          tmuxSession: "brandnew",
+        });
+        await tp.waitForSelector('[data-tmux-pick="extra-1"]', { timeout: 20_000 });
         await tp.click('[data-tmux-pick="extra-1"]');
         await tp.waitForFunction(
           () => (window.rusTermDebug?.screenTexts() || []).some((t) => t.replace(/\s+/g, "").includes("TMUX_MOCK_ATTACHED:extra-1")),
@@ -768,27 +818,64 @@ async function main() {
         );
         log("目标会话不存在时弹出会话列表并成功附着选中会话 extra-1");
 
-        // 引擎自愈后重新接回 tmux（先取消非持久目标会话 brandnew 的自愈选择框，再切回 tmux-auto 标签检查）
+        // 非法会话名校验：保存/连接前拦截并提示，不静默回退成 rusterm
+        await connectProfileViaUi(tp, {
+          name: "tmux-bad-name",
+          host: "127.0.0.1",
+          port: tmuxPort,
+          user: "test",
+          keyPath: keyPath2,
+          tmuxMode: "create",
+          tmuxSession: "bad name",
+        });
+        await tp.waitForFunction(
+          () => (document.getElementById("f-hint")?.textContent || "").includes("tmux 会话名"),
+          null,
+          { timeout: 5_000 },
+        );
+        assert.strictEqual(await tp.locator("#connect-dialog[open]").count(), 1, "非法会话名不应关闭连接对话框");
+        await tp.keyboard.press("Escape");
+        log("非法 tmux 会话名在表单层拦截并提示");
+
+        // 关闭第 1 个窗格（rusterm），再触发自愈：存活的 rusterm-2 窗格重连后仍应叫 rusterm-2（不漂移成 rusterm）
+        await tp.locator("#tabs .tab").first().click();
+        await tp.evaluate(() => {
+          const leaves = [...document.querySelectorAll(".pane-leaf")].filter((el) => el.offsetParent !== null);
+          const closeBtn = leaves[0]?.querySelector('button.pane-btn[title="关闭此终端"]');
+          closeBtn?.click();
+        });
+        await tp.waitForFunction(
+          () => {
+            const states = (window.rusTermDebug?.tmuxStates() || []).filter((s) => s.mode === "auto" && s.state === "open");
+            return states.length === 1 && states[0].session === "rusterm-2";
+          },
+          null,
+          { timeout: 10_000 },
+        );
+
+        // 引擎自愈后重新接回 tmux（tmux-pick 标签此时目标 brandnew 仍不存在但 extra-1 已在远端；统一用 Escape 关掉其选择框）
         const pids = findEnginePids(electronApp.process().pid);
         assert(pids.length > 0, "应能找到引擎进程以测试 tmux 自愈重接");
         execFileSync("powershell", ["-NoProfile", "-Command", `Stop-Process -Id ${pids[0]} -Force`]);
         await tp.waitForFunction(
-          () => (window.rusTermDebug?.tmuxStates() || []).some((s) => s.session === "rusterm" && s.mode === "auto"),
+          () => (window.rusTermDebug?.tmuxStates() || []).some((s) => s.session === "rusterm-2" && s.mode === "auto"),
           null,
           { timeout: 40_000 },
         );
         await tp.keyboard.press("Escape").catch(() => {});
         await tp.evaluate(() => {
-          const b = document.querySelector('[data-tmux-cancel]');
-          if (b) b.click();
+          document.querySelectorAll("[data-tmux-cancel]").forEach((b) => b.click());
         });
-        await tp.locator("#tabs .tab").first().click();
         await tp.waitForFunction(
-          () => (window.rusTermDebug?.screenTexts() || []).some((t) => t.replace(/\s+/g, "").includes("TMUX_MOCK_ATTACHED:rusterm")),
+          () => (window.rusTermDebug?.tmuxStates() || []).some((s) => s.session === "rusterm-2" && s.mouseEnabled),
           null,
           { timeout: 40_000 },
         );
-        log("引擎崩溃自愈重连后再次接回 tmux rusterm");
+        const afterHealNames = await tp.evaluate(() =>
+          (window.rusTermDebug?.tmuxStates() || []).filter((s) => s.mode === "auto" && s.state === "open").map((s) => s.session),
+        );
+        assert(afterHealNames.includes("rusterm-2") && !afterHealNames.includes("rusterm"), `自愈后窗格会话名不应漂移: ${JSON.stringify(afterHealNames)}`);
+        log("关闭主窗格后引擎自愈：存活窗格仍接回原固化会话 rusterm-2（无名字漂移）");
 
         // 关闭重开客户端：工作区恢复自动接回已有 rusterm（不开新 shell）
         await tp.waitForTimeout(600);
@@ -798,11 +885,11 @@ async function main() {
         electronApp = relRestored.electronApp;
         const rp = relRestored.page;
         await rp.waitForFunction(
-          () => (window.rusTermDebug?.tmuxStates() || []).some((s) => s.session === "rusterm" && s.mouseEnabled),
+          () => (window.rusTermDebug?.tmuxStates() || []).some((s) => s.session === "rusterm-2" && s.mouseEnabled),
           null,
           { timeout: 40_000 },
         );
-        log("重启客户端工作区恢复后自动接回已有 tmux 会话 rusterm（非新开 shell）");
+        log("重启客户端工作区恢复后自动接回已有 tmux 会话 rusterm-2（非新开 shell）");
         await electronApp.close();
         electronApp = null;
         fs.rmSync(userDataTmux, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 });
@@ -862,6 +949,57 @@ async function main() {
           log("远端未安装 tmux 回退普通 shell 且 startupCommand 正常执行验证通过");
         } finally {
           fallbackProc.kill("SIGKILL");
+        }
+
+        // 12c. 远端已安装 tmux 但 set-option mouse on 返回非 0：前端不得误报 mouseEnabled=true
+        const failMouseProc = spawn(sshdBin, ["--port", "0", "--allow-pubkey", authKeys2, "--root", path.join(sandbox2, "sftp")], {
+          env: { ...process.env, HOME: homeDir2, USERPROFILE: homeDir2, RUS_TERM_TEST_SSHD_TMUX_SEED: "rusterm", RUS_TERM_TEST_SSHD_TMUX_FAIL_MOUSE: "1" },
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        const fmPort = await new Promise((resolve, reject) => {
+          let buf = "";
+          const timer = setTimeout(() => reject(new Error("fail-mouse sshd 启动超时")), 15_000);
+          failMouseProc.stdout.on("data", (chunk) => {
+            buf += chunk.toString("utf8");
+            for (const line of buf.split(/\r?\n/)) {
+              if (line.trim().startsWith("{")) {
+                const obj = JSON.parse(line);
+                if (obj.event === "listening") { clearTimeout(timer); resolve(obj.port); return; }
+              }
+            }
+          });
+          failMouseProc.on("exit", (c) => { clearTimeout(timer); reject(new Error(`fail-mouse sshd exit ${c}`)); });
+        });
+        try {
+          const fmUd = fs.mkdtempSync(path.join(os.tmpdir(), "rterm-tmux-fm-"));
+          const fm = await launchApp(fmUd, homeDir2);
+          electronApp = fm.electronApp;
+          const mp = fm.page;
+          await mp.waitForSelector("#empty-new", { timeout: 15_000 });
+          await connectProfileViaUi(mp, {
+            name: "tmux-mouse-fail",
+            host: "127.0.0.1",
+            port: fmPort,
+            user: "test",
+            keyPath: keyPath2,
+            tmuxMode: "auto",
+            tmuxSession: "rusterm",
+          });
+          await mp.waitForSelector("#hostkey-dialog[open]", { timeout: 15_000 }).then(() => mp.click("#hk-accept")).catch(() => {});
+          await mp.waitForFunction(
+            () => (window.rusTermDebug?.screenTexts() || []).some((t) => t.includes("开启鼠标模式失败")),
+            null,
+            { timeout: 25_000 },
+          );
+          const failStates = await mp.evaluate(() => (window.rusTermDebug?.tmuxStates() || []).map((s) => ({ session: s.session, mouseEnabled: s.mouseEnabled })));
+          assert(failStates.some((s) => s.session === "rusterm" && s.mouseEnabled === false), `mouse on 失败时 mouseEnabled 必须为 false: ${JSON.stringify(failStates)}`);
+          await electronApp.close();
+          electronApp = null;
+          pageRef = null;
+          try { fs.rmSync(fmUd, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }); } catch {}
+          log("远端 set-option mouse on 失败时正确提示且 mouseEnabled=false（未谎报成功）");
+        } finally {
+          failMouseProc.kill("SIGKILL");
         }
       } finally {
         try { tmuxProc.kill("SIGKILL"); } catch {}

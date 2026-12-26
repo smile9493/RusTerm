@@ -222,6 +222,15 @@ export class SessionView {
   /** tmux 接回状态（仅前端可观测标记，不影响终端语义） */
   tmuxSessionName: string | null = null;
   tmuxMouseEnabled = false;
+  /** 首次分配后固化的目标会话名：重连/自愈保持不变，不受其它窗格关闭影响 */
+  tmuxTargetName: string | null = null;
+  /** 当前一次 tmux 探测/接回/选择流程的中止控制器（关闭/断线/重开自动中止） */
+  tmuxAbort: AbortController | null = null;
+
+  cancelTmuxSetup(): void {
+    this.tmuxAbort?.abort();
+    this.tmuxAbort = null;
+  }
 
   /** 远端（如 tmux）是否开启了鼠标上报 */
   get mouseTrackingActive(): boolean {
@@ -291,6 +300,7 @@ export class SessionView {
   }
 
   attach(channel: number, autoFocus = true): void {
+    this.cancelTmuxSetup();
     this.detachBinary?.();
     this.channel = channel;
     this.state = "open";
@@ -317,6 +327,7 @@ export class SessionView {
   }
 
   prepareEngineRestart(notice: string): void {
+    this.cancelTmuxSetup();
     this.detachBinary?.();
     this.detachBinary = null;
     this.channel = null;
@@ -326,6 +337,7 @@ export class SessionView {
   }
 
   markEngineLost(): void {
+    this.cancelTmuxSetup();
     this.detachBinary?.();
     this.detachBinary = null;
     this.channel = null;
@@ -335,6 +347,7 @@ export class SessionView {
   }
 
   awaitCredentials(): void {
+    this.cancelTmuxSetup();
     this.detachBinary?.();
     this.detachBinary = null;
     this.channel = null;
@@ -354,6 +367,7 @@ export class SessionView {
   }
 
   fail(message: string): void {
+    this.cancelTmuxSetup();
     this.term.writeln(`\r\n\x1b[31m连接失败: ${message}\x1b[0m`);
     this.state = "closed";
     this.exitCode = null;
@@ -361,6 +375,7 @@ export class SessionView {
   }
 
   markClosed(code: number | null): void {
+    this.cancelTmuxSetup();
     if (this.state === "closed") return;
     this.state = "closed";
     this.exitCode = code;
@@ -403,6 +418,7 @@ export class SessionView {
   }
 
   dispose(): void {
+    this.cancelTmuxSetup();
     this.detachBinary?.();
     if (this.logging) {
       this.logging = false;
