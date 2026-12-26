@@ -1,19 +1,18 @@
 # RusTerm 规划与现状实录
 
-> **本文档定位（2026-12-26，0.4.0 发布版校准）**
-> 本文区分「当前 0.4.0 现状」与「历史阶段实施记录」：
-> - **第 1～4 节**：截至 Phase 6 / `0.4.0` 的真实架构、安全边界、平台与测试现状。
-> - **第 5 节**：明确未做 / 后续开放问题（B2 会话续接、macOS 产物、代码签名、静默自动更新等）。
+> **本文档定位（2026-12-26，0.5.0 Phase 7 校准）**
+> 本文区分「当前 0.5.0 现状」与「历史阶段实施记录」：
+> - **第 1～5 节**：截至 Phase 7 / `0.5.0` 的真实架构、安全边界、平台与测试现状。
 > - **折叠归档区**：Phase 4（`0.2.0`）时期的问题诊断底稿（原第 1～7 节）。其中指出的连接复用、凭据泄露、单实例 SFTP、分屏手感、自包含测试等短板**已在 Phase 5 与 Phase 6 解决**，仅作决策历史留存，**不代表当前状态**。
-> - **文末第 8～9 节**（编号保留便于追溯）：Phase 5（`0.2.1`）与 Phase 6（`0.4.0`）的完整实施与验证证据。
+> - **文末第 8～10 节**（编号保留便于追溯）：Phase 5（`0.2.1`）、Phase 6（`0.4.0`）与 Phase 7（`0.5.0` tmux 探测/接回/鼠标透传）的完整实施与验证证据。
 
 ---
 
-## 1. 一句话结论与当前完成度（0.4.0）
+## 1. 一句话结论与当前完成度（0.5.0）
 
-RusTerm 在 **`0.4.0`** 阶段是一个**架构分层清晰、凭据边界收口、具备日常生产力手感、支持 Windows 与 Linux 安装包、并有自包含自动化测试与 CI 保障的桌面 SSH 终端**。
+RusTerm 在 **`0.5.0`** 阶段是一个**架构分层清晰、凭据边界收口、支持远端 tmux 自动探测/会话接回与鼠标透传、支持 Windows 与 Linux 安装包、并有自包含自动化测试与 CI 保障的桌面 SSH 终端**。
 
-- **窄口径（各 Phase 计划项）**：Phase 0–6 计划项全部完成并附验证记录。
+- **窄口径（各 Phase 计划项）**：Phase 0–7 计划项全部完成并附验证记录。
 - **宽口径（日常主力使用体验）**：已具备连接复用分屏、按连接隔离的 SFTP 缓存与目录递归、可配置自动隧道、分组/OSC 标题/标签排序、启动命令（如 `tmux new -As rusterm`）与工作区/引擎自愈恢复。与商业级终端的主要差距收敛在**代码签名、静默自动更新、真·断线会话续接（B2/daemon）和 macOS 平台分发**。
 
 | 维度 | 当前水平（0.4.0） | 已验证做到 | 剩余边界 |
@@ -59,7 +58,7 @@ RusTerm 在 **`0.4.0`** 阶段是一个**架构分层清晰、凭据边界收口
    - 关闭单个 PTY 甚至关闭某连接全部 PTY，只要 SFTP/隧道仍持有引用，底层 SSH 连接就保持不断（由 `tests/e2e/test_stage3.py` 第 8 步断言）。keepalive 在 Connection 层唯一执行。
 2. **引擎状态仍绑定在「主进程那条唯一 WS」上（B1）**
    - WS 断开时引擎清理该 WS 名下的会话表（防泄漏）。主进程常驻持 WS 使普通渲染刷新不直接断 WS，但**引擎进程崩溃或被重启**后旧远端 shell 现场无法保留，恢复语义为「按原 `ConnectionProfile` 并行重登」。
-   - 若需跨客户端重启保留远端工作现场，推荐在 `ConnectionProfile.startupCommand` 配置 `tmux new -As rusterm` 接回远端 tmux 会话（引擎不自动探测或托管 tmux）。
+   - 若需跨客户端重启保留远端工作现场，推荐在连接表单配置 `tmuxMode: "auto"`（或 `create`），前端会通过 `session.exec` 探测远端 tmux 并自动接回/新建命名会话（也可直接用 `startupCommand` 配置 `tmux new -As rusterm`）。
 3. **隧道与 SFTP 已一级化（Phase 5 C）**
    - SFTP 在前端按 `connectionId` 缓存完整视图状态；隧道支持 `Profile.tunnels` 自动配置与独立 Profile 隧道。
 4. **前端协调层规模**
@@ -93,14 +92,15 @@ RusTerm 在 **`0.4.0`** 阶段是一个**架构分层清晰、凭据边界收口
 |---|---|---|
 | Phase 0–4（骨架、SSH 认证与协议、重功能 SFTP/隧道/监控、安装包与基础恢复） | `0.1.x` → `0.2.0` | 已合入主线；Phase 4 基线底稿见下方折叠归档 |
 | Phase 5（A2 Connection 解耦、C 隧道/SFTP 一级化、D 唯一 WS 主进程收口、0.2.1 止血基线） | `0.2.1` | 已完成并推送提交 `43bdb5d`；记录见第 8 节 |
-| Phase 6（分屏比例/导航、OSC 标题/标签排序/分组/并行恢复/startupCommand、WebGL 与会话日志、SFTP 拖拽与递归、Snippets 增强、自包含 E2E、Windows Agent 实测、检查更新、Win+Linux 打包与 CI） | `0.4.0` | 代码完成并实测通过；记录见第 9 节 |
+| Phase 6（分屏比例/导航、OSC 标题/标签排序/分组/并行恢复/startupCommand、WebGL 与会话日志、SFTP 拖拽与递归、Snippets 增强、自包含 E2E、Windows Agent 实测、检查更新、Win+Linux 打包与 CI） | `0.4.0` | 已完成并发布 GitHub Release `v0.4.0`，CI 全绿；记录见第 9 节 |
+| Phase 7（远端 tmux `session.exec` 探测与 `list-sessions`、auto/create 接回与会话选择弹窗、多窗格会话名隔离、`tmux mouse on` 与 xterm 鼠标透传/Shift 选择、恢复与自愈同路、mock tmux + Linux 真实 tmux 冒烟） | `0.5.0` | 代码完成并实测通过；记录见第 10 节 |
 
 ---
 
-## 5. 明确未做与后续开放问题（0.4.0 之后的候选方向）
+## 5. 明确未做与后续开放问题（0.5.0 之后的候选方向）
 
-1. **B2：真·会话续接（引擎全局会话表 + WS 断线宽限/回放，或独立后台 daemon）**：Phase 6 已拍板不做；跨重启保留远端现场目前依赖用户 `startupCommand` 接回 `tmux`。
-2. **深度 tmux 集成**：自动探测远端 tmux、控制模式（`-CC`）解析、鼠标与窗格映射，均留待后续评估。
+1. **B2：真·会话续接（引擎全局会话表 + WS 断线宽限/回放，或独立后台 daemon）**：Phase 7 已明确不做（引擎仍随 Electron 同生共死）；跨重启保留远端现场通过 `tmuxMode` 自动探测接回远端 tmux 实现。
+2. **`tmux -CC` 控制模式与窗格映射**：不把 tmux window/pane 映射成 RusTerm 原生标签或分屏，也不自动改远端 `~/.tmux.conf`。
 3. **macOS 平台交付**：已有 `electron-builder` 配置占位，缺 Mac runner 实测、签名与公证。
 4. **代码签名与静默自动更新**：Windows Authenticode 证书签名、macOS 公证、`electron-updater` 自动下载替换安装均不在当前范围（当前只做 Release 页提示）。
 5. **其他认证与协议细节**：SSH 证书（`-cert.pub`）、FIDO2/U2F、GSSAPI，以及远端 Linux 以外的监控指标采集适配。
@@ -466,3 +466,43 @@ RusTerm 目前的真实定位是：**内核协议栈扎实、重型功能齐全�
 - **客户端「检查更新」真实链路验证通过**：
   - 公开匿名请求 `https://api.github.com/repos/smile9493/RusTerm/releases/latest` 实测 HTTP 200，返回 `"tag_name": "v0.4.0"` 及全部 4 个资产下载链接（消除此前 404/403 兜底态）。
   - 在本机打包应用中将当前版本模拟为 `0.3.0` 运行真实 `checkUpdates()`：返回 `ok: true, latest: "v0.4.0", hasUpdate: true`；设置面板点击「检查更新」弹出应用内对话框：`发现 RusTerm v0.4.0（当前 0.3.0）。是否前往 GitHub Release 下载？`（按钮：查看 Release / 稍后 / 取消）；点击「查看 Release」确认调用 `openExternal("https://github.com/smile9493/RusTerm/releases/tag/v0.4.0")`。
+
+---
+
+## 10. Phase 7 实施与验收记录（tmux 探测、接回与鼠标透传，`0.5.0`，2026-12-26）
+
+### 10.1 实施范围（严格对应 Phase 7 计划）
+
+- **配置与表单（`app/src/shared.ts`、`index.html`、`renderer.ts`、`styles.css`）**
+  - `ConnectionProfile` 新增 `tmuxMode?: "off" | "auto" | "create"`（缺省 `off`）、`tmuxSession?: string`（缺省 `rusterm`，正则 `^[A-Za-z0-9_.-]{1,64}$` 消毒，非法回退默认名）、`tmuxMouse?: boolean`（tmux 模式下默认 `true`）。
+  - 连接表单「启动命令」下方新增 tmux 模式下拉框、会话名输入与鼠标开关复选框；`sanitizeProfile` 持久化至 `connections.json`。
+- **探测、接回/新建与多窗格隔离（`app/src/tmux.ts`、`renderer.ts`）**
+  - 所有探测均通过主进程 `session.exec` 在独立非交互通道执行，不占 PTY：`command -v tmux` 探测安装情况，`tmux list-sessions -F '#{session_name} #{session_windows} #{session_attached}'` 解析会话名/窗口数/附着数。
+  - `openPtyOnView` 在 `tmuxMode !== "off"` 时异步进入 `setupTmuxForView`：
+    - 未安装 tmux：PTY 内与状态栏提示「远端未安装 tmux，已回退普通 shell」，连接保持可用并照常执行 `startupCommand`。
+    - `create`：发送 `tmux new-session -A -s <name>`。
+    - `auto`：目标已存在 → `tmux attach-session -t <name>`；无任何会话 → `tmux new-session -s <name>`；有其他会话但目标不存在且为首个窗格 → 应用内对话框（`tmux-session-list`）列出已有会话，可点击附着、`新建 <target>` 或取消（`Escape`/点遮罩/取消按钮）停在普通 shell。
+  - 多窗格隔离：首个窗格用 `<tmuxSession>`，后续窗格用 `<tmuxSession>-2`、`-3`（非首窗格不弹全局选择框，直接新建独立会话名，避免多个本地 PTY 互抢同一 tmux 会话客户端）。
+  - 工作区恢复、`Ctrl+Shift+T`、引擎崩溃自愈重登、单窗格重连均复用 `openPtyOnView` 同一套探测+接回逻辑；`startupCommand` 在接回命令之后延时发送；`tmuxMode = "off"` 分支保持与 `0.4.0` 完全一致（仅 80ms 后发送 `startupCommand`）。
+- **鼠标透传（`session-view.ts`、`renderer.ts`）**
+  - 接回成功且 `tmuxMouse !== false` 时通过 `session.exec` 执行 `tmux set-option -t <name> mouse on`（失败仅在终端提示不打断会话）。
+  - 远端开启 mouse reporting（xterm `modes.mouseTrackingMode !== "none"`）后，xterm 自动把点击/拖动/滚轮编码为鼠标序列发往远端；`rightClickPaste` 在鼠标上报期间自动降级；右键菜单让位给终端鼠标（`Shift+右键` 仍打开本地菜单），本地文本选择使用 `Shift+拖动`。
+- **测试与 CI（`test_sshd.rs`、`scripts/e2e-ui.cjs`、`tests/e2e/test_tmux_smoke.py`、`.github/workflows/ci.yml`）**
+  - `rus-term-test-sshd` 支持模拟 tmux：默认 `tmux installed = true`（可用环境变量 `RUS_TERM_TEST_SSHD_NO_TMUX=1` 模拟未安装，`RUS_TERM_TEST_SSHD_TMUX_SEED` 预置逗号分隔会话名）；支持 `command -v tmux`、`list-sessions`、`set-option mouse on`，PTY 内执行 attach/new-session 输出可断言标记 `TMUX_MOCK_{ATTACHED|CREATED}:<name>` 并开启终端 `1000/1006` 鼠标模式；鼠标序列输入回显 `TMUX_MOUSE_INPUT:<hex>`。`active_tmux` 按 SSH 连接隔离，修复跨连接 `ChannelId` 键污染。
+  - `scripts/e2e-ui.cjs` 新增第 12 节 tmux 用例（Windows 本机不依赖 tmux）；Linux 新增 `tests/e2e/test_tmux_smoke.py`（`tests/e2e/run.sh` 末尾执行），CI `ubuntu-latest` 安装 `tmux` 运行真实 tmux 冒烟。
+  - 桌面版本号升级：`app/package.json` 与 `package-lock.json` 根版本 → `0.5.0`。
+
+### 10.2 本地与构建机验证证据（2026-12-26）
+
+| 测试项 | 环境 | 结果 |
+|---|---|---|
+| TypeScript 编译（`npm run build`：`tsc` main + renderer + esbuild） | Windows 本机 | 通过，0 编译错误 |
+| Linux 真实 tmux 冒烟（`python3 tests/e2e/test_tmux_smoke.py <engine>`） | Linux 构建机 `192.168.2.227`（已安装 `tmux 3.5a`，临时 `sshd` 随机端口 + `TMUX_TMPDIR` 隔离 socket） | `OK session.exec 探测真实 tmux 成功，list-sessions 包含 rterm-e2e-...` → `OK 关闭 PTY 后重新 attach-session 接回 + set-option mouse on 生效` → `ALL REAL TMUX SMOKE PASSED` |
+| 自包含 UI E2E（`node scripts/e2e-ui.cjs`，未改 `authorized_keys`） | Windows 本机 Electron + 交叉编译 `rus-term-test-sshd.exe` | `ALL E2E UI CHECKS PASSED (self-contained local sshd)`：原有 1–11 项（`startupCommand` 在 `tmuxMode=off` 下执行、OSC、分屏、SFTP、隧道、监控、Snippets、杀引擎自愈、重启恢复比例）全部回归通过；新增断言全部通过：①`auto` 接回预置 `rusterm`（`TMUX_MOCK_ATTACHED:rusterm`）+ `mouse on`；②鼠标点击透传收到 `TMUX_MOUSE_INPUT:` 回显且 `rightClickPaste` 降级；③Shift 点击/拖动；④分屏第二窗格用 `rusterm-2`；⑤目标名不存在弹出会话列表并附着 `extra-1`；⑥杀引擎自愈重接 `rusterm`；⑦关闭重开客户端（已保存连接）工作区恢复自动接回 `rusterm`；⑧`NO_TMUX` 回退普通 shell 并执行 `startupCommand` |
+| 打包态冒烟（`runPackagedSmoke`） | Windows 本机 `app/release/win-unpacked/RusTerm.exe` | `packaged smoke ok: 引擎就绪 ... engine=...\resources\rus-term-engine.exe` |
+
+### 10.3 已知边界
+
+- **B1 生命周期不变**：引擎仍随 Electron 退出而结束；重连后是新的本地 PTY，靠远端 tmux 接回工作现场。未保存凭据的临时连接在关闭客户端重开后不会自动重登（与 0.4.0 一致），已保存凭据的连接可跨客户端重启自动接回。
+- **多窗格独立会话名**：第二窗格默认后缀 `-2` 避免互抢同一 tmux 会话，需要手工在多个窗格看同一 tmux 会话的用户仍可手动输入 `tmux attach-session -t <名>`（远端 tmux 自身支持多客户端同尺寸/独立尺寸策略）。
+- 仍未做 `tmux -CC`、代码签名、静默自动更新与 macOS 产物。

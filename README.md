@@ -78,9 +78,9 @@ scp -i ~/.ssh/rterm_1panel root@192.168.2.227:/root/work/RusTerm/engine/target/r
 - [docs/PLAN.md](docs/PLAN.md)：分阶段规划
 - [docs/STYLE.md](docs/STYLE.md)：界面风格参考（提取自 Argus 应用视觉体系）
 
-## 安装与打包（0.4.0，支持 Windows + Linux；macOS 仅预留配置）
+## 安装与打包（0.5.0，支持 Windows + Linux；macOS 仅预留配置）
 
-当前版本：`0.4.0`（桌面端版本号，见 `app/package.json`）。安装包**未代码签名**，Windows SmartScreen 可能提示「Windows 已保护你的电脑」，选「更多信息」→「仍要运行」即可。
+当前版本：`0.5.0`（桌面端版本号，见 `app/package.json`）。安装包**未代码签名**，Windows SmartScreen 可能提示「Windows 已保护你的电脑」，选「更多信息」→「仍要运行」即可。
 
 ### Windows（NSIS 安装包 + 便携版）
 
@@ -96,8 +96,8 @@ powershell -ExecutionPolicy Bypass -File scripts/pack-win.ps1
 
 产物在 `app/release/`：
 
-- `RusTerm-Setup-0.4.0.exe`：NSIS 安装包（按用户安装，开始菜单快捷方式）
-- `RusTerm-0.4.0-portable.exe`：便携版，单文件直接运行
+- `RusTerm-Setup-0.5.0.exe`：NSIS 安装包（按用户安装，开始菜单快捷方式）
+- `RusTerm-0.5.0-portable.exe`：便携版，单文件直接运行
 
 两者都会从 `resources/rus-term-engine.exe` 拉起引擎（已由 `scripts/e2e-ui.cjs` 末尾的 `runPackagedSmoke` 断言验证）。
 
@@ -111,8 +111,8 @@ bash scripts/pack-linux.sh
 
 产物在 `app/release/`：
 
-- `RusTerm-0.4.0-x86_64.AppImage`
-- `rus-term-app_0.4.0_amd64.deb`
+- `RusTerm-0.5.0-x86_64.AppImage`
+- `rus-term-app_0.5.0_amd64.deb`
 
 打包后应用从 `resources/rus-term-engine` 拉起 Linux 引擎。桌面环境缺少系统 OpenSSH 时也不影响 SSH 连接（引擎自带 russh 协议栈）。
 
@@ -143,3 +143,21 @@ bash scripts/pack-linux.sh
 - [x] Phase 4：可安装、可恢复（NSIS / 便携版、引擎自愈、工作区还原；0.2.0）
 - [x] Phase 5：Connection 与 PTY 解耦（A2）、隧道/SFTP 一级化（C）、唯一 WS 收到主进程 + MessagePort（D）；0.2.1
 - [x] Phase 6：日常手感与生产力（分屏比例/Alt 导航/Ctrl+Shift+T、OSC 标题/标签拖拽/分组/并行恢复/`startupCommand`、WebGL/会话日志、SFTP 拖拽与目录递归、Snippets 增强）+ 自包含测试 + Windows/Linux 打包与 CI + GitHub Release 检查更新（0.4.0）
+- [x] Phase 7：tmux 探测、接回与鼠标透传（`tmuxMode` auto/create、多会话选择弹窗、多窗格独立会话名、`mouse on` 透传与 Shift 选择、无 tmux 回退、恢复/自愈同路接回；0.5.0）
+
+## tmux 会话接回与鼠标（0.5.0）
+
+连接表单的「tmux 接入」区域提供三个选项（默认关闭，旧连接行为完全不变）：
+
+| 字段 | 说明 |
+|---|---|
+| **tmux 接入模式** | `不使用 tmux`（默认）/ `自动探测并接回已有会话`（`auto`）/ `直接新建 / 附着指定会话`（`create`） |
+| **tmux 会话名** | 默认 `rusterm`；只允许字母、数字、`_`、`-`、`.`（非法字符回退默认名） |
+| **接回 tmux 后开启鼠标** | 默认开启；在远端通过 `session.exec` 执行 `tmux set-option -t <会话名> mouse on` |
+
+- **auto 模式决策**：远端未安装 tmux → 保持普通 shell 可用并在终端/状态栏提示回退；目标会话已存在 → `tmux attach-session -t <名>` 接回；远端无任何会话 → `tmux new-session -s <名>`；远端有**其他**会话但目标名不存在 → 弹出应用内对话框列出已有会话（显示窗口数与连接数），可选择附着已有会话、新建目标会话或取消停在普通 shell。
+- **恢复与自愈同路**：`create` 模式发 `tmux new-session -A -s <名>`。工作区恢复（关闭重开客户端）、引擎崩溃自愈、`Ctrl+Shift+T` 恢复关闭标签均走同一套探测+接回流程，重新连上远端 tmux 会话而不是新开空 shell（跨客户端重启自动恢复需连接已保存凭据）。
+- **`startupCommand` 兼容**：tmux 模式下 `startupCommand` 在接回命令之后发送，可在 tmux 内部继续执行命令（如 `htop`）。
+- **多窗格隔离**：同一标签启用 tmux 的多个分屏窗格，第 1 窗格使用 `<会话名>`，第 2、3… 窗格使用 `<会话名>-2`、`-3`，避免多个本地 PTY 同时 attach 同一 tmux 会话互抢客户端。
+- **鼠标与本地选择**：远端 tmux 开启鼠标后，单击切换 pane、拖动和滚轮直接透传给 tmux 处理；本地文本选择使用 **`Shift+拖动`**（xterm 标准惯例），`Shift+右键` 可打开本地菜单（鼠标模式下 `rightClickPaste` 自动降级为右键交给终端）。
+- **边界（明确不做）**：仍采用 B1 生命周期模型（引擎随 Electron 退出，重连后靠远端 tmux 接回现场），不做 B2 引擎守护进程会话续接；不做 `tmux -CC` 控制模式，不把 tmux window/pane 映射为 RusTerm 原生标签或分屏；不自动修改远端 `~/.tmux.conf`。

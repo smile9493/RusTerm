@@ -339,6 +339,26 @@ Phase 6 未新增、未修改任何引擎 JSON-RPC 方法、事件或二进制�
 - **SFTP 目录递归与同名冲突策略**：目录遍历、远端 `sftp.mkdir`（已存在忽略）与「覆盖 / 跳过 / 取消」判断全部在前端编排，底层仍复用 `sftp.upload` / `sftp.download`（128 KiB 分块）与 `overwrite` 参数。无同名冲突时前端不再弹确认框。
 - **会话日志落盘**：PTY 原始输出字节（`0x02` / `0x03` 帧载荷）在主进程侧旁路追加写入 `userData/session-logs/`（默认关闭），不经过引擎新增接口，也不记录任何口令/凭据字段。
 
+## Phase 7（0.5.0）协议说明：无新增引擎 RPC（tmux 探测与接回）
+
+Phase 7 同样**未新增、未修改**任何引擎 JSON-RPC 方法、事件或二进制帧格式，`PROTOCOL_VERSION` 仍为 `1`。tmux 探测、鼠标开关均通过现有 `session.exec` 完成，接回命令通过现有 PTY 输入（`0x01` 帧）发送：
+
+1. **探测（`session.exec`，挂接在 `connectionId` 上）**
+   - `command -v tmux`：退出码非 0 或 `stdout` 为空 → 前端提示「远端未安装 tmux，已回退普通 shell」并保持普通交互 shell。
+   - `tmux list-sessions -F '#{session_name} #{session_windows} #{session_attached}'`：解析每行 `<name> <windows> <attached>`；无会话（退出码 1）按空列表处理。
+   - 开启鼠标：`tmux set-option -t <name> mouse on`（通过 `session.exec` 在独立非交互通道执行；失败只在终端提示，不打断 PTY）。
+2. **接回 / 新建（前端向已 attach 的 PTY 发送命令）**
+   - `tmuxMode = "create"`：发送 `tmux new-session -A -s <name>\r`。
+   - `tmuxMode = "auto"`：目标会话已存在 → `tmux attach-session -t <name>\r`；无任何会话 → `tmux new-session -s <name>\r`；存在其他会话但目标不存在 → 弹出应用内会话选择对话框（可附着已有会话、新建目标会话或取消留在普通 shell）。
+   - 同一标签多个启用 tmux 的分屏窗格：首个窗格使用 `<tmuxSession>`（默认 `rusterm`），后续窗格使用 `<tmuxSession>-2`、`-3` 后缀，避免多 PTY 同时 attach 同一 tmux 会话互抢客户端。
+   - `startupCommand` 在 tmux 接回命令之后延时发送；`tmuxMode` 缺省 `"off"` 时保持 0.4.0 行为。
+3. **鼠标透传与本地交互**
+
+   远端 tmux 进入 mouse mode 后向 xterm 发送 DECSET `1000`/`1002`/`1003`/`1006`，xterm 自动把点击/拖动/滚轮编码为鼠标序列经 PTY 传给 tmux：
+   - 普通点击/滚轮交给远端 tmux（本地右键菜单在鼠标上报模式下让位给终端，`Shift+右键` 仍可打开本地菜单；`rightClickPaste` 在鼠标模式下自动降级）。
+   - 本地文本选择使用 `Shift+拖动`；鼠标上报期间 `copyOnSelect` 不干扰远端鼠标选择。
+   - 工作区恢复、引擎自愈重登、`Ctrl+Shift+T`、单窗格重连均复用同一 `openPtyOnView` 探测与接回路径。
+
 ## 版本
 
 - `PROTOCOL_VERSION = 1`（`engine.ping` 返回 `protocol: 1`）。
