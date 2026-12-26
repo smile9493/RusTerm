@@ -506,3 +506,5 @@ RusTerm 目前的真实定位是：**内核协议栈扎实、重型功能齐全�
 - **B1 生命周期不变**：引擎仍随 Electron 退出而结束；重连后是新的本地 PTY，靠远端 tmux 接回工作现场。未保存凭据的临时连接在关闭客户端重开后不会自动重登（与 0.4.0 一致），已保存凭据的连接可跨客户端重启自动接回。
 - **多窗格独立会话名**：第二窗格默认后缀 `-2` 避免互抢同一 tmux 会话，需要手工在多个窗格看同一 tmux 会话的用户仍可手动输入 `tmux attach-session -t <名>`（远端 tmux 自身支持多客户端同尺寸/独立尺寸策略）。
 - 仍未做 `tmux -CC`、代码签名、静默自动更新与 macOS 产物。
+
+- **远端 GitHub Actions CI（run [51910629514](https://github.com/smile9493/RusTerm/actions/runs/51910629514)，commit `c9b49d1`）**：Linux 与 Windows 两条 job 全部 `success`（Windows 首轮曾因子窗格窄导致 `TMUX_MOCK_CREATED:rusterm-2` 折行触发断言超时，改为去空白归一化比较后通过）。
