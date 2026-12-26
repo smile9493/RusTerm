@@ -293,8 +293,13 @@ async fn connect_agent() -> Result<AgentClient<BoxedStream>, String> {
 async fn openssh_pipe_connect() -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
     use tokio::net::windows::named_pipe::ClientOptions;
     const ERROR_PIPE_BUSY: i32 = 231;
+    // 默认连接 Windows OpenSSH Agent 标准命名管道；自包含测试可通过环境变量指向临时 Agent 管道
+    let pipe_name = std::env::var("RUS_TERM_AGENT_PIPE")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| r"\\.\pipe\openssh-ssh-agent".to_string());
     for _ in 0..20 {
-        match ClientOptions::new().open(r"\\.\pipe\openssh-ssh-agent") {
+        match ClientOptions::new().open(pipe_name.as_str()) {
             Ok(client) => return Ok(client),
             Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;

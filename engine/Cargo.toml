@@ -21,13 +21,24 @@ serde_json = "1"
 sha1 = "0.11"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "io-util", "io-std", "time", "fs", "process"] }
 tokio-tungstenite = "0.30"
+tokio-stream = { version = "0.1", features = ["net"], optional = true }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+rand = { version = "0.10", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 pageant = "0.2"
 
+[features]
+default = []
+test-server = ["dep:rand", "dep:tokio-stream"]
+
 [dev-dependencies]
 rand = "0.10"
 tempfile = "3"
-tokio-stream = { version = "0.1", features = ["net"] }
+
+[[bin]]
+name = "rus-term-test-sshd"
+path = "src/bin/test_sshd.rs"
+required-features = ["test-server"]

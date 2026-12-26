@@ -1,0 +1,703 @@
+//! 自包含测试用临时 SSH 服务器 / SSH Agent（feature = "test-server"）。
+//!
+//! 不依赖系统 OpenSSH Server、Python 或管理员权限，不修改任何机器上的
+//! `~/.ssh/authorized_keys`。
+//!
+//! 用法：
+//!   rus-term-test-sshd --port 0 --allow-pubkey pubkeys.txt --root /tmp/sandbox --password test-pass
+//!   rus-term-test-sshd --agent-pipe /tmp/agent.sock
+
+use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use russh::keys::agent::client::AgentClient;
+use russh::keys::agent::server::{Agent as AgentTrait, serve as agent_serve};
+use russh::keys::{Algorithm, PrivateKey};
+use russh::server::{Auth, ChannelOpenHandle, Msg, Server as _, Session, VerifiedPublicKey};
+use russh::{Channel, ChannelId};
+use russh_sftp::protocol::{
+    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, SftpHandle, SftpString, Status, StatusCode, Version,
+};
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
+use tokio::sync::Mutex;
+
+fn arg_value(args: &[String], key: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == key).map(|w| w[1].clone())
+}
+
+struct TestServer {
+    allow_keys: Vec<String>,
+    password: Option<String>,
+    root: PathBuf,
+    channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
+}
+
+impl russh::server::Server for TestServer {
+    type Handler = TestSession;
+
+    fn new_client(&mut self, _peer: Option<SocketAddr>) -> Self::Handler {
+        TestSession {
+            allow_keys: self.allow_keys.clone(),
+            password: self.password.clone(),
+            root: self.root.clone(),
+            channels: self.channels.clone(),
+            pty_sizes: Arc::new(Mutex::new(HashMap::new())),
+            shell_bufs: Arc::new(Mutex::new(HashMap::new())),
+            cwds: Arc::new(Mutex::new(HashMap::new())),
+            sftp_channels: Arc::new(Mutex::new(std::collections::HashSet::new())),
+        }
+    }
+}
+
+struct TestSession {
+    allow_keys: Vec<String>,
+    password: Option<String>,
+    root: PathBuf,
+    channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
+    pty_sizes: Arc<Mutex<HashMap<ChannelId, (u32, u32)>>>,
+    shell_bufs: Arc<Mutex<HashMap<ChannelId, String>>>,
+    cwds: Arc<Mutex<HashMap<ChannelId, String>>>,
+    sftp_channels: Arc<Mutex<std::collections::HashSet<ChannelId>>>,
+}
+
+impl TestSession {
+    async fn is_sftp(&self, id: ChannelId) -> bool {
+        self.sftp_channels.lock().await.contains(&id)
+    }
+}
+
+fn virtual_to_local(root: &Path, vpath: &str) -> PathBuf {
+    let clean = vpath.trim_start_matches('/');
+    let mut out = root.to_path_buf();
+    for part in Path::new(clean).components() {
+        if let std::path::Component::Normal(seg) = part {
+            out.push(seg);
+        }
+    }
+    out
+}
+
+fn io_status(e: &std::io::Error) -> russh_sftp::server::StatusReply {
+    let code = match e.kind() {
+        std::io::ErrorKind::NotFound => StatusCode::NoSuchFile,
+        std::io::ErrorKind::PermissionDenied => StatusCode::PermissionDenied,
+        _ => StatusCode::Failure,
+    };
+    russh_sftp::server::StatusReply::new(code).with_message(e.to_string())
+}
+
+fn ok_status(id: u32) -> Status {
+    Status { id, status_code: StatusCode::Ok, error_message: String::new(), language_tag: "en-US".into() }
+}
+
+fn meta_attrs(local: &Path) -> FileAttributes {
+    let meta = std::fs::metadata(local).ok();
+    let mut attrs = meta.as_ref().map(FileAttributes::from).unwrap_or_default();
+    if meta.as_ref().is_some_and(|m| m.is_dir()) {
+        attrs.permissions = Some(0o040755);
+    } else {
+        attrs.permissions = Some(0o100644);
+    }
+    attrs
+}
+
+struct SandboxSftp {
+    root: PathBuf,
+    dir_offsets: HashMap<Vec<u8>, usize>,
+}
+
+impl SandboxSftp {
+    fn new(root: PathBuf) -> Self {
+        Self { root, dir_offsets: HashMap::new() }
+    }
+
+    fn resolve_handle(&self, bytes: &[u8]) -> Result<PathBuf, russh_sftp::server::StatusReply> {
+        let raw = String::from_utf8_lossy(bytes);
+        if let Some(rest) = raw.strip_prefix("f:") {
+            return Ok(PathBuf::from(rest));
+        }
+        Err(StatusCode::Failure.into())
+    }
+}
+
+impl russh_sftp::server::Handler for SandboxSftp {
+    type Error = russh_sftp::server::StatusReply;
+
+    fn unimplemented(&self) -> Self::Error {
+        StatusCode::OpUnsupported.into()
+    }
+
+    async fn init(&mut self, _version: u32, _extensions: HashMap<String, String>) -> Result<Version, Self::Error> {
+        Ok(Version::new())
+    }
+
+    async fn realpath(&mut self, id: u32, path: SftpString) -> Result<Name, Self::Error> {
+        let local = virtual_to_local(&self.root, &path);
+        let rel = local.strip_prefix(&self.root).unwrap_or(&local);
+        let norm = rel.to_string_lossy().replace('\\', "/");
+        let vp = if norm.is_empty() || norm == "." { "/".to_string() } else { format!("/{norm}") };
+        Ok(Name { id, files: vec![File::new(vp, FileAttributes::dummy())] })
+    }
+
+    async fn opendir(&mut self, id: u32, path: SftpString) -> Result<Handle, Self::Error> {
+        let local = virtual_to_local(&self.root, &path);
+        if !local.is_dir() { return Err(StatusCode::NoSuchFile.into()); }
+        let h: Vec<u8> = format!("dir:{path}").into_bytes();
+        self.dir_offsets.insert(h.clone(), 0);
+        Ok(Handle { id, handle: h.into() })
+    }
+
+    async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
+        let key = handle.as_bytes().to_vec();
+        let raw = String::from_utf8_lossy(&key).to_string();
+        if !raw.starts_with("dir:") { return Err(StatusCode::Eof.into()); }
+        let vdir = raw.trim_start_matches("dir:").to_string();
+        let local = virtual_to_local(&self.root, &vdir);
+        let mut entries: Vec<File> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&local) {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name == "." || name == ".." { continue; }
+                entries.push(File::new(name, meta_attrs(&entry.path())));
+            }
+        } else {
+            return Err(StatusCode::NoSuchFile.into());
+        }
+        entries.sort_by(|a, b| a.filename.cmp(&b.filename));
+        let offset = self.dir_offsets.entry(key).or_insert(0);
+        if *offset >= entries.len() {
+            return Err(StatusCode::Eof.into());
+        }
+        let end = (*offset + 32).min(entries.len());
+        let slice = entries[*offset..end].to_vec();
+        *offset = end;
+        Ok(Name { id, files: slice })
+    }
+
+    async fn open(
+        &mut self,
+        id: u32,
+        filename: SftpString,
+        pflags: OpenFlags,
+        _attrs: FileAttributes,
+    ) -> Result<Handle, Self::Error> {
+        let local = virtual_to_local(&self.root, &filename);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(pflags.contains(OpenFlags::CREATE));
+        if pflags.contains(OpenFlags::TRUNCATE) {
+            opts.truncate(true);
+        }
+        let _file = opts.open(&local).map_err(|e| io_status(&e))?;
+        let h = format!("f:{}", local.to_string_lossy().replace('\\', "/")).into_bytes();
+        Ok(Handle { id, handle: h.into() })
+    }
+
+    async fn close(&mut self, id: u32, _handle: SftpHandle) -> Result<Status, Self::Error> {
+        Ok(ok_status(id))
+    }
+
+    async fn read(&mut self, id: u32, handle: SftpHandle, offset: u64, len: u32) -> Result<Data, Self::Error> {
+        let p = self.resolve_handle(handle.as_bytes())?;
+        let mut f = std::fs::File::open(&p).map_err(|e| io_status(&e))?;
+        f.seek(SeekFrom::Start(offset)).map_err(|e| io_status(&e))?;
+        let mut buf = vec![0u8; len.min(512 * 1024) as usize];
+        let n = f.read(&mut buf).map_err(|e| io_status(&e))?;
+        if n == 0 {
+            return Err(StatusCode::Eof.into());
+        }
+        buf.truncate(n);
+        Ok(Data { id, data: buf })
+    }
+
+    async fn write(&mut self, id: u32, handle: SftpHandle, offset: u64, data: Vec<u8>) -> Result<Status, Self::Error> {
+        let p = self.resolve_handle(handle.as_bytes())?;
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).open(&p).map_err(|e| io_status(&e))?;
+        f.seek(SeekFrom::Start(offset)).map_err(|e| io_status(&e))?;
+        f.write_all(&data).map_err(|e| io_status(&e))?;
+        Ok(ok_status(id))
+    }
+
+    async fn lstat(&mut self, id: u32, path: SftpString) -> Result<Attrs, Self::Error> {
+        let local = virtual_to_local(&self.root, &path);
+        if !local.exists() {
+            return Err(StatusCode::NoSuchFile.into());
+        }
+        Ok(Attrs { id, attrs: meta_attrs(&local) })
+    }
+
+    async fn stat(&mut self, id: u32, path: SftpString) -> Result<Attrs, Self::Error> {
+        self.lstat(id, path).await
+    }
+
+    async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, Self::Error> {
+        let p = self.resolve_handle(handle.as_bytes())?;
+        if !p.exists() {
+            return Err(StatusCode::NoSuchFile.into());
+        }
+        Ok(Attrs { id, attrs: meta_attrs(&p) })
+    }
+
+    async fn mkdir(&mut self, id: u32, path: SftpString, _attrs: FileAttributes) -> Result<Status, Self::Error> {
+        let local = virtual_to_local(&self.root, &path);
+        if local.exists() {
+            return Err(StatusCode::Failure.with_message("already exists"));
+        }
+        std::fs::create_dir_all(&local).map_err(|e| io_status(&e))?;
+        Ok(ok_status(id))
+    }
+
+    async fn rmdir(&mut self, id: u32, path: SftpString) -> Result<Status, Self::Error> {
+        std::fs::remove_dir(virtual_to_local(&self.root, &path)).map_err(|e| io_status(&e))?;
+        Ok(ok_status(id))
+    }
+
+    async fn remove(&mut self, id: u32, filename: SftpString) -> Result<Status, Self::Error> {
+        std::fs::remove_file(virtual_to_local(&self.root, &filename)).map_err(|e| io_status(&e))?;
+        Ok(ok_status(id))
+    }
+
+    async fn rename(&mut self, id: u32, oldpath: SftpString, newpath: SftpString) -> Result<Status, Self::Error> {
+        std::fs::rename(virtual_to_local(&self.root, &oldpath), virtual_to_local(&self.root, &newpath))
+            .map_err(|e| io_status(&e))?;
+        Ok(ok_status(id))
+    }
+
+    async fn setstat(&mut self, id: u32, _path: SftpString, _attrs: FileAttributes) -> Result<Status, Self::Error> {
+        Ok(ok_status(id))
+    }
+
+    async fn fsetstat(&mut self, id: u32, _handle: SftpHandle, _attrs: FileAttributes) -> Result<Status, Self::Error> {
+        Ok(ok_status(id))
+    }
+}
+
+fn sample_probe_stdout() -> String {
+    "HOST rus-term-test-sshd\nCPU 100 0 100 800 0 0 0 0 0 0\nMemTotal 8388608\nMemAvailable 4194304\nNET 1024 2048\nDISK 10000000 5000000\nUPTIME 3600\nLOAD 0.01 0.02 0.03\nPROCS 42\nUNAME Linux rus-term-test\n".into()
+}
+
+fn run_shell_command(cmd_raw: &str, root: &Path, cwd: &str, size: (u32, u32)) -> (String, i32, Option<String>, bool) {
+    let cmd = cmd_raw.trim();
+    if cmd.is_empty() {
+        return (String::new(), 0, None, false);
+    }
+    if cmd.contains("/proc/stat") && cmd.contains("MemTotal") {
+        return (sample_probe_stdout(), 0, None, false);
+    }
+    let mut parts = cmd.splitn(2, char::is_whitespace);
+    let head = parts.next().unwrap_or("");
+    let rest = parts.next().unwrap_or("").trim();
+    match head {
+        "exit" => (String::new(), rest.parse::<i32>().unwrap_or(0), None, true),
+        "echo" => (format!("{}\r\n", rest.trim_matches('"').trim_matches('\'')), 0, None, false),
+        "osc-title" => {
+            let t = if rest.is_empty() { "vim /tmp/notes.txt" } else { rest };
+            (format!("\x1b]2;{t}\x07<title set: {t}>\r\n"), 0, None, false)
+        }
+        "stty" => {
+            if rest.starts_with("size") {
+                (format!("{} {}\r\n", size.1, size.0), 0, None, false)
+            } else {
+                (String::new(), 0, None, false)
+            }
+        }
+        "pwd" => (format!("{cwd}\r\n"), 0, None, false),
+        "ls" => {
+            let target = if rest.is_empty() { cwd.to_string() } else { rest.to_string() };
+            let local = virtual_to_local(root, &target);
+            let mut names: Vec<String> = std::fs::read_dir(&local)
+                .ok()
+                .into_iter()
+                .flat_map(|rd| rd.flatten())
+                .map(|e| {
+                    let n = e.file_name().to_string_lossy().to_string();
+                    if e.path().is_dir() { format!("{n}/") } else { n }
+                })
+                .collect();
+            names.sort();
+            (format!("{}\r\n", names.join("  ")), 0, None, false)
+        }
+        "cd" => {
+            let target = if rest.is_empty() { "/" } else { rest };
+            let local = virtual_to_local(root, target);
+            if local.is_dir() {
+                let rel = local.strip_prefix(root).unwrap_or(&local);
+                let norm = rel.to_string_lossy().replace('\\', "/");
+                let next = if norm.is_empty() || norm == "." { "/".into() } else { format!("/{norm}") };
+                (String::new(), 0, Some(next), false)
+            } else {
+                (format!("cd: no such file or directory: {target}\r\n"), 1, None, false)
+            }
+        }
+        "sleep" => {
+            let secs: f64 = rest.parse().unwrap_or(1.0);
+            std::thread::sleep(Duration::from_secs_f64(secs.min(10.0)));
+            (String::new(), 0, None, false)
+        }
+        _ => (format!("rus-term-test-sshd: unsupported command '{head}'\r\n"), 127, None, false),
+    }
+}
+
+impl russh::server::Handler for TestSession {
+    type Error = russh::Error;
+
+    async fn auth_publickey(&mut self, _user: &str, key: VerifiedPublicKey<'_>) -> Result<Auth, Self::Error> {
+        let s = key.public_key.to_openssh().unwrap_or_default();
+        let body = s.split_whitespace().nth(1).unwrap_or("");
+        if self.allow_keys.iter().any(|allowed| {
+            let ab = allowed.split_whitespace().nth(1).unwrap_or(allowed.as_str());
+            !ab.is_empty() && ab == body
+        }) {
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::reject())
+        }
+    }
+
+    async fn auth_password(&mut self, _user: &str, password: &str) -> Result<Auth, Self::Error> {
+        match &self.password {
+            Some(expected) if password == expected => Ok(Auth::Accept),
+            _ => Ok(Auth::reject()),
+        }
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.channels.lock().await.insert(channel.id(), channel);
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        host_to_connect: &str,
+        port_to_connect: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        match TcpStream::connect((host_to_connect, port_to_connect as u16)).await {
+            Ok(stream) => {
+                reply.accept().await;
+                tokio::spawn(async move {
+                    let mut up = channel.into_stream();
+                    let mut down = stream;
+                    if tokio::io::copy_bidirectional(&mut up, &mut down).await.is_ok() {
+                        let _ = up.shutdown().await;
+                    }
+                    drop(down);
+                });
+            }
+            Err(_) => {
+                reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn pty_request(
+        &mut self,
+        channel: ChannelId,
+        _term: &str,
+        col_width: u32,
+        row_height: u32,
+        _pix_width: u32,
+        _pix_height: u32,
+        _modes: &[(russh::Pty, u32)],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.pty_sizes.lock().await.insert(channel, (col_width, row_height));
+        session.channel_success(channel)?;
+        Ok(())
+    }
+
+    async fn window_change_request(
+        &mut self,
+        channel: ChannelId,
+        col_width: u32,
+        row_height: u32,
+        _pix_width: u32,
+        _pix_height: u32,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.pty_sizes.lock().await.insert(channel, (col_width, row_height));
+        session.channel_success(channel)?;
+        Ok(())
+    }
+
+    async fn shell_request(&mut self, channel: ChannelId, session: &mut Session) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        self.cwds.lock().await.entry(channel).or_insert_with(|| "/".into());
+        let _ = session.data(channel, bytes::Bytes::from_static(b"RusTerm test sshd ready\r\n$ "));
+        Ok(())
+    }
+
+    async fn exec_request(&mut self, channel: ChannelId, data: &[u8], session: &mut Session) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        let cmd = String::from_utf8_lossy(data).to_string();
+        let root = self.root.clone();
+        let handle = session.handle();
+        tokio::spawn(async move {
+            let (out, code, _cwd, _exit) = tokio::task::spawn_blocking(move || run_shell_command(&cmd, &root, "/", (80, 24)))
+                .await
+                .unwrap_or_default();
+            if !out.is_empty() {
+                let _ = handle.data(channel, bytes::Bytes::from(out.into_bytes())).await;
+            }
+            let _ = handle.exit_status_request(channel, code as u32).await;
+            let _ = handle.eof(channel).await;
+            let _ = handle.close(channel).await;
+        });
+        Ok(())
+    }
+
+    async fn data(&mut self, channel: ChannelId, data: &[u8], session: &mut Session) -> Result<(), Self::Error> {
+        if self.is_sftp(channel).await {
+            return Ok(());
+        }
+        let mut bufs = self.shell_bufs.lock().await;
+        let buf = bufs.entry(channel).or_default();
+        for &b in data {
+            match b {
+                b'\r' | b'\n' => {
+                    let line = std::mem::take(buf);
+                    drop(bufs);
+                    let size = self.pty_sizes.lock().await.get(&channel).copied().unwrap_or((80, 24));
+                    let cwd = self.cwds.lock().await.get(&channel).cloned().unwrap_or_else(|| "/".into());
+                    let root = self.root.clone();
+                    let sess_handle = session.handle();
+                    let cwds = self.cwds.clone();
+                    tokio::spawn(async move {
+                        let cwd_inner = cwd.clone();
+                        let (out, code, next_cwd, exit) =
+                            tokio::task::spawn_blocking(move || run_shell_command(&line, &root, &cwd_inner, size))
+                                .await
+                                .unwrap_or_default();
+                        if let Some(nc) = next_cwd {
+                            cwds.lock().await.insert(channel, nc);
+                        }
+                        if exit {
+                            let _ = sess_handle.exit_status_request(channel, code as u32).await;
+                            let _ = sess_handle.eof(channel).await;
+                            let _ = sess_handle.close(channel).await;
+                        } else {
+                            let prompt = format!("{out}\rtest@localhost:{cwd}$ ");
+                            let _ = sess_handle.data(channel, bytes::Bytes::from(prompt.into_bytes())).await;
+                        }
+                    });
+                    return Ok(());
+                }
+                3 => {
+                    buf.clear();
+                    let _ = session.data(channel, bytes::Bytes::from_static(b"^C\r\n$ "));
+                }
+                127 | 8 => {
+                    if !buf.is_empty() {
+                        buf.pop();
+                        let _ = session.data(channel, bytes::Bytes::from_static(b"\x08 \x08"));
+                    }
+                }
+                _ if b >= 32 => {
+                    buf.push(b as char);
+                    let _ = session.data(channel, bytes::Bytes::from(vec![b]));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    async fn channel_eof(&mut self, channel: ChannelId, session: &mut Session) -> Result<(), Self::Error> {
+        let _ = session.eof(channel);
+        Ok(())
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        channel_id: ChannelId,
+        name: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if name != "sftp" {
+            session.channel_failure(channel_id)?;
+            return Ok(());
+        }
+        self.sftp_channels.lock().await.insert(channel_id);
+        let channel = self.channels.lock().await.remove(&channel_id);
+        match channel {
+            Some(ch) => {
+                session.channel_success(channel_id)?;
+                let root = self.root.clone();
+                tokio::spawn(async move {
+                    russh_sftp::server::run(ch.into_stream(), SandboxSftp::new(root)).await;
+                });
+            }
+            None => session.channel_failure(channel_id)?,
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct LocalAgent;
+impl AgentTrait for LocalAgent {}
+
+async fn run_agent_with_key(args: Vec<String>) -> anyhow::Result<()> {
+    let pipe = arg_value(&args, "--agent-pipe").unwrap();
+    let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
+    let pub_openssh = key.public_key().to_openssh().unwrap_or_default();
+    let key_for_save = key.clone();
+
+    // 后台任务：等监听就绪后通过真实客户端握手把测试私钥加入 Agent
+    let pipe_clone = pipe.clone();
+    tokio::spawn(async move {
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            #[cfg(unix)]
+            let res = tokio::net::UnixStream::connect(&pipe_clone).await;
+            #[cfg(windows)]
+            let res = tokio::net::windows::named_pipe::ClientOptions::new().open(&pipe_clone);
+            if let Ok(conn) = res {
+                let mut client = AgentClient::connect(conn);
+                match client.add_identity(&key_for_save, &[]).await {
+                    Ok(()) => {
+                        eprintln!("[test-agent] test identity added");
+                        return;
+                    }
+                    Err(e) => eprintln!("[test-agent] add_identity failed: {e}"),
+                }
+            }
+        }
+        eprintln!("[test-agent] failed to inject identity");
+    });
+
+    // 预先绑定监听端并先输出 listening 行
+    #[cfg(unix)]
+    {
+        let listener = tokio::net::UnixListener::bind(&pipe)?;
+        println!(
+            "{}",
+            serde_json::json!({ "event": "agent-listening", "pipe": pipe, "publicKey": pub_openssh })
+        );
+        std::io::stdout().flush().ok();
+        agent_serve(tokio_stream::wrappers::UnixListenerStream::new(listener), LocalAgent).await?;
+    }
+    #[cfg(windows)]
+    {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer>>();
+        let pname = pipe.clone();
+        let first = tokio::net::windows::named_pipe::ServerOptions::new().first_pipe_instance(true).create(&pname)?;
+        println!(
+            "{}",
+            serde_json::json!({ "event": "agent-listening", "pipe": pipe, "publicKey": pub_openssh })
+        );
+        std::io::stdout().flush().ok();
+        tokio::spawn(async move {
+            let mut next = Some(first);
+            loop {
+                let srv = match next.take() {
+                    Some(s) => s,
+                    None => match tokio::net::windows::named_pipe::ServerOptions::new().create(&pname) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                            break;
+                        }
+                    },
+                };
+                if srv.connect().await.is_err() {
+                    continue;
+                }
+                if tx.send(Ok(srv)).is_err() {
+                    break;
+                }
+            }
+        });
+        let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx);
+        agent_serve(stream, LocalAgent).await?;
+    }
+    Ok(())
+}
+
+async fn main_sshd(args: Vec<String>) -> anyhow::Result<()> {
+    let pubkey_file = arg_value(&args, "--allow-pubkey");
+    let mut allow_keys = Vec::new();
+    if let Some(f) = &pubkey_file {
+        if let Ok(content) = std::fs::read_to_string(f) {
+            for line in content.lines() {
+                if !line.trim().is_empty() {
+                    allow_keys.push(line.trim().to_string());
+                }
+            }
+        }
+    }
+    let pass = arg_value(&args, "--password").or(Some("password".into()));
+    let root = arg_value(&args, "--root")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("rus-term-test-sshd-root"));
+    std::fs::create_dir_all(&root)?;
+    std::fs::write(root.join("README.txt"), b"hello from sandbox sftp\n").ok();
+    std::fs::write(root.join("hello-upload.txt"), b"seed\n").ok();
+    std::fs::create_dir_all(root.join("subdir")).ok();
+    let _ = std::fs::write(root.join("subdir/inner.txt"), b"nested file content\n");
+    std::fs::create_dir_all(root.join("more")).ok();
+    let _ = std::fs::write(root.join("more/extra.log"), b"extra\n");
+
+    let port: u16 = arg_value(&args, "--port").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
+    let make_config = || {
+        let mut cfg = russh::server::Config::default();
+        cfg.auth_rejection_time = Duration::from_millis(100);
+        cfg.auth_rejection_time_initial = Some(Duration::from_millis(50));
+        cfg.keys = vec![key.clone()];
+        Arc::new(cfg)
+    };
+    let mut server = TestServer {
+        allow_keys,
+        password: pass,
+        root: root.clone(),
+        channels: Arc::new(Mutex::new(HashMap::new())),
+    };
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    let bound = listener.local_addr()?.port();
+    println!(
+        "{}",
+        serde_json::json!({ "event": "listening", "port": bound, "root": root.to_string_lossy() })
+    );
+    std::io::stdout().flush().ok();
+    loop {
+        let (stream, peer) = listener.accept().await?;
+        let config = make_config();
+        let handler = server.new_client(Some(peer));
+        tokio::spawn(async move {
+            match russh::server::run_stream(config, stream, handler).await {
+                Ok(running) => {
+                    let _ = running.await;
+                }
+                Err(e) => eprintln!("[test-sshd] session error: {e}"),
+            }
+        });
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--agent-pipe") {
+        return run_agent_with_key(args).await;
+    }
+    main_sshd(args).await
+}
