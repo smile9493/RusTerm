@@ -352,8 +352,14 @@ def main():
             rpc(c, "tunnel.stop", {"id": "tun-uds-r"}, on_event=hk)
             print("OK uds-remote 远端 Unix socket → 本地 Unix socket 转发")
 
-            r = rpc(c, "tunnel.list", {}, on_event=hk)
-            assert r["result"]["tunnels"] == [] or all(t["state"] != "active" for t in r["result"]["tunnels"] if t["id"].startswith("tun-")), r
+            # tunnel.stop 异步发出停止信号，远端取消 streamlocal 转发完成后后台任务才从表移除
+            deadline = time.time() + 5.0
+            while True:
+                r = rpc(c, "tunnel.list", {}, on_event=hk)
+                if r["result"]["tunnels"] == [] or all(t["state"] != "active" for t in r["result"]["tunnels"] if t["id"].startswith("tun-")):
+                    break
+                assert time.time() < deadline, r
+                time.sleep(0.1)
 
             # 8) A2：Connection 解耦 —— 同一 connectionId 开两个 PTY + SFTP + 隧道，关 PTY 不影响兄弟通道
             r = rpc(c, "connection.open", {
