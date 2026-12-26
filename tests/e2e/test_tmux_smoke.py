@@ -1,0 +1,123 @@
+"""Linux 真实 tmux 冒烟（Phase 7）：在临时 sshd 环境下验证引擎 session.exec 探测 list-sessions + PTY 二次 attach。
+
+用法：python3 tests/e2e/test_tmux_smoke.py <engine_bin>
+无 tmux 或无法启动临时 sshd（root 环境通常可启）时给出明确跳过说明并以 0 退出。
+"""
+import os
+import shutil
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ws_client import Client, start_engine  # noqa: E402
+from sshd_fixture import temporary_sshd  # noqa: E402
+
+
+def channel_text(c):
+    chunks = []
+    for k, buf in c.bins.items():
+        chunks.append(bytes(buf).decode("utf-8", errors="replace"))
+        del c.bins[k]
+    return "".join(chunks)
+
+
+def main():
+    bin_path = sys.argv[1]
+    if not shutil.which("tmux"):
+        print("SKIP: 本机未安装 tmux，跳过真实 tmux 冒烟")
+        return
+
+    seq = 1000
+
+    def rpc(c, method, params, on_event=None):
+        nonlocal seq
+        seq += 1
+        c.send_req(seq, method, params)
+        return c.response(seq, timeout=30, on_event=on_event)
+
+    with temporary_sshd() as sshd:
+        tmux_tmpdir = tempfile.mkdtemp(prefix="rterm-tmux-sock-")
+        os.chmod(tmux_tmpdir, 0o700)
+        user = sshd["user"]
+        key_path = sshd["key_path"]
+        s_port = sshd["port"]
+        session_name = f"rterm-e2e-{os.getpid()}"
+        env_prefix = f"TMUX_TMPDIR={tmux_tmpdir}"
+        proc, port, token = start_engine(bin_path)
+        try:
+            c = Client(port, token)
+            hk = c.auto_hostkey(True, remember=False)
+
+            # 先用本地命令预建会话（临时 socket 目录隔离，绝不影响真实用户的 tmux）
+            subprocess_env = dict(os.environ, TMUX_TMPDIR=tmux_tmpdir)
+            import subprocess
+
+            subprocess.run(["tmux", "new-session", "-d", "-s", session_name], env=subprocess_env, check=True)
+
+            r = rpc(c, "session.open", {
+                "id": "tmux-s1", "host": sshd["host"], "port": s_port, "username": user,
+                "auth": {"type": "key", "privateKeyPath": key_path}, "cols": 100, "rows": 30,
+            }, on_event=hk)
+            assert "result" in r, r
+
+            r = rpc(c, "session.exec", {
+                "id": "tmux-s1",
+                "command": f"{env_prefix} command -v tmux && {env_prefix} tmux list-sessions -F '#{{session_name}} #{{session_windows}} #{{session_attached}}'",
+                "timeoutSecs": 10,
+            }, on_event=hk)
+            assert r["result"]["code"] == 0, r
+            assert session_name in r["result"]["stdout"], r
+            print(f"OK session.exec 探测真实 tmux 成功，list-sessions 包含 {session_name}")
+
+            # 1) 第一次 PTY 关闭后远端 tmux 会话仍在，重新开 PTY 二次 attach 接回
+            ch1 = r["result"].get("channel") or r["result"].get("ch")
+            c.pump_until(lambda cl: cl.bins.get(ch1) is not None, 5.0, hk)
+            rpc(c, "session.write", {"id": "tmux-s1", "data": f"export TMUX_TMPDIR={tmux_tmpdir}\r"}, on_event=hk)
+            rpc(c, "session.write", {"id": "tmux-s1", "data": f"tmux attach-session -t {session_name}\r"}, on_event=hk)
+            time.sleep(1.2)
+            rpc(c, "session.close", {"id": "tmux-s1"}, on_event=hk)
+
+            r = rpc(c, "session.open", {
+                "id": "tmux-s2", "host": sshd["host"], "port": s_port, "username": user,
+                "auth": {"type": "key", "privateKeyPath": key_path}, "cols": 100, "rows": 30,
+            }, on_event=hk)
+            assert "result" in r, r
+            rpc(c, "session.write", {"id": "tmux-s2", "data": f"export TMUX_TMPDIR={tmux_tmpdir}; tmux attach-session -t {session_name}\r"}, on_event=hk)
+            deadline = time.time() + 12
+            seen = False
+            while time.time() < deadline:
+                time.sleep(0.3)
+                ls = rpc(c, "session.exec", {
+                    "id": "tmux-s2",
+                    "command": f"{env_prefix} tmux list-sessions -F '#{{session_name}} #{{session_attached}}'",
+                    "timeoutSecs": 8,
+                }, on_event=hk)
+                for line in ls["result"].get("stdout", "").splitlines():
+                    parts = line.split()
+                    if len(parts) == 2 and parts[0] == session_name and int(parts[1]) >= 1:
+                        seen = True
+                        break
+                if seen:
+                    break
+            assert seen, "二次 PTY attach-session 后 list-sessions 未显示 attached>=1"
+            rpc(c, "session.exec", {
+                "id": "tmux-s2", "command": f"{env_prefix} tmux set-option -t {session_name} mouse on", "timeoutSecs": 8,
+            }, on_event=hk)
+            gv = rpc(c, "session.exec", {
+                "id": "tmux-s2", "command": f"{env_prefix} tmux show-options -t {session_name} mouse", "timeoutSecs": 8,
+            }, on_event=hk)
+            assert "mouse on" in gv["result"].get("stdout", ""), gv
+            print("OK 关闭 PTY 后重新 attach-session 接回 + set-option mouse on 生效")
+
+            rpc(c, "session.close", {"id": "tmux-s2"}, on_event=hk)
+            c.close()
+            subprocess.run(["tmux", "kill-session", "-t", session_name], env=subprocess_env, check=False)
+            print("ALL REAL TMUX SMOKE PASSED")
+        finally:
+            proc.kill()
+            shutil.rmtree(tmux_tmpdir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()
