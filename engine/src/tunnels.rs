@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 
-use russh::{Channel, Disconnect};
+use russh::Channel;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -12,8 +12,7 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::auth::AuthParams;
 use crate::handler::{HostKeyWaiters, KbdWaiters, PassWaiters};
 use crate::protocol;
-use crate::session::SharedConn;
-use crate::ssh::{self, TargetSpec};
+use crate::session::{Connection, Connections, Sessions, connect_shared, resolve_connection_ref};
 
 pub type Tunnels = Arc<Mutex<HashMap<String, TunnelHandle>>>;
 
@@ -38,6 +37,8 @@ pub struct TunnelInfo {
     pub kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
     pub listen_host: String,
     pub listen_port: u16,
     #[serde(default)]
@@ -63,7 +64,10 @@ pub struct TunnelStartParams {
     pub id: String,
     /// local | remote | dynamic | uds-local | uds-remote
     pub kind: String,
-    /// 若复用已打开的终端会话则传 sessionId；否则直接给 host 等参数新建专用连接
+    /// 复用已建立的 Connection
+    #[serde(default)]
+    pub connection_id: Option<String>,
+    /// 兼容：若复用已打开的终端会话则传 sessionId；否则直接给 host 等参数新建专用连接
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
@@ -93,20 +97,25 @@ pub struct TunnelStartParams {
     pub local_socket: Option<String>,
 }
 
-/// 解析隧道依赖的 SSH 连接：优先挂到已有会话的共享连接，否则新建专用 SSH 连接
+/// 解析隧道依赖的 Connection：优先 connectionId，其次兼容 sessionId，否则独立建连（仅本隧道持有）
 async fn resolve_conn(
     params: &TunnelStartParams,
-    sessions: &crate::session::Sessions,
+    connections: &Connections,
+    sessions: &Sessions,
     out_tx: &mpsc::UnboundedSender<Message>,
     hostkey_waiters: &HostKeyWaiters,
     kbd_waiters: &KbdWaiters,
     pass_waiters: &PassWaiters,
-) -> Result<(Arc<SharedConn>, Option<Arc<SharedConn>>), String> {
-    if let Some(sid) = params.session_id.as_deref().filter(|s| !s.is_empty()) {
-        let map = sessions.lock().await;
-        if let Some(handle) = map.get(sid) {
-            return Ok((handle.conn.clone(), None));
-        }
+) -> Result<Arc<Connection>, String> {
+    if let Some(conn) = resolve_connection_ref(
+        connections,
+        sessions,
+        params.connection_id.as_deref(),
+        params.session_id.as_deref(),
+    )
+    .await?
+    {
+        return Ok(conn);
     }
 
     let host = params
@@ -114,34 +123,34 @@ async fn resolve_conn(
         .as_deref()
         .map(str::trim)
         .filter(|h| !h.is_empty())
-        .ok_or_else(|| "隧道需要 sessionId（已打开的会话）或 host".to_string())?;
-    let mut spec: TargetSpec = ssh::resolve_target(host, params.port, params.username.as_deref(), params.use_ssh_config);
-    if let Some(jump) = &params.proxy_jump {
-        spec.proxy_jump = if jump.trim().is_empty() { None } else { Some(jump.trim().to_string()) };
-    }
-    let tunnel_sid = params.session_id.clone().unwrap_or_else(|| format!("tunnel:{}", params.id));
-    let established = ssh::establish(
-        &spec,
+        .ok_or_else(|| "隧道需要 connectionId / sessionId 或 host".to_string())?;
+    let tunnel_cid = format!("tunnel:{}", params.id);
+    let (shared, target) = connect_shared(
+        host,
+        params.port,
+        params.username.as_deref(),
         params.auth.as_ref(),
-        &tunnel_sid,
+        params.use_ssh_config,
+        params.proxy_jump.as_deref(),
+        &tunnel_cid,
         out_tx,
         hostkey_waiters,
         kbd_waiters,
         pass_waiters,
     )
     .await?;
-    let conn = Arc::new(SharedConn {
-        handle: established.handle,
-        upstream: established.upstream,
-        remote_forwards: established.remote_forwards,
-    });
-    Ok((conn.clone(), Some(conn)))
+    Ok(Arc::new(Connection {
+        id: tunnel_cid,
+        shared,
+        target,
+    }))
 }
 
 pub async fn start(
     params: TunnelStartParams,
     out_tx: mpsc::UnboundedSender<Message>,
-    sessions: crate::session::Sessions,
+    connections: Connections,
+    sessions: Sessions,
     tunnels: Tunnels,
     hostkey_waiters: HostKeyWaiters,
     kbd_waiters: KbdWaiters,
@@ -159,8 +168,9 @@ pub async fn start(
         return Err(format!("unknown tunnel kind: {}", params.kind));
     }
 
-    let (conn, dedicated) = resolve_conn(
+    let conn = resolve_conn(
         &params,
+        &connections,
         &sessions,
         &out_tx,
         &hostkey_waiters,
@@ -178,6 +188,7 @@ pub async fn start(
         id: params.id.clone(),
         kind: params.kind.clone(),
         session_id: params.session_id.clone(),
+        connection_id: Some(conn.id.clone()),
         listen_host: listen_host.clone(),
         listen_port,
         target_host: target_host.clone(),
@@ -221,7 +232,8 @@ pub async fn start(
                             }
                         }
                     }
-                    close_tunnel_cleanup(&id, dedicated, &tunnels_map, &close_tx, None).await;
+                    drop(conn);
+                    close_tunnel_cleanup(&id, &tunnels_map, &close_tx, None).await;
                 }
             });
         }
@@ -249,7 +261,8 @@ pub async fn start(
                             }
                         }
                     }
-                    close_tunnel_cleanup(&id, dedicated, &tunnels_map, &close_tx, None).await;
+                    drop(conn);
+                    close_tunnel_cleanup(&id, &tunnels_map, &close_tx, None).await;
                 }
             });
         }
@@ -292,7 +305,8 @@ pub async fn start(
                             }
                         }
                         let _ = std::fs::remove_file(&socket_path);
-                        close_tunnel_cleanup(&id, dedicated, &tunnels_map, &close_tx, None).await;
+                        drop(conn);
+                        close_tunnel_cleanup(&id, &tunnels_map, &close_tx, None).await;
                     }
                 });
             }
@@ -304,6 +318,7 @@ pub async fn start(
         }
         "remote" => {
             let bound = conn
+                .shared
                 .handle
                 .tcpip_forward(listen_host.as_str(), listen_port as u32)
                 .await
@@ -311,18 +326,19 @@ pub async fn start(
             let bound_port = if bound == 0 { listen_port } else { bound as u16 };
             info.listen_port = bound_port;
             let key = format!("tcp:{bound_port}");
-            conn.remote_forwards
+            conn.shared.remote_forwards
                 .lock()
                 .expect("remote_forwards mutex")
                 .insert(key.clone(), RemoteTarget::Tcp { host: target_host.clone(), port: target_port });
-            let forward_table = conn.remote_forwards.clone();
+            let forward_table = conn.shared.remote_forwards.clone();
             let listen_addr = listen_host.clone();
             tokio::spawn(async move {
                 let mut stop_rx = stop_rx;
                 let _ = stop_rx.changed().await;
-                let _ = conn.handle.cancel_tcpip_forward(listen_addr.as_str(), bound_port as u32).await;
+                let _ = conn.shared.handle.cancel_tcpip_forward(listen_addr.as_str(), bound_port as u32).await;
                 forward_table.lock().expect("remote_forwards mutex").remove(&key);
-                close_tunnel_cleanup(&id, dedicated, &tunnels_map, &close_tx_remote, None).await;
+                drop(conn);
+                close_tunnel_cleanup(&id, &tunnels_map, &close_tx_remote, None).await;
             });
         }
         "uds-remote" => {
@@ -331,7 +347,8 @@ pub async fn start(
                 .clone()
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "uds-remote 需要 remoteSocket".to_string())?;
-            conn.handle
+            conn.shared
+                .handle
                 .streamlocal_forward(remote_socket.as_str())
                 .await
                 .map_err(|e| format!("远端 streamlocal_forward {remote_socket} 失败: {e}"))?;
@@ -340,23 +357,24 @@ pub async fn start(
                 Some(sock) => RemoteTarget::Unix { socket_path: sock },
                 None => {
                     if target_port == 0 {
-                        let _ = conn.handle.cancel_streamlocal_forward(remote_socket.as_str()).await;
+                        let _ = conn.shared.handle.cancel_streamlocal_forward(remote_socket.as_str()).await;
                         return Err("uds-remote 需要 targetPort（或 localSocket）作为本地目标".into());
                     }
                     RemoteTarget::Tcp { host: target_host.clone(), port: target_port }
                 }
             };
-            conn.remote_forwards
+            conn.shared.remote_forwards
                 .lock()
                 .expect("remote_forwards mutex")
                 .insert(key.clone(), target);
-            let forward_table = conn.remote_forwards.clone();
+            let forward_table = conn.shared.remote_forwards.clone();
             tokio::spawn(async move {
                 let mut stop_rx = stop_rx;
                 let _ = stop_rx.changed().await;
-                let _ = conn.handle.cancel_streamlocal_forward(remote_socket.as_str()).await;
+                let _ = conn.shared.handle.cancel_streamlocal_forward(remote_socket.as_str()).await;
                 forward_table.lock().expect("remote_forwards mutex").remove(&key);
-                close_tunnel_cleanup(&id, dedicated, &tunnels_map, &close_tx_uds, None).await;
+                drop(conn);
+                close_tunnel_cleanup(&id, &tunnels_map, &close_tx_uds, None).await;
             });
         }
         _ => unreachable!(),
@@ -377,18 +395,11 @@ pub async fn start(
 
 async fn close_tunnel_cleanup(
     id: &str,
-    dedicated: Option<Arc<SharedConn>>,
     tunnels: &Tunnels,
     out_tx: &mpsc::UnboundedSender<Message>,
     error: Option<String>,
 ) {
     tunnels.lock().await.remove(id);
-    if let Some(conn) = dedicated {
-        let _ = conn.handle.disconnect(Disconnect::ByApplication, "tunnel closed", "en").await;
-        for up in &conn.upstream {
-            let _ = up.disconnect(Disconnect::ByApplication, "tunnel closed", "en").await;
-        }
-    }
     let state = if error.is_some() { "error" } else { "closed" };
     let _ = out_tx.send(Message::Text(
         protocol::event("tunnel.state", json!({ "id": id, "state": state, "error": error })).into(),
@@ -414,7 +425,7 @@ pub async fn close_all(tunnels: &Tunnels) {
 }
 
 async fn bridge_direct_tcpip<S>(
-    conn: Arc<SharedConn>,
+    conn: Arc<Connection>,
     mut local: S,
     target_host: &str,
     target_port: u16,
@@ -424,7 +435,8 @@ async fn bridge_direct_tcpip<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let channel = conn
+            let channel = conn
+        .shared
         .handle
         .channel_open_direct_tcpip(target_host, target_port as u32, origin_ip, origin_port)
         .await
@@ -434,7 +446,7 @@ where
 
 #[cfg(unix)]
 async fn bridge_direct_uds<S>(
-    conn: Arc<SharedConn>,
+    conn: Arc<Connection>,
     mut local: S,
     socket_path: &str,
 ) -> Result<(), String>
@@ -442,6 +454,7 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let channel = conn
+        .shared
         .handle
         .channel_open_direct_streamlocal(socket_path)
         .await
@@ -495,7 +508,7 @@ pub fn handle_forwarded_channel(channel: Channel<russh::client::Msg>, target: Re
 }
 
 /// 动态 SOCKS5：仅支持 CONNECT（RFC 1928），认证方式 no-auth
-async fn serve_socks5(conn: Arc<SharedConn>, mut client: TcpStream) -> Result<(), String> {
+async fn serve_socks5(conn: Arc<Connection>, mut client: TcpStream) -> Result<(), String> {
     let mut ver = [0u8; 2];
     client.read_exact(&mut ver).await.map_err(|e| e.to_string())?;
     if ver[0] != 5 {
@@ -540,6 +553,7 @@ async fn serve_socks5(conn: Arc<SharedConn>, mut client: TcpStream) -> Result<()
     let port = u16::from_be_bytes(port_b);
 
     let channel = match conn
+        .shared
         .handle
         .channel_open_direct_tcpip(host.as_str(), port as u32, "127.0.0.1", 0)
         .await

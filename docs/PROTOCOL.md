@@ -1,19 +1,23 @@
-# RusTerm 引擎 ↔ 前端协议（v0）
+# RusTerm 引擎 ↔ 前端协议（v0 / Phase 5 扩展）
 
-状态：Phase 1 已实现（`engine.ping`、`session.*`、`hostkey.*`、二进制帧）。
+状态：Phase 5 已实现（`connection.open/close`、`connectionId` 绑定 PTY/SFTP/隧道/监控、唯一 WS 收口在 Electron 主进程）。保留对旧 `session.open`（自带 `host`/`auth`）的兼容入口，供测试脚本使用。
 
-## 传输
+## 传输与进程拓扑（Phase 5 / D）
 
 - 引擎启动后在 `127.0.0.1` 上监听**随机端口**的 WebSocket（仅回环，不对外）。
 - 端口与令牌告知：引擎启动时向 **stdout** 打印一行 JSON（stderr 只打日志）：
 
-```json
+    ```json
 {"event":"listening","port":54321,"token":"3f2a…"}
 ```
 
 - **握手鉴权**：令牌来自环境变量 `RUS_TERM_AUTH_TOKEN`（Electron 主进程随机生成并注入），未设置时引擎自生成。浏览器 WebSocket 不能自定义请求头，故令牌走 query：`ws://127.0.0.1:<port>/?token=<token>`。令牌不符直接以 **HTTP 401 拒绝握手**，不进入 WebSocket。
+- **唯一 WS 客户端（D）**：自 0.2.1 / Phase 5 起，**只有 Electron 主进程（`app/src/engine-bridge.ts`）连接这条 WebSocket**，并持有 `RUS_TERM_AUTH_TOKEN`。渲染进程不再连接引擎 WS，也拿不到 token。
+- **渲染进程 ↔ 主进程边界**：
+  - 控制面：`contextBridge` 暴露的 `window.rusTerm`（IPC invoke/handle），凭据以 `profileId` 引用由主进程从 `safeStorage` 解密组装，或直接传本次表单口令给主进程内存使用；**不提供任何解密明文口令或读取 token 的 IPC**。
+  - 数据面：每个 PTY 一对 `MessageChannelMain`。引擎二进制输出帧 `0x02/0x03` 经主进程按 `channel` 映射到 sessionId 后短窗口合批（8 ms 或 64 KiB 阈值）经 `MessagePort` 发往渲染进程；渲染进程键盘输入经 `MessagePort` 回到主进程封装为 `0x01` 帧发给引擎。`pty.resize` / `pty.close` 走 IPC。
 - **进程生命周期**：引擎监听 stdin，父进程关闭 stdin（Electron 退出/被杀）即自动退出，不留孤儿进程。因此主进程必须以 `pipe` 方式接管 stdin，不能用 `ignore`。
-- 一条 WebSocket 连接可承载多个会话。
+- **B1 边界维持不变**：引擎每条 WebSocket 对应一套独立的 `ConnectionState`（`connections`、`sessions`、`sftps`、`tunnels`、`stats_monitors`、认证 waiters、`next_channel`）。这条 WS 断开时，引擎关闭其名下全部 PTY、隧道、SFTP、监控，并清空 `connections` 表释放 Connection 引用（外部引用计数归零时断开底层 SSH）。
 - **文本帧**：JSON 控制消息（请求/响应/事件）。
 - **二进制帧**：PTY 字节流，格式见「二进制帧」。
 
@@ -61,13 +65,43 @@
 
 `params: {}` → `result: {protocol: 1, version: "0.1.0"}`
 
+### connection.open（Phase 5 / A2）
+
+建立一条独立的逻辑 SSH 连接（解析目标、跳板与认证、握手），在 WS 对应的 `connections` 表中注册 `Arc<Connection>`。`params`（camelCase）：
+
+```json
+{
+  "host": "192.168.2.10",
+  "port": 22,
+  "username": "root",
+  "auth": {"type": "password", "password": "..."},
+  "useSshConfig": true,
+  "keepaliveSecs": 30,
+  "proxyJump": "user@jump:22"
+}
+```
+
+字段含义与下方 `session.open` 的同名参数一致（`auth` / ssh config / ProxyJump / ProxyCommand 等）。成功返回：
+
+```json
+{"connectionId": "0a99...", "id": "0a99...", "target": "root@192.168.2.10:22"}
+```
+
+- 每条 Connection **只运行一个 keepalive 任务**，周期推送 `connection.latency`（同时推送 `connection.disconnected` 表示底层连接断开；兼容旧测试另发 `session.latency`）。
+- **引用计数与生命周期**：`Connection` 由 `Arc` 持有。`connections` 表、打开的 PTY `session_task`、SFTP 实例、隧道、监控任务各自持有引用。关闭某一个 PTY 或调用 `session.close` **只关闭该 PTY channel**，不会断开 Connection，也不影响同 Connection 上的 SFTP、其它 PTY 或隧道。只有最后一个引用释放（例如 `connection.close` 移除表项且所有通道都关闭）时才真正 `disconnect` 底层 SSH 连接。
+
+### connection.close（Phase 5 / A2）
+
+`{"id": "<connectionId>"}` → `result: {}`。将该 Connection 从当前 WS 的 `connections` 表移除（释放表内引用；仍被 PTY/SFTP/隧道持有的引用在各自关闭时释放）。
+
 ### session.open
 
-发起 SSH 连接、完成认证并打开 PTY shell。`params`（camelCase）：
+在既有 Connection 上打开 PTY shell（新协议路径），或兼容地自带认证参数隐式创建 Connection（旧测试路径）。`params`（camelCase）：
 
 ```json
 {
   "id": "s1",
+  "connectionId": "0a99-...",
   "host": "192.168.2.10",
   "port": 22,
   "username": "root",
@@ -81,7 +115,9 @@
 }
 ```
 
-- `id`：前端指定的会话字符串 id，同一连接内唯一；为空或重复返回 `-32000`。
+- `id`：调用方指定的会话字符串 id，同一 WS 内唯一；为空或重复返回 `-32000`。
+- `connectionId`（Phase 5 新路径）：指向同一 WS 内已 `connection.open` 的连接；传了 `connectionId` 后**忽略 `host`/`auth` 等建连参数**，直接在该 Connection 上开新 PTY channel，不再做 SSH 握手。分屏「复制连接」即多次以同一 `connectionId` 调 `session.open`。
+- 兼容旧路径：不传 `connectionId` 而传 `host` 时，引擎内部隐式执行一次 `connection.open`（`implicit = true`）；当该隐式 Connection 下所有 PTY 都退出且无其它外部强引用时自动清理表项。产品路径（主进程）一律先 `connection.open` 再 `session.open({connectionId})`。
 - `host`：可填 IP、主机名，或 `~/.ssh/config` 里的 Host **别名**（`useSshConfig` 默认 `true`，引擎用 `russh-config` 解析 `~/.ssh/config` 的 `HostName / User / Port / IdentityFile / ProxyJump / ProxyCommand / UserKnownHostsFile / StrictHostKeyChecking`；显式给的 `port`/`username`/`proxyJump` 覆盖 config，`port` 不传时取 config 值再回退 22）。
 - `cols` 默认 80，`rows` 默认 24，`term` 默认 `xterm-256color`。
 - `auth`（省略或 `{"type":"auto"}` 时按 Agent → IdentityFile / 默认私钥 → 键盘交互自动尝试）：
@@ -96,7 +132,7 @@
 成功结果：
 
 ```json
-{"id": 2, "result": {"id": "s1", "channel": 1, "target": "root@192.168.2.10:22"}}
+{"id": 2, "result": {"id": "s1", "channel": 1, "connectionId": "0a99-...", "target": "root@192.168.2.10:22"}}
 ```
 
 `channel` 为引擎分配的 u32 通道号（用于二进制帧，从 1 开始递增）。失败返回 `-32000`（`message` 说明 connect / auth / pty 哪一步失败）。
@@ -111,7 +147,7 @@
 
 ### session.close
 
-`{"id": "s1"}` → `result: {}`；引擎发送 EOF/close 并断开 SSH，随后推送 `session.exit`。
+`{"id": "s1"}` → `result: {}`；引擎只对该 PTY channel 发送 EOF/close，随后推送 `session.exit`。**不再**调用 `disconnect_all()` 或按 `sessionId` 停止隧道（Phase 5 A2 起）。
 
 ### hostkey.respond
 
@@ -176,13 +212,21 @@
 {"event": "auth.passphrase", "data": {"id": "s1:pass:2", "sessionId": "s1", "prompt": "输入私钥口令（...）"}}
 ```
 
-### session.latency
+### connection.latency / session.latency
 
 ```json
-{"event": "session.latency", "data": {"id": "s1", "rttMs": 4}}
+{"event": "connection.latency", "data": {"id": "<connectionId>", "rttMs": 4}}
 ```
 
-按 `keepaliveSecs` 周期产生，`rttMs` 为 SSH `ping` 往返毫秒数。
+按 Connection 的 `keepaliveSecs` 周期产生，`rttMs` 为 SSH `ping` 往返毫秒数。每条 Connection 只产生一条周期 ping；为兼容旧客户端同步发送 `session.latency`（字段相同，`id` 为 `connectionId`）。
+
+### connection.disconnected
+
+```json
+{"event": "connection.disconnected", "data": {"id": "<connectionId>", "reason": "transport closed"}}
+```
+
+底层 SSH 传输断开时推送；主进程会将属于该 `connectionId` 的各 PTY 转为 `session.disconnected` / `session.exit` 通知渲染进程，由渲染进程走 B1 重新登录流程。
 
 ### session.disconnected
 
@@ -200,9 +244,20 @@
 
 会话运行期错误（如写入失败）。
 
-## 阶段 3 扩展（后台 exec / SFTP / 隧道 / 监控）
+## 阶段 3 / Phase 5 扩展（后台 exec / SFTP / 隧道 / 监控）
 
-同一 SSH 连接可被多个子系统共享：`SharedConn` 保存在会话表中，PTY、SFTP 子系统、隧道与后台 `exec` 复用同一条已认证连接（无需重复 TCP/SSH 握手）。
+底层 SSH 连接由独立 `Connection` 持有。`sftp.connect`、`tunnel.start`、`stats.*`、`session.exec` 的关联参数统一支持 **`connectionId`**（挂在指定 `connectionId` 上，与该连接上其它平级通道互不影响生命周期），并保留兼容参数：
+
+- `connectionId`（Phase 5 推荐）：复用已打开的 Connection；若传入的 id 不在 `connections` 表但在 `sessions` 表里，引擎也会按该 PTY 所属的 `connectionId` 解析（兼容直接传 PTY `sessionId`）。
+- `sessionId`（旧参数名兼容）：等价于关联到该 PTY 所属 Connection。
+- 不传 `connectionId` 也不传 `sessionId` 而提供 `host`/`auth`：独立建连（例如脱离终端 PTY 的独立隧道）。
+
+| 方法 | Phase 5 参数要点 | 返回 / 说明 |
+|---|---|---|
+| `sftp.connect` | `{id, connectionId?}`（或 `{id, sessionId?}` 或 `{id, host, ...}`） | `{id, cwd}`；SFTP 实例持有 `Arc<Connection>`，关闭任一 PTY 不会断开它 |
+| `tunnel.start` | `{id, kind, connectionId?, ...}` 或 `{id, kind, host, auth, ...}` | 挂到指定 `connectionId` 或独立 Connection；关闭关联 PTY 不停止隧道 |
+| `stats.start` / `stats.now` / `stats.stop` | `{id: <connectionId>, intervalSecs?}`（`id` 也兼容会话 id） | 监控挂在 `connectionId` 上，不随单个 PTY 退出而停止 |
+| `session.exec` | `{id, command, timeoutSecs?}` | 在指定 PTY 的 Connection 上另开非交互 exec 通道执行命令 |
 
 ### session.exec — 非交互命令执行
 
@@ -220,7 +275,7 @@
 
 | 方法 | 参数 | 返回 |
 |---|---|---|
-| `sftp.connect` | `{id, sessionId?}`（复用会话）或 `{id, host, port?, username?, auth?}` | `{id, cwd}`（`cwd` 为用户家目录） |
+| `sftp.connect` | `{id, connectionId?}`（或兼容 `sessionId?`）或 `{id, host, port?, username?, auth?}` | `{id, cwd}`（`cwd` 为用户家目录） |
 | `sftp.disconnect` | `{id}` | `{}` |
 | `sftp.list` | `{id, path}` | `{cwd, entries: [...]}`，`cwd` 为规范化后的路径 |
 | `sftp.mkdir` | `{id, path}` | `{}` |
@@ -242,7 +297,7 @@
 
 | 方法 | 参数 | 说明 |
 |---|---|---|
-| `tunnel.start` | `{id, kind, sessionId?, listenHost?, listenPort?, targetHost?, targetPort?, remoteSocket?, localSocket?}` | `kind`：`local`（本地 `-L`，`direct-tcpip`）、`remote`（远端 `-R`，`tcpip_forward`）、`dynamic`（SOCKS5 `-D`，RFC 1928 CONNECT，基于 `direct-tcpip`）、`uds-local`（本地 Unix socket / TCP → 远端 socket / TCP）、`uds-remote`（远端 streamlocal forward） |
+| `tunnel.start` | `{id, kind, connectionId?, sessionId?, listenHost?, listenPort?, targetHost?, targetPort?, remoteSocket?, localSocket?}`（或 `host` 独立建连） | `kind`：`local`（本地 `-L`，`direct-tcpip`）、`remote`（远端 `-R`，`tcpip_forward`）、`dynamic`（SOCKS5 `-D`，RFC 1928 CONNECT，基于 `direct-tcpip`）、`uds-local`（本地 Unix socket / TCP → 远端 socket / TCP）、`uds-remote`（远端 streamlocal forward） |
 | `tunnel.stop` | `{id}` | 停止监听/转发并清理远端监听（调用 `cancel_tcpip_forward` 等） |
 | `tunnel.list` | `{}` | `{tunnels: TunnelInfo[]}` |
 
@@ -273,7 +328,8 @@
 - 帧总长度 `< 5` 视为协议错误：引擎记 warn 后丢弃该帧，不关闭连接。
 - 收到未定义的 `frame_type` 或空 `payload` 直接忽略。
 - 远端 `ExtendedData` 中 `ext == 1`（stderr）发 `0x03`，其余发 `0x02`。
-- 输入也可继续用文本帧 `session.write`，两条路等价。
+- 输入也可继续用文本帧 `session.write`，两条路在引擎侧等价（都投递 `SessionCmd::Data`）。**自 Phase 5 起产品默认路径走二进制 `0x01`**：渲染进程键盘输入经 `MessagePort` 到主进程，主进程封装 `0x01` 二进制帧发往引擎 WS；`session.write` 仅留给兼容调用方。
+- ProxyCommand 参数切分（Phase 0.2.1 修复）：支持单引号、双引号与反斜杠转义（含带空格可执行文件路径），保留 `%h`/`%p`/`%u`/`%%` 展开，拒绝包含换行符或引号未闭合的命令。
 
 ## 版本
 

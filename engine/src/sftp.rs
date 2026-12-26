@@ -14,15 +14,15 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::auth::AuthParams;
 use crate::handler::{HostKeyWaiters, KbdWaiters, PassWaiters};
 use crate::protocol;
-use crate::session::{SessionHandle, SharedConn, connect_target};
+use crate::session::{Connection, Connections, Sessions, connect_shared, resolve_connection_ref};
 
 pub type Sftps = Arc<Mutex<HashMap<String, SftpClient>>>;
 
 pub struct SftpClient {
     pub sftp: Arc<SftpSession>,
-    pub conn: Arc<SharedConn>,
-    /// 若 SFTP 是独立建立的连接，关闭时一起断开；复用会话时不动原会话
-    pub dedicated_conn: bool,
+    /// 持有 Connection 强引用（保活句柄）：连接表释放后，只要 SFTP 未断开，底层 SSH 仍保持
+    #[allow(dead_code)]
+    pub conn: Arc<Connection>,
     pub transfers: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
 }
 
@@ -71,6 +71,8 @@ fn default_true() -> bool {
 pub struct SftpConnectParams {
     pub id: String,
     #[serde(default)]
+    pub connection_id: Option<String>,
+    #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
     pub host: Option<String>,
@@ -89,7 +91,8 @@ pub struct SftpConnectParams {
 pub async fn connect(
     params: SftpConnectParams,
     out_tx: mpsc::UnboundedSender<Message>,
-    sessions: &Arc<Mutex<HashMap<String, SessionHandle>>>,
+    connections: &Connections,
+    sessions: &Sessions,
     sftps: Sftps,
     hostkey_waiters: HostKeyWaiters,
     kbd_waiters: KbdWaiters,
@@ -105,23 +108,24 @@ pub async fn connect(
         }
     }
 
-    let reused = if let Some(sid) = params.session_id.as_deref().filter(|s| !s.is_empty()) {
-        let map = sessions.lock().await;
-        map.get(sid).map(|h| h.conn.clone())
-    } else {
-        None
-    };
+    let reused = resolve_connection_ref(
+        connections,
+        sessions,
+        params.connection_id.as_deref(),
+        params.session_id.as_deref(),
+    )
+    .await?;
 
-    let (conn, dedicated) = match reused {
-        Some(c) => (c, false),
+    let conn = match reused {
+        Some(c) => c,
         None => {
             let host = params
                 .host
                 .as_deref()
                 .map(str::trim)
                 .filter(|h| !h.is_empty())
-                .ok_or_else(|| "sftp.connect 需要 sessionId（复用会话）或 host".to_string())?;
-            let c = connect_target(
+                .ok_or_else(|| "sftp.connect 需要 connectionId / sessionId（复用连接）或 host".to_string())?;
+            let (shared, target) = connect_shared(
                 host,
                 params.port,
                 params.username.as_deref(),
@@ -135,11 +139,16 @@ pub async fn connect(
                 &pass_waiters,
             )
             .await?;
-            (c, true)
+            Arc::new(Connection {
+                id: format!("sftp:{}", params.id),
+                shared,
+                target,
+            })
         }
     };
 
     let channel = conn
+        .shared
         .handle
         .channel_open_session()
         .await
@@ -153,20 +162,19 @@ pub async fn connect(
         .map_err(|e| format!("sftp init failed: {e}"))?;
     let home = sftp.canonicalize(".").await.unwrap_or_else(|_| ".".into()).to_string();
 
+    let connection_id = conn.id.clone();
     let client = SftpClient {
         sftp: Arc::new(sftp),
-        conn: if dedicated { conn } else { Arc::clone(&conn) },
-        dedicated_conn: dedicated,
+        conn,
         transfers: Arc::new(Mutex::new(HashMap::new())),
     };
     sftps.lock().await.insert(params.id.clone(), client);
 
-    Ok(json!({ "id": params.id, "cwd": home }))
+    Ok(json!({ "id": params.id, "cwd": home, "connectionId": connection_id }))
 }
 
 pub async fn disconnect(sftps: &Sftps, id: &str) -> Result<(), String> {
     let client = sftps.lock().await.remove(id).ok_or_else(|| format!("unknown sftp: {id}"))?;
-    // 取消所有进行中的传输
     {
         let transfers = client.transfers.lock().await;
         for tx in transfers.values() {
@@ -174,9 +182,8 @@ pub async fn disconnect(sftps: &Sftps, id: &str) -> Result<(), String> {
         }
     }
     let _ = client.sftp.close().await;
-    if client.dedicated_conn {
-        client.conn.disconnect_all().await;
-    }
+    // drop(client) 释放 Arc<Connection>，仅在最后一个引用释放时断开底层 SSH
+    drop(client);
     Ok(())
 }
 
@@ -190,9 +197,7 @@ pub async fn close_all(sftps: &Sftps) {
             }
         }
         let _ = client.sftp.close().await;
-        if client.dedicated_conn {
-            client.conn.disconnect_all().await;
-        }
+        drop(client);
     }
 }
 

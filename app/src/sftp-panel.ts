@@ -1,4 +1,3 @@
-import type { EngineClient, EngineEvent } from "./engine-client";
 import type { BridgeApi, ConnectionProfile, SftpEntry } from "./shared";
 import { confirmDialog, inputDialog } from "./ui-dialog";
 
@@ -44,16 +43,17 @@ export class SftpPanel {
   private statusEl: HTMLDivElement;
   private listEl: HTMLDivElement;
   private transfersEl: HTMLDivElement;
+  /** 按 connectionId 隔离的 SFTP 会话缓存（切标签不断开其它连接的 SFTP） */
+  private byConnection = new Map<string, { sftpId: string; cwd: string; label: string; profileName: string }>();
+  private activeConnectionId: string | null = null;
   private sftpId: string | null = null;
-  private sftpSessionId: string | null = null;
   private cwd = ".";
   private rows: SftpEntry[] = [];
   private transfers = new Map<string, TransferRow>();
-  private activeProfile: { sessionId: string; profile: ConnectionProfile } | null = null;
+  private activeProfile: { connectionId: string; profile: ConnectionProfile } | null = null;
 
   constructor(
     private container: HTMLElement,
-    private getClient: () => EngineClient | null,
     private getApi: () => BridgeApi | null,
     private onStatus: (msg: string) => void,
   ) {
@@ -64,12 +64,12 @@ export class SftpPanel {
     head.appendChild(el("h3", undefined, "SFTP 文件"));
     const closeSftp = el("button", "text-btn", "断开");
     closeSftp.type = "button";
-    closeSftp.title = "断开当前 SFTP 会话";
+    closeSftp.title = "断开当前标签的 SFTP 会话";
     closeSftp.onclick = () => void this.disconnectCurrent();
     const useActive = el("button", "text-btn", "跟随会话");
     useActive.type = "button";
     useActive.onclick = () => {
-      if (this.activeProfile) void this.ensureForSession(this.activeProfile.sessionId, this.activeProfile.profile);
+      if (this.activeProfile) void this.ensureForConnection(this.activeProfile.connectionId, this.activeProfile.profile);
     };
     const headBtns = el("div", "panel-head-actions");
     headBtns.append(useActive, closeSftp);
@@ -112,48 +112,109 @@ export class SftpPanel {
     this.root.append(head, targetBar, this.toolbar, this.statusEl, this.listEl, this.transfersEl);
   }
 
-  /** 当前聚焦会话变化时调用；若跟随目标则自动连接复用会话的 SFTP */
-  notifyActiveSession(sessionId: string | null, profile: ConnectionProfile | undefined): void {
-    this.activeProfile = sessionId && profile ? { sessionId, profile } : null;
-    if (!this.sftpId && sessionId && profile) {
-      void this.ensureForSession(sessionId, profile);
+  /** 当前聚焦标签变化：只切换展示的 SFTP，不断开上一台机器的子系统 */
+  notifyActiveConnection(connectionId: string | null, profile: ConnectionProfile | undefined): void {
+    this.activeProfile = connectionId && profile ? { connectionId, profile } : null;
+    this.activeConnectionId = connectionId;
+    if (!connectionId || !profile) {
+      this.sftpId = null;
+      this.listEl.replaceChildren();
+      this.targetLabelEl.textContent = "尚未连接文件会话";
+      return;
     }
+    const cached = this.byConnection.get(connectionId);
+    if (cached) {
+      this.sftpId = cached.sftpId;
+      this.cwd = cached.cwd;
+      this.pathInput.value = cached.cwd;
+      this.targetLabelEl.textContent = `${profile.name} (${profile.username ? profile.username + "@" : ""}${profile.host})`;
+      void this.loadPath(cached.cwd);
+      return;
+    }
+    // 若当前标签还没有 SFTP，则按需为该 Connection 建立（保留其它连接的 SFTP）
+    void this.ensureForConnection(connectionId, profile);
   }
 
   async ensureForSession(sessionId: string, profile: ConnectionProfile): Promise<void> {
-    if (this.sftpId && this.sftpSessionId === sessionId) return;
-    await this.disconnectCurrent();
-    const c = this.getClient();
-    if (!c) {
-      this.statusEl.textContent = "引擎未连接";
+    // 兼容旧调用名：参数实为该标签的 connectionId
+    await this.ensureForConnection(sessionId, profile);
+  }
+
+  async ensureForConnection(connectionId: string, profile: ConnectionProfile): Promise<void> {
+    const cached = this.byConnection.get(connectionId);
+    if (cached) {
+      this.activeConnectionId = connectionId;
+      this.sftpId = cached.sftpId;
+      await this.loadPath(cached.cwd);
       return;
     }
-    const id = `sftp-${sessionId}-${Date.now()}`;
+    const api = this.getApi();
+    if (!api) return;
+    const id = `sftp-${connectionId.slice(0, 8)}-${Date.now()}`;
     this.statusEl.textContent = "正在连接 SFTP 子系统…";
     try {
-      const res = await c.request<{ cwd: string }>("sftp.connect", { id, sessionId });
-      this.sftpId = id;
-      this.sftpSessionId = sessionId;
-      this.targetLabelEl.textContent = `复用会话：${profile.name} (${profile.username ? profile.username + "@" : ""}${profile.host})`;
-      await this.loadPath(res.cwd || ".");
+      const res = await api.sftpConnect(id, connectionId);
+      const label = `${profile.name} (${profile.username ? profile.username + "@" : ""}${profile.host})`;
+      this.byConnection.set(connectionId, { sftpId: id, cwd: res.cwd || ".", label, profileName: profile.name });
+      if (this.activeConnectionId === connectionId || this.activeConnectionId === null) {
+        this.activeConnectionId = connectionId;
+        this.sftpId = id;
+        this.targetLabelEl.textContent = label;
+        await this.loadPath(res.cwd || ".");
+      }
     } catch (err) {
-      this.sftpId = null;
-      this.sftpSessionId = null;
-      this.statusEl.textContent = `SFTP 连接失败：${String(err)}`;
+      if (this.activeConnectionId === connectionId) this.statusEl.textContent = `SFTP 连接失败：${String(err)}`;
     }
   }
 
+  hasForConnection(connectionId: string): boolean {
+    return this.byConnection.has(connectionId);
+  }
+
+  async disconnectForConnection(connectionId: string): Promise<void> {
+    const item = this.byConnection.get(connectionId);
+    if (!item) return;
+    this.byConnection.delete(connectionId);
+    await this.getApi()?.sftpDisconnect(item.sftpId);
+    if (this.activeConnectionId === connectionId) {
+      this.activeConnectionId = null;
+      this.sftpId = null;
+      this.rows = [];
+      this.listEl.replaceChildren();
+      this.targetLabelEl.textContent = "尚未连接文件会话";
+    }
+  }
+
+  /** 关闭整个标签或引擎重启时清理全部 SFTP 会话 */
+  async disconnectAll(): Promise<void> {
+    const api = this.getApi();
+    const all = [...this.byConnection.values()];
+    this.byConnection.clear();
+    this.sftpId = null;
+    this.activeConnectionId = null;
+    this.rows = [];
+    this.listEl.replaceChildren();
+    this.targetLabelEl.textContent = "尚未连接文件会话";
+    if (api) {
+      await Promise.all(all.map((item) => api.sftpDisconnect(item.sftpId)));
+    }
+  }
+
+  /** 引擎崩溃时句柄失效，只清空本地映射 */
+  resetAfterEngineLoss(): void {
+    this.byConnection.clear();
+    this.sftpId = null;
+    this.listEl.replaceChildren();
+    this.targetLabelEl.textContent = "引擎已重启，等待重新连接";
+  }
+
   async disconnectCurrent(): Promise<void> {
-    const c = this.getClient();
-    if (this.sftpId && c?.connected) {
-      try {
-        await c.request("sftp.disconnect", { id: this.sftpId });
-      } catch {
-        // 忽略已断开的 SFTP
-      }
+    const cid = this.activeConnectionId;
+    if (cid) {
+      await this.disconnectForConnection(cid);
+      return;
     }
     this.sftpId = null;
-    this.sftpSessionId = null;
     this.rows = [];
     this.listEl.replaceChildren();
     this.targetLabelEl.textContent = "尚未连接文件会话";
@@ -169,12 +230,16 @@ export class SftpPanel {
 
   async loadPath(path: string): Promise<void> {
     const sid = this.requireSftp();
-    const c = this.getClient();
+    const c = this.getApi();
     if (!sid || !c) return;
     try {
-      const res = await c.request<{ cwd: string; entries: SftpEntry[] }>("sftp.list", { id: sid, path: path.trim() || "." });
+      const res = await c.sftpCall("sftp.list", { id: sid, path: path.trim() || "." }) as { cwd: string; entries: SftpEntry[] };
       this.cwd = res.cwd;
       this.pathInput.value = res.cwd;
+      if (this.activeConnectionId) {
+        const item = this.byConnection.get(this.activeConnectionId);
+        if (item) item.cwd = res.cwd;
+      }
       this.rows = res.entries;
       this.statusEl.textContent = `${res.entries.length} 项 · 双击目录进入，双击文件下载`;
       this.renderList();
@@ -231,13 +296,13 @@ export class SftpPanel {
 
   private async mkdirPrompt(): Promise<void> {
     const sid = this.requireSftp();
-    const c = this.getClient();
+    const c = this.getApi();
     if (!sid || !c) return;
     const name = await inputDialog("新建远端目录", "new-dir");
     if (!name || !name.trim()) return;
     try {
       const full = this.cwd.endsWith("/") ? `${this.cwd}${name.trim()}` : `${this.cwd}/${name.trim()}`;
-      await c.request("sftp.mkdir", { id: sid, path: full });
+      await c.sftpCall("sftp.mkdir", { id: sid, path: full });
       await this.loadPath(this.cwd);
     } catch (err) {
       this.statusEl.textContent = `新建目录失败：${String(err)}`;
@@ -246,14 +311,14 @@ export class SftpPanel {
 
   private async renameEntry(item: SftpEntry): Promise<void> {
     const sid = this.requireSftp();
-    const c = this.getClient();
+    const c = this.getApi();
     if (!sid || !c) return;
     const next = await inputDialog("重命名远端项目", item.name);
     if (!next || next.trim() === item.name) return;
     const dir = this.cwd;
     const target = dir.endsWith("/") ? `${dir}${next.trim()}` : `${dir}/${next.trim()}`;
     try {
-      await c.request("sftp.rename", { id: sid, oldPath: item.path, newPath: target });
+      await c.sftpCall("sftp.rename", { id: sid, oldPath: item.path, newPath: target });
       await this.loadPath(dir);
     } catch (err) {
       this.statusEl.textContent = `重命名失败：${String(err)}`;
@@ -262,11 +327,11 @@ export class SftpPanel {
 
   private async removeEntry(item: SftpEntry): Promise<void> {
     const sid = this.requireSftp();
-    const c = this.getClient();
+    const c = this.getApi();
     if (!sid || !c) return;
     if (!(await confirmDialog("删除远端项目", `确定删除远端${item.kind === "dir" ? "目录（须为空目录）" : "文件"}「${item.name}」吗？`, "删除"))) return;
     try {
-      await c.request("sftp.remove", { id: sid, path: item.path, isDir: item.kind === "dir" });
+      await c.sftpCall("sftp.remove", { id: sid, path: item.path, isDir: item.kind === "dir" });
       await this.loadPath(this.cwd);
     } catch (err) {
       this.statusEl.textContent = `删除失败：${String(err)}`;
@@ -275,7 +340,7 @@ export class SftpPanel {
 
   private async uploadDialog(): Promise<void> {
     const sid = this.requireSftp();
-    const c = this.getClient();
+    const c = this.getApi();
     const api = this.getApi();
     if (!sid || !c || !api) return;
     const files = await api.pickLocalFiles();
@@ -299,19 +364,19 @@ export class SftpPanel {
 
   private async startTransfer(direction: "upload" | "download", localPath: string, remotePath: string): Promise<void> {
     const sid = this.requireSftp();
-    const c = this.getClient();
+    const c = this.getApi();
     if (!sid || !c) return;
     const id = `tr-${Date.now()}-${Math.floor(Math.random() * 1e4)}`;
     const row = this.addTransferRow(id, direction, direction === "upload" ? `上传 ${localPath.split(/[\\/]/).pop()}` : `下载 ${remotePath.split("/").pop()}`);
     try {
       const method = direction === "upload" ? "sftp.upload" : "sftp.download";
-      const res = await c.request<{ id: string; total: number }>(method, {
+      const res = (await c.sftpCall(method, {
         id,
         sftpId: sid,
         localPath,
         remotePath,
         overwrite: true,
-      });
+      })) as { id: string; total: number };
       row.total = res.total;
       this.updateTransferRow(row);
     } catch (err) {
@@ -347,7 +412,7 @@ export class SftpPanel {
       cancelBtn,
     };
     cancelBtn.onclick = () => {
-      void this.getClient()?.request("sftp.cancel", { id: rec.id }).catch(() => {});
+      void this.getApi()?.sftpCall("sftp.cancel", { id: rec.id }).catch(() => {});
       cancelBtn.disabled = true;
     };
     const bottom = el("div", "transfer-bottom");
@@ -370,7 +435,7 @@ export class SftpPanel {
     }
   }
 
-  handleEvent(evt: EngineEvent): void {
+  handleEvent(evt: { event: string; data: Record<string, unknown> }): void {
     if (evt.event === "sftp.progress") {
       const d = evt.data as { id: string; transferred: number; total: number };
       const rec = this.transfers.get(String(d.id));
@@ -394,3 +459,4 @@ export class SftpPanel {
     }
   }
 }
+

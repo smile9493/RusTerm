@@ -1,20 +1,107 @@
 import { contextBridge, ipcRenderer } from "electron";
-import type { AppSettings, BridgeApi, ConnectionProfile, Snippet, WorkspaceState } from "./shared";
+import type {
+  AppSettings,
+  BridgeApi,
+  ConnectionProfile,
+  EngineEventPayload,
+  EngineStateInfo,
+  HostKeyPrompt,
+  KbdPrompt,
+  OpenConnectionInput,
+  PassphrasePrompt,
+  Snippet,
+  WorkspaceState,
+} from "./shared";
+
+// sid -> 渲染进程侧 MessagePort（接收输出、发送键盘输入）
+const ports = new Map<string, MessagePort>();
+const portHandlers = new Map<string, (data: Uint8Array) => void>();
+const pendingOutput = new Map<string, Uint8Array[]>();
+
+ipcRenderer.on("pty:port", (event, { id }: { id: string }) => {
+  const port = event.ports[0];
+  if (!port) return;
+  const old = ports.get(id);
+  if (old) old.close();
+  ports.set(id, port);
+  port.onmessage = (e: MessageEvent) => {
+    const bytes = e.data instanceof Uint8Array ? e.data : e.data instanceof ArrayBuffer ? new Uint8Array(e.data) : null;
+    if (!bytes) return;
+    const h = portHandlers.get(id);
+    if (h) h(bytes);
+    else {
+      const list = pendingOutput.get(id) ?? [];
+      list.push(bytes);
+      pendingOutput.set(id, list);
+    }
+  };
+  port.start();
+});
 
 const api: BridgeApi = {
-  getEnginePort: () => ipcRenderer.invoke("engine:get-port"),
-  getEngineToken: () => ipcRenderer.invoke("engine:get-token"),
-  onEnginePort: (cb) => {
-    ipcRenderer.on("engine:port", (_event, port: number) => cb(port));
+  getEngineState: () => ipcRenderer.invoke("engine:get-state"),
+  getEnginePort: async () => {
+    const s: EngineStateInfo = await ipcRenderer.invoke("engine:get-state");
+    return s.port;
   },
+  onEngineState: (cb) => {
+    ipcRenderer.on("engine:state", (_event, state: EngineStateInfo) => cb(state));
+  },
+  onEngineEvent: (cb) => {
+    ipcRenderer.on("engine:event", (_event, evt: EngineEventPayload) => cb(evt));
+  },
+  onHostKeyVerify: (cb) => {
+    ipcRenderer.on("engine:hostkey-verify", (_event, req: HostKeyPrompt) => cb(req));
+  },
+  respondHostKey: (id, accept) => ipcRenderer.invoke("hostkey:respond", { id, accept }),
+  onAuthKbd: (cb) => {
+    ipcRenderer.on("engine:auth-kbd", (_event, req: KbdPrompt) => cb(req));
+  },
+  respondKbd: (id, answers) => ipcRenderer.invoke("auth:respond-kbd", { id, answers }),
+  onAuthPassphrase: (cb) => {
+    ipcRenderer.on("engine:auth-passphrase", (_event, req: PassphrasePrompt) => cb(req));
+  },
+  respondPassphrase: (id, passphrase) => ipcRenderer.invoke("auth:respond-passphrase", { id, passphrase }),
+
+  openConnection: (input: OpenConnectionInput) => ipcRenderer.invoke("connection:open", input),
+  reopenHealedConnection: (healKey: string, profileId?: string) =>
+    ipcRenderer.invoke("connection:reopen-heal", { healKey, profileId }),
+  closeConnection: (connectionId: string) => ipcRenderer.invoke("connection:close", connectionId),
+  openPty: (args) => ipcRenderer.invoke("pty:open", args),
+  ptyResize: (id, cols, rows) => ipcRenderer.invoke("pty:resize", { id, cols, rows }),
+  ptyClose: (id) => ipcRenderer.invoke("pty:close", id),
+  onPtyOutput: (id, cb) => {
+    portHandlers.set(id, cb);
+    const backlog = pendingOutput.get(id);
+    if (backlog) {
+      pendingOutput.delete(id);
+      for (const chunk of backlog) cb(chunk);
+    }
+    return () => {
+      if (portHandlers.get(id) === cb) portHandlers.delete(id);
+    };
+  },
+  ptyWrite: (id, data) => {
+    const p = ports.get(id);
+    if (p) p.postMessage(data);
+    else void ipcRenderer.invoke("pty:write", { id, data });
+  },
+
+  sftpConnect: (id, connectionId) => ipcRenderer.invoke("sftp:connect", { id, connectionId }),
+  sftpDisconnect: (id) => ipcRenderer.invoke("sftp:disconnect", id),
+  sftpCall: (method, params) => ipcRenderer.invoke("sftp:call", { method, params }),
+  tunnelStart: (params) => ipcRenderer.invoke("tunnel:start", params),
+  tunnelStop: (id) => ipcRenderer.invoke("tunnel:stop", id),
+  tunnelList: () => ipcRenderer.invoke("tunnel:list"),
+  statsCall: (method, id, intervalSecs) => ipcRenderer.invoke("stats:call", { method, id, intervalSecs }),
+  sessionExec: (id, command) => ipcRenderer.invoke("session:exec", { id, command }),
+
   listConnections: () => ipcRenderer.invoke("vault:list"),
   saveConnection: (profile: ConnectionProfile, secret: string | null) =>
     ipcRenderer.invoke("vault:save", { profile, secret }),
-  revealSecret: (name: string) => ipcRenderer.invoke("vault:reveal", name),
-  deleteConnection: (name: string) => ipcRenderer.invoke("vault:delete", name),
-  savePassphrase: (name: string, passphrase: string | null) =>
-    ipcRenderer.invoke("vault:save-passphrase", name, passphrase),
-  revealPassphrase: (name: string) => ipcRenderer.invoke("vault:reveal-passphrase", name),
+  deleteConnection: (key: string) => ipcRenderer.invoke("vault:delete", key),
+  savePassphrase: (key: string, passphrase: string | null) =>
+    ipcRenderer.invoke("vault:save-passphrase", key, passphrase),
   getSettings: () => ipcRenderer.invoke("settings:get"),
   saveSettings: (settings: AppSettings) => ipcRenderer.invoke("settings:save", settings),
   listSnippets: () => ipcRenderer.invoke("snippets:list"),

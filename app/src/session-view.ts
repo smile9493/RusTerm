@@ -2,9 +2,8 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
 import "@xterm/xterm/css/xterm.css";
-import type { EngineClient } from "./engine-client";
-import type { AppSettings, ConnectionProfile } from "./shared";
-import { resolveThemeMode, termPalette } from "./theme";
+import type { BridgeApi, AppSettings, ConnectionProfile } from "./shared";
+import { termPalette, resolveThemeMode } from "./theme";
 
 export type SessionState = "connecting" | "open" | "closed";
 
@@ -36,7 +35,7 @@ export class SessionView {
   constructor(
     readonly id: string,
     public profile: ConnectionProfile,
-    private client: EngineClient,
+    private client: BridgeApi,
     container: HTMLElement,
     settings: AppSettings,
   ) {
@@ -101,12 +100,19 @@ export class SessionView {
     this.el.hidden = true;
 
     this.term.onData((data) => {
-      if (this.state === "open") this.client.notify("session.write", { id: this.id, data });
+      if (this.state === "open") this.sendInput(data);
     });
     this.term.onResize(({ cols, rows }) => {
-      if (this.state === "open") this.client.notify("session.resize", { id: this.id, cols, rows });
+      if (this.state === "open") void this.client.ptyResize(this.id, cols, rows).catch(() => undefined);
     });
-    this.el.addEventListener("mousedown", () => this.onActivate?.());
+    this.el.addEventListener("mousedown", (ev) => {
+      const target = ev.target as HTMLElement | null;
+      // 搜索框等内部输入控件保持原生焦点行为，其余区域交给终端接管
+      if (target && (target.tagName === "INPUT" || target.tagName === "BUTTON")) return;
+      ev.preventDefault();
+      this.onActivate?.();
+      this.focus();
+    });
 
     this.observer = new ResizeObserver(() => this.fitNow());
     this.observer.observe(this.el);
@@ -202,9 +208,14 @@ export class SessionView {
     return { cols: this.term.cols, rows: this.term.rows };
   }
 
+  sendInput(data: string): void {
+    if (this.state !== "open" || !data) return;
+    this.client.ptyWrite(this.id, data);
+  }
+
   sendCommand(text: string): void {
     if (this.state !== "open") return;
-    this.client.notify("session.write", { id: this.id, data: text });
+    this.sendInput(text);
     this.focus();
   }
 
@@ -212,20 +223,20 @@ export class SessionView {
     this.term.write(`\r\n\x1b[90m${text}\x1b[0m\r\n`);
   }
 
-  attach(channel: number): void {
+  attach(channel: number, autoFocus = true): void {
     this.detachBinary?.();
     this.channel = channel;
     this.state = "open";
     this.mask.hidden = true;
-    this.detachBinary = this.client.onBinary((chan, data) => {
-      if (chan === this.channel) this.term.write(data);
+    this.detachBinary = this.client.onPtyOutput(this.id, (data) => {
+      this.term.write(data);
     });
     this.fitNow();
-    this.focus();
+    if (autoFocus) this.focus();
   }
 
-  /** 引擎重启后换上新的 WS 客户端，保留当前 xterm 与回滚内容 */
-  setClient(client: EngineClient): void {
+  /** 引擎重启后重置输出订阅状态，保留 xterm 回滚 */
+  setClient(client: BridgeApi): void {
     this.detachBinary?.();
     this.detachBinary = null;
     this.channel = null;
@@ -287,15 +298,14 @@ export class SessionView {
     this.showMask(`会话已结束${suffix}`, true);
   }
 
-  show(): void {
+  show(focus = false): void {
     this.el.hidden = false;
     this.fitNow();
-    if (this.state === "open") this.focus();
+    if (focus && this.state === "open") this.term.focus();
   }
 
   focus(): void {
     this.term.focus();
-    requestAnimationFrame(() => this.term.focus());
   }
 
   hide(): void {

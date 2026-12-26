@@ -1,18 +1,11 @@
-import { EngineClient, type EngineEvent, type OpenSessionParams, type OpenSessionResult } from "./engine-client";
 import { SessionView } from "./session-view";
-import {
-  collectLeaves,
-  containsSession,
-  removeLeaf,
-  renderLayout,
-  splitLeaf,
-  type LayoutNode,
-} from "./split-layout";
+import { collectLeaves, containsSession, removeLeaf, renderLayout, splitLeaf, type LayoutNode } from "./split-layout";
 import { SftpPanel } from "./sftp-panel";
 import { SnippetsPanel } from "./snippets-panel";
 import { StatsPanel } from "./stats-panel";
 import { TunnelPanel } from "./tunnel-panel";
 import { applyUiTheme } from "./theme";
+import { confirmDialog } from "./ui-dialog";
 import {
   emptyWorkspace,
   layoutPaneKeys,
@@ -22,6 +15,7 @@ import {
   type AuthKind,
   type BridgeApi,
   type ConnectionProfile,
+  type StoredProfileSummary,
   type ThemeMode,
   type ThemeName,
   type WorkspaceLayout,
@@ -39,6 +33,9 @@ declare global {
 type TabState = {
   id: string;
   profile: ConnectionProfile;
+  /** 标签级共享 Connection（分屏各窗格复用，不重新登录） */
+  connectionId: string | null;
+  rttMs?: number;
   layout: LayoutNode;
   activePaneId: string;
 };
@@ -78,26 +75,23 @@ function el<T extends HTMLElement>(id: string): T {
 }
 
 let api: BridgeApi | null = null;
-let client: EngineClient | null = null;
-const sessionRtt = new Map<string, number>();
 const sessions = new Map<string, SessionView>();
-const sessionSecrets = new Map<string, string>();
-const resumeAfterHeal = new Set<string>();
+/** healKey（标签级）→ 非保存连接的表单口令（仅本次会话内存持有） */
+const transientFormSecrets = new Map<string, { secret: string; passphrase: string }>();
 const tabs = new Map<string, TabState>();
 let activeTabId: string | null = null;
 let seq = 0;
 let tabSeq = 0;
 let authKind: AuthKind = "password";
-let savedProfiles: ConnectionProfile[] = [];
-let latestEnginePort: number | null = null;
-let boundPort: number | null = null;
-let engineWork: Promise<void> = Promise.resolve();
+let savedProfiles: StoredProfileSummary[] = [];
+let editingProfileId: string | null = null;
 let silentAuth = false;
 let persistEnabled = false;
 let persistTimer: number | null = null;
 let workspaceRestored = false;
 let workspaceRestoring = false;
 let pendingWorkspace: WorkspaceState | null = null;
+let healingPromise: Promise<void> | null = null;
 let settings: AppSettings = {
   themeMode: "system",
   themeName: "argus",
@@ -134,248 +128,184 @@ function activeSessionView(): SessionView | undefined {
   return id ? sessions.get(id) : undefined;
 }
 
+function activeConnectionId(): string | null {
+  return activeTab()?.connectionId ?? null;
+}
+
 function refreshSizeStatus(): void {
   const view = activeSessionView();
   if (!view) {
     statusSizeEl.textContent = "";
     return;
   }
-  const rtt = sessionRtt.get(view.id);
-  const layout = activeTab()?.layout;
-  const panes = layout ? collectLeaves(layout).length : 1;
-  const base = `${view.size.cols} × ${view.size.rows}`;
-  statusSizeEl.textContent = `${base}${panes > 1 ? ` · ${panes} 窗格` : ""}${rtt === undefined ? "" : ` · ${rtt} ms`}`;
+  const tab = activeTab();
+  const panes = tab ? collectLeaves(tab.layout).length : 1;
+  const rttText = tab?.rttMs !== undefined ? ` · ${tab.rttMs} ms` : "";
+  statusSizeEl.textContent = `${view.size.cols} × ${view.size.rows}${panes > 1 ? ` · ${panes} 窗格` : ""}${rttText}`;
 }
 
-function enqueueEngineWork(work: () => Promise<void>): Promise<void> {
-  const run = engineWork.then(work, work);
-  engineWork = run.then(
-    () => undefined,
-    () => undefined,
-  );
-  return run;
+function targetLabel(profile: ConnectionProfile): string {
+  const user = profile.username ? `${profile.username}@` : "";
+  const port = profile.port ? `:${profile.port}` : "";
+  return `${user}${profile.host}${port}`;
 }
 
-async function waitForEnginePort(): Promise<number> {
-  if (!api) throw new Error("preload 桥接不可用");
-  let port = await api.getEnginePort();
-  if (port === null) {
-    const deadline = Date.now() + 10_000;
-    while (port === null && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 300));
-      port = (await api.getEnginePort()) ?? latestEnginePort;
+function findTabByConnection(connectionId: string): TabState | undefined {
+  for (const tab of tabs.values()) {
+    if (tab.connectionId === connectionId) return tab;
+  }
+  return undefined;
+}
+
+function findTabBySession(sessionId: string): TabState | undefined {
+  for (const tab of tabs.values()) {
+    if (containsSession(tab.layout, sessionId)) return tab;
+  }
+  return undefined;
+}
+
+function bindBridgeEvents(bridge: BridgeApi): void {
+  bridge.onEngineState((state) => {
+    if (state.running && state.port) {
+      setEngineStatus(`引擎就绪  127.0.0.1:${state.port}`);
+      void healAllConnections(bridge);
+    } else {
+      setEngineStatus("与引擎连接断开，等待引擎重启…");
+      for (const tab of tabs.values()) {
+        for (const sid of collectLeaves(tab.layout)) sessions.get(sid)?.markEngineLost();
+      }
+      renderTabs();
     }
-  }
-  if (port === null) throw new Error("引擎未运行（构建产物缺失或未启动）");
-  latestEnginePort = port;
-  return port;
-}
-
-function dropClient(): void {
-  const old = client;
-  client = null;
-  boundPort = null;
-  old?.close();
-}
-
-function onEngineSocketClosed(closed: EngineClient): void {
-  if (client !== closed) return;
-  client = null;
-  boundPort = null;
-  if (latestEnginePort === closed.listenPort) latestEnginePort = null;
-  setEngineStatus("与引擎连接断开");
-  sessions.forEach((view) => {
-    if (resumeAfterHeal.has(view.id)) view.markEngineLost();
   });
-  renderTabs();
-  refreshSizeStatus();
+  bridge.onEngineEvent((evt) => handleEvent(evt));
+  bridge.onHostKeyVerify((req) => void promptHostKey(req));
+  bridge.onAuthKbd((req) => void promptKbd(req as unknown as Record<string, unknown>));
+  bridge.onAuthPassphrase((req) => void promptPass(req as unknown as Record<string, unknown>));
 }
 
-async function connectEngine(port: number): Promise<EngineClient> {
-  dropClient();
-  const next = new EngineClient(port);
-  next.onEvent(handleEvent);
-  next.onClose(() => onEngineSocketClosed(next));
-  await next.connect();
-  client = next;
-  boundPort = port;
-  latestEnginePort = port;
-  setEngineStatus(`引擎就绪  127.0.0.1:${port}`);
-  sessions.forEach((view) => view.setClient(next));
-  return next;
-}
-
-async function ensureClient(): Promise<EngineClient> {
-  if (client?.connected) return client;
-  api = window.rusTerm ?? null;
-  if (!api) throw new Error("preload 桥接不可用");
-
-  await enqueueEngineWork(async () => {
-    if (client?.connected) return;
-    const port = await waitForEnginePort();
-    if (client?.connected && boundPort === port) return;
-    await connectEngine(port);
+async function openConnectionForTab(
+  bridge: BridgeApi,
+  tab: TabState,
+  input: { profileId?: string; profile?: ConnectionProfile; secret?: string; passphrase?: string },
+): Promise<string> {
+  const res = await bridge.openConnection({
+    ...input,
+    healKey: tab.id,
   });
-  if (!client?.connected) throw new Error("引擎未运行（构建产物缺失或未启动）");
-  return client;
+  tab.connectionId = res.connectionId;
+  return res.connectionId;
 }
 
-function rememberSecret(id: string, secret: string): void {
-  if (secret) sessionSecrets.set(id, secret);
-  else if (!sessionSecrets.has(id)) sessionSecrets.set(id, "");
-}
-
-async function resolveSecret(view: SessionView, allowVault: boolean): Promise<string | null> {
-  const cached = sessionSecrets.get(view.id);
-  if (cached) return cached;
-  if (allowVault && api && view.profile.authKind === "password") {
-    const fromVault = (await api.revealSecret(view.profile.name)) ?? "";
-    if (fromVault) {
-      sessionSecrets.set(view.id, fromVault);
-      return fromVault;
-    }
-  }
-  if (view.profile.authKind === "password") return null;
-  return cached ?? "";
-}
-
-async function fillPassphrase(profile: ConnectionProfile): Promise<void> {
-  if (profile.authKind !== "key" || !api) return;
-  const pass = secretPassCache.get(profile.name) || ((await api.revealPassphrase(profile.name)) ?? "");
-  if (pass) secretPassCache.set(profile.name, pass);
-}
-
-async function resetToolPanelsAfterHeal(): Promise<void> {
-  try {
-    await sftpPanel?.disconnectCurrent();
-  } catch {
-    // 引擎已换进程，旧 SFTP 句柄作废
-  }
-  statsPanel?.setActiveSession(null, undefined, false);
-  void tunnelPanel?.refreshList();
-}
-
-async function openOnView(view: SessionView, secret: string, silent: boolean): Promise<boolean> {
-  const c = client;
-  if (!c?.connected) {
-    view.fail("引擎连接未就绪");
-    return false;
-  }
-  view.setClient(c);
+async function openPtyOnView(
+  bridge: BridgeApi,
+  view: SessionView,
+  connectionId: string,
+): Promise<boolean> {
   view.fitNow();
   const { cols, rows } = view.size;
-  const profile = view.profile;
-  await fillPassphrase(profile);
-  const params: OpenSessionParams = {
-    id: view.id,
-    host: profile.host,
-    cols: cols > 0 ? cols : 120,
-    rows: rows > 0 ? rows : 30,
-    auth: buildAuth(profile, secret),
-    ...(profile.port ? { port: profile.port } : {}),
-    ...(profile.username ? { username: profile.username } : {}),
-    ...(profile.proxyJump ? { proxyJump: profile.proxyJump } : {}),
-  };
-
-  const previousSilent = silentAuth;
-  silentAuth = silent;
   try {
-    const result = await c.request<OpenSessionResult>("session.open", { ...params });
-    view.attach(result.channel);
-    resumeAfterHeal.add(view.id);
-    if (view.id === activeSessionId()) setSessionStatus(result.target ?? targetLabel(profile));
+    const res = await bridge.openPty({
+      connectionId,
+      id: view.id,
+      cols: cols > 0 ? cols : 120,
+      rows: rows > 0 ? rows : 30,
+    });
+    view.attach(res.channel, view.id === activeSessionId());
+    if (view.id === activeSessionId()) setSessionStatus(view.profile.name || targetLabel(view.profile));
+    renderTabs();
+    syncPaneTitles();
+    syncPanelsToActive();
     return true;
   } catch (err) {
     view.fail(String(err));
-    if (view.id === activeSessionId()) setSessionStatus(`${profile.name} 连接失败: ${String(err)}`);
     return false;
-  } finally {
-    silentAuth = previousSilent;
-    renderTabs();
-    refreshSizeStatus();
   }
 }
 
-async function healEngine(port: number): Promise<void> {
-  if (client?.connected && boundPort === port) return;
-
-  const resumeIds = [...resumeAfterHeal];
-  const restarting = resumeIds.length > 0 || boundPort !== null;
-  if (restarting) setEngineStatus("引擎已重启，正在重新连接…");
-  try {
-    await connectEngine(port);
-    await maybeRestoreWorkspace();
-    if (!restarting) return;
-    for (const id of resumeIds) {
-      const view = sessions.get(id);
-      if (!view) continue;
-      view.prepareEngineRestart("引擎已重启，正在重新连接…");
-      const secret = await resolveSecret(view, true);
-      if (secret === null) {
-        view.awaitCredentials();
-        if (view.id === activeSessionId()) {
-          setSessionStatus(`${view.profile.name || view.profile.host} 缺少凭据，请点击重新连接`);
-        }
-        continue;
+/** 引擎重启后按标签重登 Connection，再把每个窗格挂为新 PTY（主进程持有凭据，渲染进程不传口令） */
+async function healAllConnections(bridge: BridgeApi): Promise<void> {
+  if (healingPromise) return healingPromise;
+  healingPromise = (async () => {
+    try {
+      await maybeRestoreWorkspace();
+      const openTabs = [...tabs.values()].filter((t) => collectLeaves(t.layout).length > 0);
+      if (!openTabs.length) {
+        await tunnelPanel?.refreshList();
+        return;
       }
-      await openOnView(view, secret, true);
+      setEngineStatus("引擎已重启，正在重新连接…");
+      for (const tab of openTabs) {
+        tab.connectionId = null;
+        const leaves = collectLeaves(tab.layout).map((sid) => sessions.get(sid)).filter((v): v is SessionView => Boolean(v));
+        for (const v of leaves) v.prepareEngineRestart("引擎已重启，正在重新连接…");
+        try {
+          const hasFormPass = transientFormSecrets.has(tab.id);
+          const isSaved = isSavedProfile(tab.profile) && tab.profile.id;
+          let cid: string;
+          if (isSaved || !hasFormPass) {
+            const res = await bridge.reopenHealedConnection(tab.id, tab.profile.id);
+            cid = res.connectionId;
+            tab.connectionId = cid;
+          } else {
+            const sec = transientFormSecrets.get(tab.id)!;
+            cid = await openConnectionForTab(bridge, tab, { profile: tab.profile, secret: sec.secret, passphrase: sec.passphrase });
+          }
+          for (const v of leaves) {
+            if (!sessions.has(v.id)) continue;
+            await openPtyOnView(bridge, v, cid);
+          }
+          await tunnelPanel?.replayProfileTunnels(cid, tab.profile);
+        } catch (err) {
+          for (const v of leaves) {
+            if (sessions.has(v.id)) v.awaitCredentials();
+          }
+          setSessionStatus(`重连 ${tab.profile.name} 失败: ${String(err)}`);
+        }
+      }
+      await tunnelPanel?.refreshList();
+      setSessionStatus("引擎重连完成");
+      renderTabs();
+      syncPaneTitles();
+      syncPanelsToActive();
+    } finally {
+      healingPromise = null;
     }
-    await resetToolPanelsAfterHeal();
-    const focused = activeSessionView();
-    if (focused?.state === "open") {
-      focused.focus();
-      setSessionStatus(targetLabel(focused.profile));
-    }
-    syncPanelsToActive();
-    renderTabsAndPanes();
-  } catch (err) {
-    setEngineStatus(String(err));
-  } finally {
-    renderTabs();
-    refreshSizeStatus();
-  }
+  })();
+  return healingPromise;
 }
 
-function onEnginePort(port: number): void {
-  latestEnginePort = port;
-  void enqueueEngineWork(() => healEngine(port));
-}
-
-function handleEvent(evt: EngineEvent): void {
-  if (evt.event === "hostkey.verify") {
-    void promptHostKey(evt.data as unknown as HostKeyRequest);
-    return;
-  }
-  if (evt.event === "auth.kbdinteractive") {
-    void promptKbd(evt.data);
-    return;
-  }
-  if (evt.event === "auth.passphrase") {
-    void promptPass(evt.data);
-    return;
-  }
+function handleEvent(evt: { event: string; data: Record<string, unknown> }): void {
   if (evt.event === "session.latency") {
     const id = String(evt.data.id);
-    if (typeof evt.data.rttMs === "number") sessionRtt.set(id, evt.data.rttMs);
-    if (id === activeSessionId()) refreshSizeStatus();
+    const tab = findTabBySession(id);
+    if (tab && typeof evt.data.rttMs === "number") {
+      tab.rttMs = evt.data.rttMs;
+      if (tab.id === activeTabId) refreshSizeStatus();
+    }
+    return;
+  }
+  if (evt.event === "connection.latency") {
+    const tab = findTabByConnection(String(evt.data.id));
+    if (tab && typeof evt.data.rttMs === "number") {
+      tab.rttMs = evt.data.rttMs;
+      if (tab.id === activeTabId) refreshSizeStatus();
+    }
     return;
   }
   if (evt.event === "session.disconnected") {
     const view = sessions.get(String(evt.data.id));
-    const name = view?.profile.name || view?.profile.host || "会话";
-    setSessionStatus(`${name} 连接已断开，可点击「重新连接」恢复`);
+    setSessionStatus(`${view?.profile.name ?? "会话"} 连接已断开，可点击「重新连接」恢复`);
   }
   if (evt.event === "session.exit") {
     const id = String(evt.data.id);
     const view = sessions.get(id);
-    resumeAfterHeal.delete(id);
     if (view) {
       const code = typeof evt.data.code === "number" ? evt.data.code : null;
       view.markClosed(code);
-      setSessionStatus(
-        `${view.profile.name || view.profile.host} 已退出${code === null ? "" : `（退出码 ${code}）`}`,
-      );
+      setSessionStatus(`${view.profile.name || view.profile.host} 已退出${code === null ? "" : `（退出码 ${code}）`}`);
       renderTabs();
+      syncPaneTitles();
+      syncPanelsToActive();
     }
   }
   if (evt.event === "session.error") {
@@ -384,51 +314,33 @@ function handleEvent(evt: EngineEvent): void {
     view?.notice(message);
     setSessionStatus(message);
   }
-
   sftpPanel?.handleEvent(evt);
   tunnelPanel?.handleEvent(evt);
   statsPanel?.handleEvent(evt);
 }
 
-type HostKeyRequest = {
-  id: string;
-  sessionId?: string;
-  host: string;
-  port: number;
-  fingerprint: string;
-  algorithm: string;
-  known: boolean;
-  changed: boolean;
-};
-
-function promptHostKey(req: HostKeyRequest): Promise<void> {
+function promptHostKey(req: { id: string; host: string; port: number; fingerprint: string; algorithm: string; changed: boolean }): Promise<void> {
   return new Promise((resolve) => {
-    const view = sessions.get(req.sessionId ?? req.id);
     const title = el("hk-title");
     const lead = el("hk-lead");
     title.textContent = req.changed ? "主机密钥已变更" : "确认主机密钥";
     lead.textContent = req.changed
       ? "请确认这是你预期的主机，再决定是否继续。"
       : "这台主机第一次连接。请核对指纹后再接受。";
-    const who = view?.profile.username ? `${view.profile.username}@` : "";
-    el("hk-host").textContent = `${who}${req.host}:${req.port}`;
+    el("hk-host").textContent = `${req.host}:${req.port}`;
     el("hk-alg").textContent = req.algorithm;
     el("hk-detail").textContent = req.fingerprint;
     el<HTMLDivElement>("hk-changed").hidden = !req.changed;
     hostkeyDialog.classList.toggle("changed", req.changed);
 
-    const accept = el("hk-accept");
-    const reject = el("hk-reject");
+    const accept = el<HTMLButtonElement>("hk-accept");
+    const reject = el<HTMLButtonElement>("hk-reject");
     accept.classList.toggle("primary", !req.changed);
     const answer = async (ok: boolean) => {
       accept.onclick = null;
       reject.onclick = null;
       hostkeyDialog.close();
-      try {
-        await client?.request("hostkey.respond", { id: req.id, accept: ok });
-      } catch (err) {
-        setSessionStatus(`主机密钥应答失败: ${String(err)}`);
-      }
+      await api?.respondHostKey(req.id, ok);
       resolve();
     };
     accept.onclick = () => void answer(true);
@@ -442,7 +354,7 @@ function promptKbd(data: Record<string, unknown>): Promise<void> {
   return new Promise((resolve) => {
     const id = String(data.id ?? "");
     el("kbd-title").textContent = String(data.name || "身份验证（2FA）");
-    el("kbd-instructions").textContent = String(data.instructions || "");
+    el("kbd-instructions").textContent = String(data.instructions || data.instruction || "");
     const wrap = el("kbd-prompts");
     wrap.replaceChildren();
     const prompts = Array.isArray(data.prompts) ? (data.prompts as Array<{ prompt?: string; echo?: boolean }>) : [];
@@ -462,11 +374,7 @@ function promptKbd(data: Record<string, unknown>): Promise<void> {
 
     const done = async (responses: string[] | null) => {
       kbdDialog.close();
-      try {
-        await client?.request("auth.kbdinteractive.respond", { id, responses });
-      } catch (err) {
-        setSessionStatus(`2FA 应答失败: ${String(err)}`);
-      }
+      await api?.respondKbd(id, responses ?? []);
       resolve();
     };
     el("kbd-submit").onclick = () => void done(inputs.map((i) => i.value));
@@ -481,41 +389,17 @@ function promptKbd(data: Record<string, unknown>): Promise<void> {
 }
 
 function promptPass(data: Record<string, unknown>): Promise<void> {
+  const id = String(data.id ?? "");
   if (silentAuth) {
-    const id = String(data.id ?? "");
-    const sessionId = String(data.sessionId ?? "");
-    const view = sessions.get(sessionId);
-    const respond = async (passphrase: string | null) => {
-      try {
-        await client?.request("auth.passphrase.respond", { id, passphrase });
-      } catch {
-        // 静默重连时引擎可能已关闭该提示
-      }
-    };
-    return (async () => {
-      if (view) await fillPassphrase(view.profile);
-      const pass = view ? (secretPassCache.get(view.profile.name) ?? "") : "";
-      await respond(pass || null);
-    })();
+    return api ? api.respondPassphrase(id, null) : Promise.resolve();
   }
   return new Promise((resolve) => {
-    const id = String(data.id ?? "");
     el("pass-prompt").textContent = String(data.prompt || "请输入私钥口令");
     const input = el<HTMLInputElement>("pass-input");
     input.value = "";
-    const sessionId = String(data.sessionId ?? "");
     const done = async (value: string | null) => {
       passDialog.close();
-      if (value) {
-        const view = sessions.get(sessionId);
-        if (view) secretPassCache.set(view.profile.name, value);
-        if (sessionId) rememberSecret(sessionId, value);
-      }
-      try {
-        await client?.request("auth.passphrase.respond", { id, passphrase: value });
-      } catch (err) {
-        setSessionStatus(`私钥口令应答失败: ${String(err)}`);
-      }
+      await api?.respondPassphrase(id, value);
       resolve();
     };
     el("pass-ok").onclick = () => void done(input.value || null);
@@ -529,7 +413,7 @@ function promptPass(data: Record<string, unknown>): Promise<void> {
   });
 }
 
-// ---------- 已保存连接与加密凭据 ----------
+// ---------- 已保存连接列表与表单 ----------
 
 async function refreshSaved(): Promise<void> {
   if (!api) return;
@@ -583,8 +467,8 @@ function renderConnections(): void {
     const sftpBtn = document.createElement("button");
     sftpBtn.type = "button";
     sftpBtn.className = "conn-action";
-    sftpBtn.title = "连接并打开 SFTP 文件管理";
-    sftpBtn.textContent = "F";
+    sftpBtn.title = "连接并打开 SFTP";
+    sftpBtn.textContent = "⇅";
     sftpBtn.onclick = (event) => {
       event.stopPropagation();
       void connectSaved(profile, true);
@@ -608,7 +492,7 @@ function renderConnections(): void {
     del.onclick = (event) => {
       event.stopPropagation();
       if (!api) return;
-      void api.deleteConnection(profile.name).then(refreshSaved);
+      void api.deleteConnection(profile.id ?? profile.name).then(refreshSaved);
     };
 
     actions.append(sftpBtn, edit, del);
@@ -627,13 +511,8 @@ function setAuthKind(kind: AuthKind): void {
   el("auth-key").hidden = kind !== "key";
 }
 
-function targetLabel(profile: ConnectionProfile): string {
-  const user = profile.username ? `${profile.username}@` : "";
-  const port = profile.port ? `:${profile.port}` : "";
-  return `${user}${profile.host}${port}`;
-}
-
 function resetForm(): void {
+  editingProfileId = null;
   f.name.value = "";
   f.host.value = "";
   f.port.value = "";
@@ -663,10 +542,8 @@ function fillForm(profile: ConnectionProfile): void {
 async function openDialog(profile?: ConnectionProfile): Promise<void> {
   resetForm();
   if (profile) {
+    editingProfileId = profile.id ?? null;
     fillForm(profile);
-    if (profile.authKind === "key" && api) {
-      f.passphrase.value = (await api.revealPassphrase(profile.name)) ?? "";
-    }
     f.hint.textContent = "已载入保存的连接；口令留空则使用已加密保存的凭据。";
   }
   el("connect-dialog-title").textContent = profile ? `编辑连接：${profile.name}` : "新建 SSH 连接";
@@ -678,25 +555,8 @@ async function openDialog(profile?: ConnectionProfile): Promise<void> {
 }
 
 async function connectSaved(profile: ConnectionProfile, openSftp: boolean): Promise<void> {
-  const secret = api ? ((await api.revealSecret(profile.name)) ?? "") : "";
-  if (profile.authKind === "password" && !secret) {
-    await openDialog(profile);
-    f.hint.textContent = "这条连接没有保存密码，请输入后再连。";
-    return;
-  }
-  if (profile.authKind === "key") {
-    if (!profile.privateKeyPath) {
-      await openDialog(profile);
-      f.hint.textContent = "请填写私钥路径。";
-      return;
-    }
-    const pass = (await api?.revealPassphrase(profile.name)) ?? "";
-    if (pass) secretPassCache.set(profile.name, pass);
-  }
-  await startSession(profile, secret, { newTab: true, openSftp });
+  await openTabWithProfile(profile, { newTab: true, openSftp, profileId: profile.id });
 }
-
-const secretPassCache = new Map<string, string>();
 
 async function submitConnect(): Promise<void> {
   const profile: ConnectionProfile = {
@@ -708,6 +568,11 @@ async function submitConnect(): Promise<void> {
     privateKeyPath: f.keyPath.value.trim() || undefined,
     proxyJump: f.proxyJump.value.trim() || undefined,
   };
+  if (editingProfileId) {
+    profile.id = editingProfileId;
+    const prev = savedProfiles.find((p) => p.id === editingProfileId);
+    if (prev?.tunnels) profile.tunnels = prev.tunnels;
+  }
   if (!profile.host) {
     f.hint.textContent = "主机必填（可填 IP 或 ssh config 别名）";
     return;
@@ -717,75 +582,48 @@ async function submitConnect(): Promise<void> {
     return;
   }
 
-  let secret = profile.authKind === "password" ? f.secret.value : "";
-  if (!secret && profile.authKind === "password" && api) {
-    secret = (await api.revealSecret(profile.name)) ?? "";
-  }
-  let pass = profile.authKind === "key" ? f.passphrase.value : "";
-  if (!pass && profile.authKind === "key" && api) {
-    pass = (await api.revealPassphrase(profile.name)) ?? "";
-  }
-  secretPassCache.set(profile.name, pass);
+  const secret = profile.authKind === "password" ? f.secret.value : "";
+  const pass = profile.authKind === "key" ? f.passphrase.value : "";
 
+  let profileId: string | undefined = profile.id;
   if (f.save.checked && api) {
     const res = await api.saveConnection(profile, secret || null);
     if (!res.ok) {
       f.hint.textContent = res.error ?? "保存失败";
       return;
     }
-    await api.savePassphrase(profile.name, pass || null);
-    if (secret && res.storedSecret === false) {
-      f.hint.textContent = "连接已保存，但系统凭据存储不可用，口令未保存。";
+    if (res.id) {
+      profile.id = res.id;
+      profileId = res.id;
     }
+    // 编辑时留空表示保持原私钥口令不变，不覆盖已加密口令
+    if (pass) await api.savePassphrase(profile.id!, pass);
     await refreshSaved();
   }
 
   connectDialog.close();
-  await startSession(profile, secret, { newTab: true });
-}
-
-function buildAuth(profile: ConnectionProfile, secret: string): OpenSessionParams["auth"] {
-  switch (profile.authKind) {
-    case "password":
-      return { type: "password", password: secret };
-    case "key": {
-      const pass = secret || secretPassCache.get(profile.name) || "";
-      return {
-        type: "key",
-        ...(profile.privateKeyPath ? { privateKeyPath: profile.privateKeyPath } : {}),
-        ...(pass ? { passphrase: pass } : {}),
-      };
-    }
-    case "agent":
-      return { type: "agent" };
-    case "keyboard-interactive":
-      return { type: "keyboard-interactive" };
-    default:
-      return { type: "auto" };
+  // 若编辑的是已保存连接且口令留空，直接由主进程从 vault 取
+  if (profileId && !secret && !pass) {
+    await openTabWithProfile(profile, { newTab: true, profileId });
+  } else {
+    await openTabWithProfile(profile, { newTab: true, secret, passphrase: pass });
   }
 }
 
-async function startSession(
+async function openTabWithProfile(
   profile: ConnectionProfile,
-  secret: string,
-  opts: { newTab?: boolean; splitTarget?: string; splitDir?: "row" | "col"; openSftp?: boolean } = {},
+  opts: { newTab?: boolean; openSftp?: boolean; profileId?: string; secret?: string; passphrase?: string } = {},
 ): Promise<void> {
-  let c: EngineClient;
-  try {
-    c = await ensureClient();
-  } catch (err) {
-    setEngineStatus(String(err));
-    return;
-  }
+  const bridge = api;
+  if (!bridge) return;
 
   const id = `s${++seq}`;
-  const view = new SessionView(id, profile, c, document.createElement("div"), settings);
-  // 先不放入 DOM，挂载时由 renderActiveTabLayout 移动进格子
+  const view = new SessionView(id, profile, bridge, document.createElement("div"), settings);
   view.el.remove();
   view.onRetry = () => void reconnect(view);
   view.onCloseRequest = () => void closeSession(id);
   view.onActivate = () => {
-    const tab = [...tabs.values()].find((t) => containsSession(t.layout, id));
+    const tab = findTabBySession(id);
     if (tab) {
       tab.activePaneId = id;
       if (activeTabId !== tab.id) activateTab(tab.id);
@@ -793,56 +631,39 @@ async function startSession(
     }
   };
   sessions.set(id, view);
-  rememberSecret(id, secret);
-  resumeAfterHeal.add(id);
 
-  if (opts.splitTarget && activeTabId) {
-    const tab = tabs.get(activeTabId);
-    if (tab) {
-      tab.layout = splitLeaf(tab.layout, opts.splitTarget, opts.splitDir ?? "row", id);
-      tab.activePaneId = id;
-    }
+  let tab: TabState;
+  if (activeTabId && !opts.newTab) {
+    tab = tabs.get(activeTabId)!;
   } else {
     const tabId = `t${++tabSeq}`;
-    tabs.set(tabId, {
-      id: tabId,
-      profile,
-      layout: { type: "leaf", sessionId: id },
-      activePaneId: id,
-    });
+    tab = { id: tabId, profile, connectionId: null, layout: { type: "leaf", sessionId: id }, activePaneId: id };
+    tabs.set(tabId, tab);
     activeTabId = tabId;
   }
+
+  const secret = opts.secret ?? "";
+  const passphrase = opts.passphrase ?? "";
+  if (secret || passphrase) transientFormSecrets.set(tab.id, { secret, passphrase });
 
   renderTabsAndPanes();
   syncPanelsToActive();
   setSessionStatus(`正在连接 ${targetLabel(profile)} ...`);
-
-  // 等下一帧，确保格子已挂载且尺寸有效
   await new Promise((r) => requestAnimationFrame(r));
   view.fitNow();
-  const { cols, rows } = view.size;
-  const params: OpenSessionParams = {
-    id,
-    host: profile.host,
-    cols: cols > 0 ? cols : 120,
-    rows: rows > 0 ? rows : 30,
-    auth: buildAuth(profile, secret),
-    ...(profile.port ? { port: profile.port } : {}),
-    ...(profile.username ? { username: profile.username } : {}),
-    ...(profile.proxyJump ? { proxyJump: profile.proxyJump } : {}),
-  };
 
   try {
-    const result = await c.request<OpenSessionResult>("session.open", { ...params });
-    view.attach(result.channel);
-    setSessionStatus(result.target ?? targetLabel(profile));
+    const cid = await openConnectionForTab(bridge, tab, {
+      ...(opts.profileId ? { profileId: opts.profileId } : { profile }),
+      secret,
+      passphrase,
+    });
+    await openPtyOnView(bridge, view, cid);
+    await tunnelPanel.replayProfileTunnels(cid, profile);
     if (opts.openSftp) {
       selectToolPanel("sftp");
-      void sftpPanel.ensureForSession(id, profile);
+      await sftpPanel.ensureForConnection(cid, profile);
     }
-    // 若用户在连接过程中切换了标签页，保持当前激活标签的布局
-    renderTabsAndPanes();
-    syncPanelsToActive();
   } catch (err) {
     view.fail(String(err));
     setSessionStatus(`${profile.name} 连接失败: ${String(err)}`);
@@ -859,24 +680,25 @@ function activateTab(tabId: string): void {
     tab.activePaneId = collectLeaves(tab.layout)[0] ?? tab.activePaneId;
   }
   renderTabsAndPanes();
-  const pane = tab.activePaneId;
-  sessions.get(pane)?.focus();
+  sessions.get(tab.activePaneId)?.focus();
   syncPanelsToActive();
   schedulePersist();
 }
 
 function activatePane(sessionId: string): void {
-  const tab = activeTab();
-  if (!tab || !containsSession(tab.layout, sessionId)) {
-    const owner = [...tabs.values()].find((t) => containsSession(t.layout, sessionId));
-    if (owner) {
-      owner.activePaneId = sessionId;
-      activateTab(owner.id);
-    }
+  const tab = findTabBySession(sessionId);
+  if (!tab) return;
+  tab.activePaneId = sessionId;
+  if (activeTabId !== tab.id) {
+    activateTab(tab.id);
     return;
   }
-  tab.activePaneId = sessionId;
-  renderTabsAndPanes();
+  // 原地切换焦点态，不重建终端容器，否则浏览器先聚焦的 textarea 会被卸载导致键盘输入丢失
+  const root = tabsHostEl.querySelector<HTMLElement>(`.tab-panes[data-tab-id="${tab.id}"]`);
+  root?.querySelectorAll<HTMLElement>(".pane-leaf").forEach((leaf) => {
+    leaf.classList.toggle("focused", leaf.dataset.paneSession === sessionId);
+  });
+  renderTabs();
   sessions.get(sessionId)?.focus();
   syncPanelsToActive();
   schedulePersist();
@@ -886,9 +708,9 @@ function syncPanelsToActive(): void {
   const view = activeSessionView();
   const tab = activeTab();
   const isOpen = view?.state === "open";
-  statsPanel.setActiveSession(view?.id ?? null, view?.profile.name || tab?.profile.name, isOpen);
+  statsPanel.setActiveConnection(tab?.connectionId ?? null, view?.profile.name || tab?.profile.name, isOpen);
   tunnelPanel.refreshSessionOptions();
-  sftpPanel.notifyActiveSession(view?.id ?? null, view?.profile);
+  sftpPanel.notifyActiveConnection(tab?.connectionId ?? null, tab?.profile);
   el("btn-split-row").toggleAttribute("disabled", !view);
   el("btn-split-col").toggleAttribute("disabled", !view);
   el("btn-search").toggleAttribute("disabled", !view);
@@ -905,12 +727,10 @@ function renderTabsAndPanes(): void {
   emptyEl.hidden = Boolean(tab);
   tabsHostEl.hidden = !tab;
   if (!tab) {
-    // 没有标签页时隐藏所有会话视图
     sessions.forEach((v) => v.hide());
     return;
   }
 
-  // 挂载非当前标签的会话仍保持隐藏，当前标签按分屏树渲染
   const tabIds = collectLeaves(tab.layout);
   sessions.forEach((view, key) => {
     if (!tabIds.includes(key)) view.hide();
@@ -923,7 +743,6 @@ function renderTabsAndPanes(): void {
     root.dataset.tabId = tab.id;
     tabsHostEl.appendChild(root);
   } else {
-    // 仅把当前已挂载的 pane-leaf 移除，会话 DOM 会由 renderLayout 重新 append
     root.replaceChildren();
   }
 
@@ -953,6 +772,20 @@ function renderTabsAndPanes(): void {
   requestAnimationFrame(() => {
     tabIds.forEach((sid) => sessions.get(sid)?.fitNow());
   });
+}
+
+/** 原地同步窗格标题的状态类，避免重挂载 xterm 容器 */
+function syncPaneTitles(): void {
+  for (const tab of tabs.values()) {
+    const root = tabsHostEl.querySelector<HTMLElement>(`.tab-panes[data-tab-id="${tab.id}"]`);
+    if (!root) continue;
+    root.querySelectorAll<HTMLElement>(".pane-leaf").forEach((leaf) => {
+      const v = sessions.get(leaf.dataset.paneSession ?? "");
+      if (!v) return;
+      const title = leaf.querySelector<HTMLElement>(".pane-title");
+      if (title) title.className = `pane-title state-${v.state}`;
+    });
+  }
 }
 
 function renderTabs(): void {
@@ -995,57 +828,96 @@ function renderTabs(): void {
   }
 }
 
+/** 分屏「复制连接」：在同一个标签的 Connection 上直接再开一个 PTY，不重新登录 */
 async function splitSession(sessionId: string, dir: "row" | "col"): Promise<void> {
-  const view = sessions.get(sessionId);
-  if (!view) return;
-  const profile = view.profile;
-  const pass = secretPassCache.get(profile.name) || (api ? ((await api.revealPassphrase(profile.name)) ?? "") : "");
-  if (pass) secretPassCache.set(profile.name, pass);
-  const secret = api ? ((await api.revealSecret(profile.name)) ?? "") : "";
-  await startSession(profile, secret, { splitTarget: sessionId, splitDir: dir });
-}
-
-async function reconnect(view: SessionView): Promise<void> {
-  try {
-    await ensureClient();
-  } catch (err) {
-    setEngineStatus(String(err));
+  const tab = findTabBySession(sessionId);
+  const source = sessions.get(sessionId);
+  if (!tab || !source || !api) return;
+  if (!tab.connectionId) {
+    // 原标签尚未建立连接（例如重连失败）：走完整重连流程
+    await reconnect(source, dir);
     return;
   }
-  const secret = await resolveSecret(view, true);
-  if (secret === null) {
+
+  const id = `s${++seq}`;
+  const view = new SessionView(id, source.profile, api, document.createElement("div"), settings);
+  view.el.remove();
+  view.onRetry = () => void reconnect(view);
+  view.onCloseRequest = () => void closeSession(id);
+  view.onActivate = () => activatePane(id);
+  sessions.set(id, view);
+
+  tab.layout = splitLeaf(tab.layout, sessionId, dir, id);
+  tab.activePaneId = id;
+  renderTabsAndPanes();
+  syncPanelsToActive();
+  await new Promise((r) => requestAnimationFrame(r));
+  await openPtyOnView(api, view, tab.connectionId);
+  schedulePersist();
+}
+
+async function reconnect(view: SessionView, splitDir?: "row" | "col"): Promise<void> {
+  if (!api) return;
+  const tab = findTabBySession(view.id);
+  if (!tab) return;
+
+  // 若标签 Connection 尚在且只是单个 PTY 退出：仅补开该窗格的 PTY
+  if (tab.connectionId && !splitDir) {
+    view.prepareEngineRestart("正在重新连接…");
+    view.state = "connecting";
+    const ok = await openPtyOnView(api, view, tab.connectionId);
+    if (ok) {
+      renderTabsAndPanes();
+      syncPanelsToActive();
+      return;
+    }
+  }
+
+  const secret = transientFormSecrets.get(tab.id)?.secret ?? "";
+  const pass = transientFormSecrets.get(tab.id)?.passphrase ?? "";
+  const profileId = isSavedProfile(tab.profile) ? tab.profile.id : undefined;
+  if (tab.profile.authKind === "password" && !profileId && !secret) {
     view.awaitCredentials();
-    await openDialog(view.profile);
+    await openDialog(tab.profile);
     f.hint.textContent = "请输入口令后连接。";
     return;
   }
-  rememberSecret(view.id, secret);
-  resumeAfterHeal.add(view.id);
-  view.prepareEngineRestart("正在重新连接…");
-  setSessionStatus(`正在连接 ${targetLabel(view.profile)} ...`);
-  await openOnView(view, secret, false);
+  try {
+    const cid = await openConnectionForTab(api, tab, {
+      ...(profileId ? { profileId } : { profile: tab.profile, secret, passphrase: pass }),
+    });
+    view.prepareEngineRestart("正在重新连接…");
+    await openPtyOnView(api, view, cid);
+    if (splitDir) {
+      // 用户请求在新分屏重连：直接再开一个分屏
+      await splitSession(view.id, splitDir);
+    }
+  } catch (err) {
+    view.fail(String(err));
+  }
   renderTabsAndPanes();
   syncPanelsToActive();
 }
 
+/** 关闭单个窗格：只关该 PTY，不动同 Connection 的其它 PTY / SFTP / 隧道 */
 async function closeSession(id: string, notifyEngine = true): Promise<void> {
   const view = sessions.get(id);
   if (!view) return;
-  if (notifyEngine && view.state === "open") client?.notify("session.close", { id });
+  const owner = findTabBySession(id);
+  if (owner && !removeLeaf(owner.layout, id)) {
+    // 标签最后一个窗格：统一走 closeTab 的确认与 Connection 清理（含 SFTP / 隧道）
+    await closeTab(owner.id);
+    return;
+  }
+  if (notifyEngine && view.state !== "closed") void api?.ptyClose(id).catch(() => undefined);
   view.dispose();
   sessions.delete(id);
-  sessionSecrets.delete(id);
-  resumeAfterHeal.delete(id);
-  sessionRtt.delete(id);
 
-  for (const tab of [...tabs.values()]) {
-    if (!containsSession(tab.layout, id)) continue;
-    const nextLayout = removeLeaf(tab.layout, id);
-    if (!nextLayout) {
-      tabs.delete(tab.id);
-    } else {
-      tab.layout = nextLayout;
-      if (tab.activePaneId === id) tab.activePaneId = collectLeaves(nextLayout)[0] ?? "";
+  if (owner) {
+    const nextLayout = removeLeaf(owner.layout, id);
+    if (nextLayout) {
+      owner.layout = nextLayout;
+      if (owner.activePaneId === id) owner.activePaneId = collectLeaves(nextLayout)[0] ?? "";
     }
   }
   if (activeTabId && !tabs.has(activeTabId)) {
@@ -1053,18 +925,42 @@ async function closeSession(id: string, notifyEngine = true): Promise<void> {
   }
   renderTabsAndPanes();
   syncPanelsToActive();
-  if (!activeTabId) {
-    setSessionStatus("");
-  }
+  if (!activeTabId) setSessionStatus("");
   schedulePersist();
 }
 
 async function closeTab(tabId: string): Promise<void> {
   const tab = tabs.get(tabId);
-  if (!tab) return;
-  for (const sid of collectLeaves(tab.layout)) {
-    await closeSession(sid);
+  if (!tab || !api) return;
+  // 若该 Connection 上仍有 SFTP 或自动隧道，关闭标签前提示确认
+  const hasSftp = sftpPanel.hasForConnection(tab.connectionId ?? "");
+  const hasTunnels = tunnelPanel.hasAutoTunnels(tab.profile) || tunnelPanel.hasTunnelsOnConnection(tab.connectionId ?? "");
+  if ((hasSftp || hasTunnels) && !silentAuth) {
+    const ok = await confirmDialog(
+      "关闭标签连接",
+      "该连接上仍关联 SFTP 会话或已配置的隧道，关闭标签会断开整条 SSH Connection，是否继续？",
+      "关闭连接",
+    );
+    if (!ok) return;
   }
+  // 直接清理本标签所有 PTY，避免再进入 closeSession 的“最后一格关标签”逻辑
+  for (const sid of collectLeaves(tab.layout)) {
+    const view = sessions.get(sid);
+    if (!view) continue;
+    if (view.state !== "closed") void api?.ptyClose(sid).catch(() => undefined);
+    view.dispose();
+    sessions.delete(sid);
+  }
+  if (tab.connectionId) {
+    await sftpPanel.disconnectForConnection(tab.connectionId);
+    await api.closeConnection(tab.connectionId).catch(() => undefined);
+  }
+  tabs.delete(tabId);
+  transientFormSecrets.delete(tabId);
+  if (activeTabId === tabId) activeTabId = [...tabs.keys()].at(-1) ?? null;
+  renderTabsAndPanes();
+  syncPanelsToActive();
+  schedulePersist();
 }
 
 // ---------- 主题与设置 ----------
@@ -1108,7 +1004,7 @@ async function saveSettingsDialog(): Promise<void> {
   settingsDialog.close();
 }
 
-// ---------- 右侧工具栏 ----------
+// ---------- 右侧工具栏与事件绑定 ----------
 
 function selectToolPanel(name: string): void {
   if (rightSidebarEl.hidden) rightSidebarEl.hidden = false;
@@ -1119,8 +1015,6 @@ function selectToolPanel(name: string): void {
     body.hidden = body.id !== `panel-${name}`;
   }
 }
-
-// ---------- 事件绑定 ----------
 
 function hideTermMenu(): void {
   termMenu.hidden = true;
@@ -1267,8 +1161,10 @@ window.addEventListener("resize", () => {
   refreshSizeStatus();
 });
 
+// ---------- 工作区持久化与恢复 ----------
+
 function isSavedProfile(profile: ConnectionProfile): boolean {
-  return savedProfiles.some((item) => item.name === profile.name);
+  return savedProfiles.some((item) => (profile.id ? item.id === profile.id : item.name === profile.name));
 }
 
 function remapLayout(node: LayoutNode, idMap: Map<string, string>): LayoutNode {
@@ -1324,59 +1220,19 @@ async function flushWorkspace(): Promise<void> {
   await persistWorkspace();
 }
 
-function createRestoredView(profile: ConnectionProfile, clientForView: EngineClient): SessionView {
+function createRestoredView(profile: ConnectionProfile, bridge: BridgeApi): SessionView {
   const id = `s${++seq}`;
-  const view = new SessionView(id, profile, clientForView, document.createElement("div"), settings);
+  const view = new SessionView(id, profile, bridge, document.createElement("div"), settings);
   view.el.remove();
   view.onRetry = () => void reconnect(view);
   view.onCloseRequest = () => void closeSession(id);
-  view.onActivate = () => {
-    const tab = [...tabs.values()].find((t) => containsSession(t.layout, id));
-    if (tab) {
-      tab.activePaneId = id;
-      if (activeTabId !== tab.id) activateTab(tab.id);
-      else renderTabsAndPanes();
-    }
-  };
+  view.onActivate = () => activatePane(id);
   sessions.set(id, view);
   return view;
 }
 
-async function restorePane(view: SessionView): Promise<void> {
-  const profile = view.profile;
-  const saved = isSavedProfile(profile);
-  if (saved) {
-    const secret = profile.authKind === "password" ? ((await api?.revealSecret(profile.name)) ?? "") : "";
-    rememberSecret(view.id, secret);
-    await fillPassphrase(profile);
-    if (profile.authKind === "password" && !secret) {
-      view.markRestoredDisconnected();
-      return;
-    }
-    resumeAfterHeal.add(view.id);
-    await openOnView(view, secret, false);
-    return;
-  }
-  if (profile.authKind === "password") {
-    rememberSecret(view.id, "");
-    view.markRestoredDisconnected();
-    return;
-  }
-  rememberSecret(view.id, "");
-  resumeAfterHeal.add(view.id);
-  await openOnView(view, "", false);
-}
-
 async function rebuildFromWorkspace(workspace: WorkspaceState): Promise<void> {
-  if (!workspace.tabs.length) return;
-  let engine: EngineClient;
-  try {
-    engine = await ensureClient();
-  } catch (err) {
-    setEngineStatus(String(err));
-    return;
-  }
-
+  if (!workspace.tabs.length || !api) return;
   emptyEl.hidden = true;
   for (const tab of workspace.tabs) {
     const profile = sanitizeProfile(tab.profile);
@@ -1386,7 +1242,7 @@ async function rebuildFromWorkspace(workspace: WorkspaceState): Promise<void> {
     const idMap = new Map<string, string>();
     const created: SessionView[] = [];
     for (const paneKey of paneKeys) {
-      const view = createRestoredView(profile, engine);
+      const view = createRestoredView(profile, api);
       idMap.set(paneKey, view.id);
       created.push(view);
     }
@@ -1394,12 +1250,11 @@ async function rebuildFromWorkspace(workspace: WorkspaceState): Promise<void> {
     const layout = remapLayout(tab.layout as LayoutNode, idMap);
     const leaves = collectLeaves(layout);
     const activePaneId = idMap.get(tab.activePaneKey) ?? leaves[0] ?? created[0]!.id;
-    tabs.set(tabId, { id: tabId, profile, layout, activePaneId });
+    tabs.set(tabId, { id: tabId, profile, connectionId: null, layout, activePaneId });
     if (!activeTabId) activeTabId = tabId;
     renderTabsAndPanes();
     await new Promise((r) => requestAnimationFrame(r));
     for (const view of created) view.fitNow();
-    for (const view of created) await restorePane(view);
   }
 
   const tabIds = [...tabs.keys()];
@@ -1424,7 +1279,7 @@ async function maybeRestoreWorkspace(): Promise<void> {
       pendingWorkspace = null;
       return;
     }
-    if (!client?.connected) return;
+    // 恢复布局树后由 healAllConnections 统一按标签重登 Connection 并开各窗格 PTY
     await rebuildFromWorkspace(workspace);
     workspaceRestored = true;
     persistEnabled = true;
@@ -1449,26 +1304,33 @@ void (async () => {
   setEngineStatus("等待引擎启动 ...");
   api = window.rusTerm ?? null;
   if (api) {
+    bindBridgeEvents(api);
     try {
       settings = await api.getSettings();
     } catch {
-      // 使用默认设置
+      // 默认设置
     }
   }
   applyUiTheme(settings);
 
-  sftpPanel = new SftpPanel(el("panel-sftp"), () => client, () => api, setSessionStatus);
+  sftpPanel = new SftpPanel(el("panel-sftp"), () => api, setSessionStatus);
   tunnelPanel = new TunnelPanel(
     el("panel-tunnels"),
-    () => client,
+    () => api,
     () =>
-      [...sessions.values()]
-        .filter((v) => v.state === "open")
-        .map((v) => ({ id: v.id, label: `${v.profile.name} (${targetLabel(v.profile)})` })),
-    () => activeSessionId(),
+      [...tabs.values()]
+        .filter((t) => t.connectionId !== null)
+        .map((t) => ({
+          connectionId: t.connectionId!,
+          label: `${t.profile.name} (${targetLabel(t.profile)})`,
+          profile: t.profile,
+        })),
+    () => activeConnectionId(),
+    () => savedProfiles,
+    refreshSaved,
     setSessionStatus,
   );
-  statsPanel = new StatsPanel(el("panel-stats"), () => client, settings);
+  statsPanel = new StatsPanel(el("panel-stats"), () => api, settings);
   snippetsPanel = new SnippetsPanel(el("panel-snippets"), () => api, (text) => {
     const view = activeSessionView();
     if (!view || view.state !== "open") return false;
@@ -1479,13 +1341,20 @@ void (async () => {
   api?.onNativeThemeChanged(() => {
     sessions.forEach((v) => v.applySettings(settings));
   });
-  api?.onEnginePort(onEnginePort);
 
   try {
-    await ensureClient();
+    const state = await api?.getEngineState();
+    if (state?.running && state.port) {
+      setEngineStatus(`引擎就绪  127.0.0.1:${state.port}`);
+      await healAllConnections(api!);
+    } else if (state?.port) {
+      setEngineStatus(`引擎就绪  127.0.0.1:${state.port}`);
+    }
   } catch (err) {
     setEngineStatus(String(err));
   }
-  await enqueueEngineWork(() => maybeRestoreWorkspace());
-  void snippetsPanel.refresh();
+  // 暴露只读自检句柄供 E2E 验证
+  (window as unknown as { rusTermDebug?: unknown }).rusTermDebug = {
+    tabs: () => [...tabs.values()].map((t) => ({ id: t.id, connectionId: t.connectionId, leaves: collectLeaves(t.layout) })),
+  };
 })();

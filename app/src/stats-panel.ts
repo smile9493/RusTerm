@@ -1,5 +1,4 @@
-import type { EngineClient, EngineEvent } from "./engine-client";
-import type { AppSettings, ServerStats } from "./shared";
+import type { AppSettings, BridgeApi, ServerStats } from "./shared";
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, text?: string): HTMLElementTagNameMap[K] {
   const n = document.createElement(tag);
@@ -28,6 +27,7 @@ function uptimeText(secs: number): string {
 
 export class StatsPanel {
   private monitoredId: string | null = null;
+  private lastLabel = "";
   private enabled: boolean;
   private intervalSec: number;
   private lastStats = new Map<string, ServerStats>();
@@ -37,7 +37,7 @@ export class StatsPanel {
 
   constructor(
     container: HTMLElement,
-    private getClient: () => EngineClient | null,
+    private getApi: () => BridgeApi | null,
     settings: AppSettings,
   ) {
     this.enabled = settings.statsEnabled;
@@ -70,43 +70,47 @@ export class StatsPanel {
     if (!this.enabled && this.monitoredId) {
       const old = this.monitoredId;
       this.monitoredId = null;
-      void this.getClient()?.request("stats.stop", { id: old }).catch(() => {});
+      void this.getApi()?.statsCall("stats.stop", old).catch(() => {});
       this.renderEmpty();
     }
   }
 
-  setActiveSession(sessionId: string | null, label: string | undefined, isOpen: boolean): void {
+  /** 绑定到 Connection：切换同标签的不同窗格不重启监控；关闭单个 PTY 也不停止 */
+  setActiveConnection(connectionId: string | null, label: string | undefined, isOpen: boolean): void {
     if (!this.enabled) return;
-    if (!sessionId || !isOpen) {
-      if (this.monitoredId) {
-        void this.getClient()?.request("stats.stop", { id: this.monitoredId }).catch(() => {});
-        this.monitoredId = null;
-      }
-      this.subtitleEl.textContent = sessionId ? `${label ?? ""} 会话未处于连接状态` : "选择一个已连接会话以查看实时负载。";
+    this.lastLabel = label ?? "";
+    if (!connectionId || !isOpen) {
       this.renderEmpty();
       return;
     }
-    if (this.monitoredId === sessionId) return;
+    if (this.monitoredId === connectionId) return;
     if (this.monitoredId) {
-      void this.getClient()?.request("stats.stop", { id: this.monitoredId }).catch(() => {});
+      void this.getApi()?.statsCall("stats.stop", this.monitoredId).catch(() => {});
     }
-    this.monitoredId = sessionId;
-    this.subtitleEl.textContent = `${label ?? sessionId} · 后台 exec 采样`;
-    const cached = this.lastStats.get(sessionId);
+    this.monitoredId = connectionId;
+    this.subtitleEl.textContent = `${label ?? connectionId} · 后台 exec 采样`;
+    const cached = this.lastStats.get(connectionId);
     if (cached) this.renderStats(cached);
     else this.renderEmpty();
-    const c = this.getClient();
-    if (c?.connected) {
-      c.request("stats.start", { id: sessionId, intervalSecs: this.intervalSec }).catch((err) => {
+    const api = this.getApi();
+    if (api) {
+      api.statsCall("stats.start", connectionId, this.intervalSec).catch((err) => {
         this.subtitleEl.textContent = `状态监控启动失败：${String(err)}`;
       });
-      c.request<ServerStats>("stats.now", { id: sessionId })
-        .then((st) => {
-          this.lastStats.set(st.id, st);
-          if (this.monitoredId === st.id) this.renderStats(st);
+      api.statsCall("stats.now", connectionId)
+        .then((raw) => {
+          const st = raw as ServerStats;
+          this.lastStats.set(connectionId, st);
+          if (this.monitoredId === connectionId) this.renderStats(st);
         })
         .catch(() => {});
     }
+  }
+
+  resetAfterEngineLoss(): void {
+    this.monitoredId = null;
+    this.lastStats.clear();
+    this.renderEmpty();
   }
 
   private renderEmpty(): void {
@@ -148,18 +152,19 @@ export class StatsPanel {
     return card;
   }
 
-  handleEvent(evt: EngineEvent): void {
+  handleEvent(evt: { event: string; data: Record<string, unknown> }): void {
     if (evt.event === "server.stats") {
       const st = evt.data as unknown as ServerStats;
-      this.lastStats.set(st.id, st);
-      if (this.enabled && st.id === this.monitoredId) this.renderStats(st);
-    } else if (evt.event === "session.exit" || evt.event === "session.disconnected") {
-      const id = String(evt.data.id);
-      if (id === this.monitoredId) {
-        this.monitoredId = null;
-        this.subtitleEl.textContent = "会话已断开，状态监控已停止。";
-        this.renderEmpty();
-      }
+      // 服务端 payload 的 id 就是传入监控的 connectionId
+      const key = st.id === this.monitoredId ? st.id : this.findKeyForPayload(st);
+      if (key) this.lastStats.set(key, st);
+      if (this.enabled && this.monitoredId && st.id === this.monitoredId) this.renderStats(st);
+      else if (this.enabled && this.monitoredId && key === this.monitoredId) this.renderStats({ ...st, id: key });
     }
+  }
+
+  private findKeyForPayload(st: ServerStats): string | null {
+    if (this.monitoredId && st.id === this.monitoredId) return this.monitoredId;
+    return null;
   }
 }

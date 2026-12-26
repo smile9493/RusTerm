@@ -1,9 +1,10 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, safeStorage, shell } from "electron";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import path from "node:path";
+import { EngineBridge } from "./engine-bridge";
 import {
   emptyWorkspace,
   sanitizeWorkspace,
@@ -30,6 +31,12 @@ let enginePort: number | null = null;
 let engineToken: string | null = null;
 let quitting = false;
 let latestWorkspace: WorkspaceState = emptyWorkspace();
+
+const engineBridge = new EngineBridge(() => mainWindow, {
+  list: () => readVault(),
+  find: (key: string) => findVaultItem(readVault(), key),
+  decrypt: (b64?: string) => (b64 ? decryptSecret(b64) : null),
+});
 
 function engineCandidates(): string[] {
   const root = path.join(__dirname, "..", "..");
@@ -62,6 +69,8 @@ function startEngine(): void {
   if (external) {
     enginePort = external;
     engineToken = process.env.RUS_TERM_ENGINE_TOKEN ?? null;
+    engineBridge.setEngineToken(engineToken);
+    engineBridge.notifyPortChanged(enginePort, true);
     console.log(`[engine] attaching to external engine on 127.0.0.1:${external}`);
     return;
   }
@@ -86,6 +95,8 @@ function startEngine(): void {
     engine = null;
     enginePort = null;
     engineToken = null;
+    engineBridge.setEngineToken(null);
+    engineBridge.notifyPortChanged(null, false);
     if (!quitting) setTimeout(startEngine, 1000);
   });
 
@@ -98,7 +109,8 @@ function startEngine(): void {
           enginePort = msg.port;
           if (typeof msg.token === "string" && msg.token) engineToken = msg.token;
           console.log(`[engine] listening on 127.0.0.1:${enginePort}`);
-          mainWindow?.webContents.send("engine:port", enginePort);
+          engineBridge.setEngineToken(engineToken);
+          engineBridge.notifyPortChanged(enginePort, true);
         }
       } catch {
         console.warn(`[engine] unexpected stdout: ${line}`);
@@ -113,10 +125,24 @@ function vaultFile(): string {
   return path.join(app.getPath("userData"), "connections.json");
 }
 
+let vaultMigrated = false;
+
 function readVault(): StoredProfile[] {
   try {
     const parsed = JSON.parse(readFileSync(vaultFile(), "utf8")) as unknown;
-    return Array.isArray(parsed) ? (parsed as StoredProfile[]) : [];
+    const list = Array.isArray(parsed) ? (parsed as StoredProfile[]) : [];
+    let dirty = false;
+    for (const item of list) {
+      if (typeof item.id !== "string" || !item.id.trim()) {
+        item.id = randomUUID();
+        dirty = true;
+      }
+    }
+    if (dirty || (!vaultMigrated && list.length > 0)) {
+      vaultMigrated = true;
+      writeVault(list);
+    }
+    return list;
   } catch {
     return [];
   }
@@ -125,6 +151,10 @@ function readVault(): StoredProfile[] {
 function writeVault(list: StoredProfile[]): void {
   mkdirSync(path.dirname(vaultFile()), { recursive: true });
   writeFileSync(vaultFile(), JSON.stringify(list, null, 2), "utf8");
+}
+
+function findVaultItem(list: StoredProfile[], key: string): StoredProfile | undefined {
+  return list.find((item) => item.id === key) ?? list.find((item) => item.name === key);
 }
 
 function encryptSecret(secret: string): string | null {
@@ -141,8 +171,12 @@ function decryptSecret(stored: string): string | null {
 }
 
 function registerVaultIpc(): void {
-  ipcMain.handle("vault:list", (): ConnectionProfile[] =>
-    readVault().map(({ secretEnc: _secret, passphraseEnc: _pass, ...profile }) => profile),
+  ipcMain.handle("vault:list", () =>
+    readVault().map(({ secretEnc, passphraseEnc, ...profile }) => ({
+      ...profile,
+      hasSecret: Boolean(secretEnc),
+      hasPassphrase: Boolean(passphraseEnc),
+    })),
   );
 
   ipcMain.handle(
@@ -152,9 +186,11 @@ function registerVaultIpc(): void {
       if (!profile.name?.trim() || !profile.host?.trim()) {
         return { ok: false, error: "名称和主机不能为空" };
       }
-      const old = readVault().find((item) => item.name === profile.name);
-      const list = readVault().filter((item) => item.name !== profile.name);
-      const stored: StoredProfile = { ...profile };
+      const id = profile.id?.trim() || randomUUID();
+      const current = readVault();
+      const old = current.find((item) => item.id === id);
+      const list = current.filter((item) => item.id !== id);
+      const stored: StoredProfile = { ...profile, id };
       if (old?.passphraseEnc) stored.passphraseEnc = old.passphraseEnc;
       let storedSecret = false;
       if (secret) {
@@ -163,26 +199,25 @@ function registerVaultIpc(): void {
           stored.secretEnc = enc;
           storedSecret = true;
         }
+      } else if (old?.secretEnc) {
+        stored.secretEnc = old.secretEnc;
       }
       list.push(stored);
       writeVault(list);
-      return { ok: true, storedSecret };
+      return { ok: true, id, storedSecret };
     },
   );
 
-  ipcMain.handle("vault:reveal", (_event, name: string): string | null => {
-    const found = readVault().find((item) => item.name === name);
-    return found?.secretEnc ? decryptSecret(found.secretEnc) : null;
-  });
+  // 不再向渲染进程暴露 vault:reveal / vault:reveal-passphrase，明文口令只在主进程使用
 
-  ipcMain.handle("vault:delete", (_event, name: string) => {
-    writeVault(readVault().filter((item) => item.name !== name));
+  ipcMain.handle("vault:delete", (_event, key: string) => {
+    writeVault(readVault().filter((item) => item.id !== key));
     return { ok: true };
   });
 
-  ipcMain.handle("vault:save-passphrase", (_event, name: string, passphrase: string | null) => {
+  ipcMain.handle("vault:save-passphrase", (_event, key: string, passphrase: string | null) => {
     const list = readVault();
-    const item = list.find((p) => p.name === name);
+    const item = findVaultItem(list, key);
     if (!item) return { ok: false };
     delete item.passphraseEnc;
     if (passphrase) {
@@ -193,10 +228,6 @@ function registerVaultIpc(): void {
     return { ok: true };
   });
 
-  ipcMain.handle("vault:reveal-passphrase", (_event, name: string): string | null => {
-    const item = readVault().find((p) => p.name === name);
-    return item?.passphraseEnc ? decryptSecret(item.passphraseEnc) : null;
-  });
 
   const settingsFile = () => path.join(app.getPath("userData"), "settings.json");
   ipcMain.handle("settings:get", (): AppSettings => {
@@ -371,8 +402,18 @@ app.whenReady().then(() => {
   } catch {
     // 首次启动用系统默认
   }
-  ipcMain.handle("engine:get-port", () => enginePort);
-  ipcMain.handle("engine:get-token", () => engineToken);
+  engineBridge.registerIpc({
+    respondHostKey: (id, accept) => {
+      void engineBridge.request("hostkey.respond", { id, accept }).catch(() => undefined);
+    },
+    respondKbd: (id, answers) => {
+      void engineBridge.request("auth.kbdinteractive.respond", { id, responses: answers }).catch(() => undefined);
+    },
+    respondPassphrase: (id, passphrase) => {
+      void engineBridge.request("auth.passphrase.respond", { id, passphrase }).catch(() => undefined);
+    },
+    readVault: () => readVault(),
+  });
   registerVaultIpc();
   registerWorkspaceIpc();
   startEngine();

@@ -13,6 +13,16 @@ export const FRAME_STDIN = 0x01;
 export const FRAME_STDOUT = 0x02;
 export const FRAME_STDERR = 0x03;
 
+/** 构造前端 → 引擎的键盘输入二进制帧：[0x01][channel u32 BE][UTF-8 payload] */
+export function encodeStdinFrame(channel: number, data: string): Uint8Array {
+  const payload = new TextEncoder().encode(data);
+  const frame = new Uint8Array(5 + payload.length);
+  frame[0] = FRAME_STDIN;
+  new DataView(frame.buffer).setUint32(1, channel, false);
+  frame.set(payload, 5);
+  return frame;
+}
+
 let nextId = 1;
 
 /** 引擎 WebSocket 客户端：JSON-RPC 请求 + 事件 + 二进制帧按 channel 分发 */

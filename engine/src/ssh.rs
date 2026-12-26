@@ -269,18 +269,95 @@ pub async fn establish(
     })
 }
 
-/// ProxyCommand：`%h` `%p` `%u` 按参数展开后按空格分词（与 russh-config 一致，避免参数注入）
+/// ProxyCommand 参数切分：支持单引号、双引号与反斜杠转义，保留 `%h/%p/%u/%%` 展开且拒绝换行。
+/// 不经过 shell 解释（避免 `;` / `|` 等命令注入）；每个 token 独立传给 spawn。
+fn split_proxy_command(command: &str) -> Result<Vec<String>, String> {
+    if command.contains(['\n', '\r']) {
+        return Err("ProxyCommand 含换行符，已拒绝".into());
+    }
+    #[derive(PartialEq)]
+    enum Quote {
+        None,
+        Single,
+        Double,
+    }
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut token_started = false;
+    let mut quote = Quote::None;
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Quote::Single => {
+                if c == '\'' {
+                    quote = Quote::None;
+                } else {
+                    cur.push(c);
+                }
+            }
+            Quote::Double => match c {
+                '"' => quote = Quote::None,
+                '\\' => {
+                    let Some(next) = chars.next() else {
+                        return Err("ProxyCommand 末尾存在未转义的反斜杠".into());
+                    };
+                    match next {
+                        '"' | '\\' | '$' | '`' => cur.push(next),
+                        other => {
+                            cur.push('\\');
+                            cur.push(other);
+                        }
+                    }
+                }
+                _ => cur.push(c),
+            },
+            Quote::None => {
+                if c.is_whitespace() {
+                    if token_started {
+                        args.push(std::mem::take(&mut cur));
+                        token_started = false;
+                    }
+                } else {
+                    token_started = true;
+                    match c {
+                        '\'' => quote = Quote::Single,
+                        '"' => quote = Quote::Double,
+                        '\\' => {
+                            let Some(next) = chars.next() else {
+                                return Err("ProxyCommand 末尾存在未转义的反斜杠".into());
+                            };
+                            // 兼容 Windows 路径未加引号时写 `C:\Program Files\...` 的需求：
+                            // 反斜杠仅在转义空白、引号或反斜杠本身时消费自身，否则原样保留。
+                            if next.is_whitespace() || matches!(next, '\'' | '"' | '\\') {
+                                cur.push(next);
+                            } else {
+                                cur.push('\\');
+                                cur.push(next);
+                            }
+                        }
+                        _ => cur.push(c),
+                    }
+                }
+            }
+        }
+    }
+    if quote != Quote::None {
+        return Err("ProxyCommand 引号未闭合".into());
+    }
+    if token_started {
+        args.push(cur);
+    }
+    Ok(args)
+}
+
 async fn proxy_command_stream(
     command: &str,
     username: &str,
     host: &str,
     port: u16,
 ) -> Result<russh_config::Stream, String> {
-    if command.contains(['\n', '\r']) {
-        return Err("ProxyCommand 含换行符，已拒绝".into());
-    }
-    let expanded: Vec<String> = command
-        .split_whitespace()
+    let expanded: Vec<String> = split_proxy_command(command)?
+        .into_iter()
         .map(|arg| {
             arg.replace("%h", host)
                 .replace("%p", &port.to_string())
@@ -296,4 +373,35 @@ async fn proxy_command_stream(
     russh_config::Stream::proxy_command(first, &rest)
         .await
         .map_err(|e| format!("启动 ProxyCommand 失败: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_command_handles_quoted_paths_and_escapes() {
+        let args = split_proxy_command(
+            "\"C:\\Program Files\\OpenSSH\\ssh.exe\" -W %h:%p -o ProxyCommand='nc -X 5 %h %p' user\\ name %%",
+        )
+        .unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "C:\\Program Files\\OpenSSH\\ssh.exe",
+                "-W",
+                "%h:%p",
+                "-o",
+                "ProxyCommand=nc -X 5 %h %p",
+                "user name",
+                "%%",
+            ]
+        );
+        // Windows 风格不加引号但用反斜杠空格的路径
+        let raw = split_proxy_command("C:\\Tools\\Proxy.exe C:\\Program\\ Files\\nc.exe %h").unwrap();
+        assert_eq!(raw, vec!["C:\\Tools\\Proxy.exe", "C:\\Program Files\\nc.exe", "%h"]);
+        assert!(split_proxy_command("nc %h %p\nrm -rf /").is_err());
+        assert!(split_proxy_command("\"unclosed").is_err());
+        assert_eq!(split_proxy_command("   ").unwrap(), Vec::<String>::new());
+    }
 }

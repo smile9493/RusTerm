@@ -67,16 +67,26 @@ printf 'LOAD '; cut -d' ' -f1-3 /proc/loadavg; \
 printf 'PROCS '; ps -e --no-headers 2>/dev/null | wc -l; \
 printf 'UNAME '; uname -sr 2>/dev/null; echo";
 
-pub async fn sample_once(sessions: &Sessions, session_id: &str) -> Result<Value, String> {
-    let conn = {
-        let map = sessions.lock().await;
-        map.get(session_id).map(|h| h.conn.clone())
-    }
-    .ok_or_else(|| format!("unknown session: {session_id}"))?;
-    let res = run_exec(&conn, PROBE_CMD, 10).await?;
+pub async fn sample_once(
+    connections: &crate::session::Connections,
+    sessions: &Sessions,
+    id: &str,
+) -> Result<Value, String> {
+    // id 可以是 connectionId 或 sessionId
+    let direct = connections.lock().await.get(id).cloned();
+    let conn = match direct {
+        Some(c) => c,
+        None => {
+            let map = sessions.lock().await;
+            let cid = map.get(id).map(|h| h.connection_id.clone()).ok_or_else(|| format!("unknown connection/session: {id}"))?;
+            drop(map);
+            connections.lock().await.get(&cid).cloned().ok_or_else(|| format!("unknown connection for session: {id}"))?
+        }
+    };
+    let res = run_exec(&conn.shared, PROBE_CMD, 10).await?;
     let stdout = res["stdout"].as_str().unwrap_or("");
     let sample = parse_sample(stdout);
-    Ok(build_payload(session_id, stdout, &sample, None, None))
+    Ok(build_payload(id, stdout, &sample, None, None))
 }
 
 fn build_payload(
@@ -151,41 +161,44 @@ fn build_payload(
 }
 
 pub async fn start_monitor(
-    session_id: &str,
+    id: &str,
     interval_secs: u64,
-    sessions: Sessions,
+    connections: &crate::session::Connections,
+    sessions: &Sessions,
     monitors: StatMonitors,
     out_tx: mpsc::UnboundedSender<Message>,
 ) -> Result<(), String> {
-    {
-        let map = sessions.lock().await;
-        if !map.contains_key(session_id) {
-            return Err(format!("unknown session: {session_id}"));
+    // 支持传 connectionId 或 sessionId（兼容旧式 stats.start {id: sessionId}）
+    let conn = {
+        let direct = connections.lock().await.get(id).cloned();
+        match direct {
+            Some(c) => Some(c),
+            None => {
+                let cid = sessions.lock().await.get(id).map(|h| h.connection_id.clone());
+                match cid {
+                    Some(cid) => connections.lock().await.get(&cid).cloned(),
+                    None => None,
+                }
+            }
         }
     }
+    .ok_or_else(|| format!("unknown connection/session: {id}"))?;
+    let key = id.to_string();
     let interval = interval_secs.clamp(2, 300);
-    // 若已开启则先停旧的
-    if let Some(old) = monitors.lock().await.remove(session_id) {
+    if let Some(old) = monitors.lock().await.remove(&key) {
         let _ = old.stop_tx.send(true);
     }
     let (tx, mut rx) = watch::channel(false);
-    monitors.lock().await.insert(
-        session_id.to_string(),
-        StatMonitor { stop_tx: tx },
-    );
+    monitors.lock().await.insert(key.clone(), StatMonitor { stop_tx: tx });
 
     let monitors_c = monitors.clone();
-    let sid = session_id.to_string();
+    let sid = id.to_string();
     tokio::spawn(async move {
         let mut prev: Option<Sample> = None;
         let mut last_at = Instant::now();
         loop {
-            let map = sessions.lock().await;
-            let conn = map.get(&sid).map(|h| h.conn.clone());
-            drop(map);
-            let Some(conn) = conn else { break };
             let t0 = Instant::now();
-            if let Ok(res) = run_exec(&conn, PROBE_CMD, 10).await {
+            if let Ok(res) = run_exec(&conn.shared, PROBE_CMD, 10).await {
                 let stdout = res["stdout"].as_str().unwrap_or("").to_string();
                 let sample = parse_sample(&stdout);
                 let dt = last_at.elapsed().as_secs_f64();
@@ -199,18 +212,20 @@ pub async fn start_monitor(
                 _ = rx.changed() => break,
             }
         }
-        monitors_c.lock().await.remove(&sid);
+        monitors_c.lock().await.remove(&key);
+        drop(conn);
     });
 
     Ok(())
 }
 
-pub async fn stop_monitor(monitors: &StatMonitors, session_id: &str) -> Result<(), String> {
-    if let Some(mon) = monitors.lock().await.remove(session_id) {
+pub async fn stop_monitor(monitors: &StatMonitors, id: &str) -> Result<(), String> {
+    let removed = monitors.lock().await.remove(id);
+    if let Some(mon) = removed {
         let _ = mon.stop_tx.send(true);
         Ok(())
     } else {
-        Err(format!("no stats monitor for session: {session_id}"))
+        Err(format!("no stats monitor for id: {id}"))
     }
 }
 

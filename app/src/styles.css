@@ -830,6 +830,12 @@ pre#hk-detail {
   inset: 0;
 }
 
+/* 未分屏时根节点 .pane-leaf 直接挂在 .tab-panes 下，父级非 flex 容器，必须显式铺满 */
+.tab-panes > .pane-leaf {
+  position: absolute;
+  inset: 0;
+}
+
 .pane-split {
   display: flex;
   width: 100%;

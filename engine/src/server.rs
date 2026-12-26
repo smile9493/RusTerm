@@ -14,12 +14,13 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::handler::{HostKeyDecision, HostKeyWaiters, KbdWaiters, PassWaiters};
 use crate::protocol::{self, Request as RpcRequest};
-use crate::session::{self, OpenParams, SessionCmd, SessionHandle, Sessions};
+use crate::session::{self, ConnectionOpenParams, Connections, OpenParams, SessionCmd, SessionHandle, Sessions};
 use crate::sftp::{self, SftpConnectParams, Sftps, TransferParams};
 use crate::stats::{self, StatMonitors};
 use crate::tunnels::{self, TunnelStartParams, Tunnels};
 
 struct ConnectionState {
+    connections: Connections,
     sessions: Sessions,
     sftps: Sftps,
     tunnels: Tunnels,
@@ -93,6 +94,7 @@ pub async fn handle_connection(stream: TcpStream, token: Arc<String>) -> anyhow:
     });
 
     let state = Arc::new(ConnectionState {
+        connections: Arc::new(Mutex::new(HashMap::new())),
         sessions: Arc::new(Mutex::new(HashMap::new())),
         sftps: Arc::new(Mutex::new(HashMap::new())),
         tunnels: Arc::new(Mutex::new(HashMap::new())),
@@ -144,6 +146,8 @@ pub async fn handle_connection(stream: TcpStream, token: Arc<String>) -> anyhow:
     tunnels::close_all(&state.tunnels).await;
     sftp::close_all(&state.sftps).await;
     stats::stop_all(&state.stats_monitors).await;
+    // B1：WS 关闭时回收该连接下所有逻辑 Connection 表项（外部引用释放后底层 SSH 断开）
+    state.connections.lock().await.clear();
     drop(out_tx);
     writer.abort();
     Ok(())
@@ -171,6 +175,48 @@ async fn dispatch(state: &Arc<ConnectionState>, text: &str) {
             }),
         )),
 
+        "connection.open" => {
+            let params: ConnectionOpenParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => {
+                    state.send(protocol::error_response(
+                        req.id,
+                        protocol::INVALID_PARAMS,
+                        &format!("invalid connection.open params: {err}"),
+                    ));
+                    return;
+                }
+            };
+            let st = state.clone();
+            tokio::spawn(async move {
+                match session::open_connection(
+                    params,
+                    st.out_tx.clone(),
+                    st.connections.clone(),
+                    st.sessions.clone(),
+                    st.hostkey_waiters.clone(),
+                    st.kbd_waiters.clone(),
+                    st.pass_waiters.clone(),
+                ).await {
+                    Ok(result) => st.send(protocol::ok_response(req.id, result)),
+                    Err(message) => st.send(protocol::error_response(req.id, protocol::SESSION_ERROR, &message)),
+                }
+            });
+        }
+
+        "connection.close" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P { id: String }
+            match serde_json::from_value::<P>(req.params) {
+                Ok(p) => match session::close_connection(&state.connections, &p.id).await {
+                    Ok(()) => state.send(protocol::ok_response(req.id, json!({}))),
+                    Err(e) => state.send(protocol::error_response(req.id, protocol::SESSION_ERROR, &e)),
+                },
+                Err(err) => state.send(protocol::error_response(req.id, protocol::INVALID_PARAMS, &format!("invalid params: {err}"))),
+            }
+        }
+
         "session.open" => {
             let params: OpenParams = match serde_json::from_value(req.params) {
                 Ok(params) => params,
@@ -188,8 +234,8 @@ async fn dispatch(state: &Arc<ConnectionState>, text: &str) {
                 match session::open(
                     params,
                     st.out_tx.clone(),
+                    st.connections.clone(),
                     st.sessions.clone(),
-                    st.tunnels.clone(),
                     st.hostkey_waiters.clone(),
                     st.kbd_waiters.clone(),
                     st.pass_waiters.clone(),
@@ -429,7 +475,7 @@ async fn dispatch(state: &Arc<ConnectionState>, text: &str) {
                 Ok(p) => {
                     let st = state.clone();
                     tokio::spawn(async move {
-                        match session::exec_for_session(&st.sessions, &p.id, &p.command, p.timeout_secs).await {
+                        match session::exec_for_session(&st.sessions, &st.connections, &p.id, &p.command, p.timeout_secs).await {
                             Ok(result) => st.send(protocol::ok_response(req.id, result)),
                             Err(message) => st.send(protocol::error_response(req.id, protocol::SESSION_ERROR, &message)),
                         }
@@ -452,6 +498,7 @@ async fn dispatch(state: &Arc<ConnectionState>, text: &str) {
                 match sftp::connect(
                     params,
                     st.out_tx.clone(),
+                    &st.connections,
                     &st.sessions,
                     st.sftps.clone(),
                     st.hostkey_waiters.clone(),
@@ -588,6 +635,7 @@ async fn dispatch(state: &Arc<ConnectionState>, text: &str) {
                 match tunnels::start(
                     params,
                     st.out_tx.clone(),
+                    st.connections.clone(),
                     st.sessions.clone(),
                     st.tunnels.clone(),
                     st.hostkey_waiters.clone(),
@@ -634,7 +682,7 @@ async fn dispatch(state: &Arc<ConnectionState>, text: &str) {
             fn default_stats_interval() -> u64 { 5 }
             match serde_json::from_value::<P>(req.params) {
                 Ok(p) => {
-                    match stats::start_monitor(&p.id, p.interval_secs, state.sessions.clone(), state.stats_monitors.clone(), state.out_tx.clone()).await {
+                    match stats::start_monitor(&p.id, p.interval_secs, &state.connections, &state.sessions, state.stats_monitors.clone(), state.out_tx.clone()).await {
                         Ok(()) => state.send(protocol::ok_response(req.id, json!({}))),
                         Err(e) => state.send(protocol::error_response(req.id, protocol::SESSION_ERROR, &e)),
                     }
@@ -650,7 +698,7 @@ async fn dispatch(state: &Arc<ConnectionState>, text: &str) {
                 Ok(p) => {
                     let st = state.clone();
                     tokio::spawn(async move {
-                        match stats::sample_once(&st.sessions, &p.id).await {
+                        match stats::sample_once(&st.connections, &st.sessions, &p.id).await {
                             Ok(result) => st.send(protocol::ok_response(req.id, result)),
                             Err(e) => st.send(protocol::error_response(req.id, protocol::SESSION_ERROR, &e)),
                         }

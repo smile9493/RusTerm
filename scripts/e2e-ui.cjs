@@ -173,6 +173,17 @@ async function main() {
     assert(paneCount === 3, `期望 3 个窗格，实际 ${paneCount}`);
     await page.screenshot({ path: path.join(shotsDir, "02-split-3panes.png") });
 
+    // A2 + D 校验：三个窗格共享同一标签 Connection，且渲染进程拿不到引擎 token / 明文口令接口
+    const debugTabs = await page.evaluate(() => window.rusTermDebug?.tabs() ?? []);
+    assert(debugTabs.length === 1 && debugTabs[0].leaves.length === 3, `应只有 1 个标签 3 个窗格: ${JSON.stringify(debugTabs)}`);
+    assert(debugTabs[0].connectionId, "标签应持有 connectionId");
+    const leaked = await page.evaluate(() => ({
+      hasToken: typeof window.rusTerm?.getEngineToken === "function",
+      hasReveal: typeof window.rusTerm?.revealSecret === "function",
+    }));
+    assert(!leaked.hasToken && !leaked.hasReveal, `渲染进程不应暴露 getEngineToken/revealSecret: ${JSON.stringify(leaked)}`);
+    log(`A2/D 校验通过：分屏共享 Connection=${debugTabs[0].connectionId}，渲染进程无 token/明文口令接口`);
+
     // 3. SFTP 面板
     await page.click('.tool-nav-btn[data-panel="sftp"]');
     await page.waitForFunction(
@@ -336,10 +347,26 @@ async function main() {
     await page.screenshot({ path: path.join(shotsDir, "07-theme-onedark.png") });
 
     const savedList = await page.evaluate(() => window.rusTerm.listConnections());
-    assert(savedList.some((p) => p.name === "e2e-build"), "加密持久化连接列表中应存在 e2e-build");
-    const revealed = await page.evaluate(() => window.rusTerm.revealPassphrase("e2e-build"));
-    assert(!revealed, "无口令私钥口令应为空值");
-    log("连接配置 safeStorage 持久化验证通过");
+    const savedEntry = savedList.find((p) => p.name === "e2e-build");
+    assert(savedEntry && savedEntry.id, "加密持久化连接列表中应存在带 UUID id 的 e2e-build");
+    log(`连接配置 safeStorage 持久化验证通过（id=${savedEntry.id}）`);
+
+    // 7.5 A2/C 校验：关闭其中一个分屏窗格后，SFTP 和隧道仍应正常工作
+    await page.click('.tool-nav-btn[data-panel="sftp"]');
+    await page.waitForSelector('.pane-leaf [title="关闭此终端"]');
+    const closedBefore = await page.locator(".pane-leaf").count();
+    await page.locator(".pane-leaf").nth(2).locator('[title="关闭此终端"]').click();
+    await page.waitForFunction((n) => document.querySelectorAll(".pane-leaf").length === n - 1, closedBefore, { timeout: 10_000 });
+    await page.locator(".sftp-path-input").press("Enter");
+    await page.waitForFunction(() => document.querySelectorAll(".sftp-row").length > 0, null, { timeout: 10_000 });
+    const stillTunnels = await page.evaluate(async () => (await window.rusTerm.tunnelList()).length);
+    assert(stillTunnels >= 2, `关闭单个窗格后隧道应仍然存在，实际 ${stillTunnels}`);
+    log(`A2/C 校验通过：关闭一个窗格（剩 ${closedBefore - 1} 个）后 SFTP 与 ${stillTunnels} 条隧道仍工作`);
+
+    // 再分屏恢复为 3 个窗格以测试 3 窗格自愈
+    await page.click("#btn-split-row");
+    await page.waitForFunction((n) => document.querySelectorAll(".pane-leaf").length === n + 1, closedBefore - 1, { timeout: 30_000 });
+    await page.waitForFunction(() => document.querySelectorAll(".pane-title.state-open").length === 3, null, { timeout: 30_000 });
 
     // 8. 杀掉引擎进程，窗口应保留并按原分屏重新登录
     const panesBeforeHeal = await page.locator(".pane-leaf").count();
@@ -358,14 +385,38 @@ async function main() {
       null,
       { timeout: 25_000 },
     );
-    await page.waitForFunction(
-      () => document.querySelectorAll(".pane-leaf").length >= 1 && document.querySelector(".tab.open") !== null,
-      null,
-      { timeout: 30_000 },
-    );
     const panesAfterHeal = await page.locator(".pane-leaf").count();
     log(`引擎重启后窗格数: ${panesAfterHeal}`);
     assert(panesAfterHeal === panesBeforeHeal, `引擎重启后窗格数应保持 ${panesBeforeHeal}，实际 ${panesAfterHeal}`);
+    // 逐个窗格确认已回到 open 且 shell 可交互（回显唯一标记）
+    await page.waitForFunction(
+      (expected) => document.querySelectorAll(".pane-title.state-open").length === expected,
+      panesBeforeHeal,
+      { timeout: 30_000 },
+    );
+    const panesLocator = page.locator(".pane-leaf");
+    for (let i = 0; i < panesBeforeHeal; i++) {
+      const pane = panesLocator.nth(i);
+      const titleState = await pane.locator(".pane-title").getAttribute("class");
+      assert(titleState && titleState.includes("state-open"), `窗格 ${i} 未回到 open: ${titleState}`);
+      await pane.locator(".xterm-screen").click();
+      const marker = `RTERM_HEAL_${i}_${Date.now().toString(36)}`;
+      await page.keyboard.type(`echo ${marker}`, { delay: 10 });
+      await page.keyboard.press("Enter");
+      await page.waitForFunction(
+        ({ idx, m }) => {
+          const el = document.querySelectorAll(".pane-leaf")[idx];
+          const rows = el ? el.querySelector(".xterm-rows") : null;
+          const raw = rows ? rows.textContent || "" : "";
+          // 窄窗格下标记会折行，去掉所有空白再比对；输入回显 + echo 输出 => 至少 2 次
+          const text = raw.replace(/\s+/g, "");
+          return text.split(m).length - 1 >= 2;
+        },
+        { idx: i, m: marker },
+        { timeout: 15_000 },
+      );
+      log(`窗格 ${i} 重连并可交互: OK`);
+    }
     await page.screenshot({ path: path.join(shotsDir, "08-engine-heal.png") });
 
     // 9. 同一 userData 退出再开，标签与分屏应恢复
@@ -420,7 +471,89 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error("[e2e-ui] FAILED:", err);
-  process.exit(1);
-});
+async function runPackagedSmoke() {
+  if (process.env.RUS_TERM_E2E_SKIP_PACKAGED === "1") {
+    log("skip packaged smoke (RUS_TERM_E2E_SKIP_PACKAGED=1)");
+    return { skipped: true, reason: "skip flag" };
+  }
+  const release = path.join(appDir, "release");
+  if (!fs.existsSync(release)) {
+    log("skip packaged smoke: app/release not found（先运行 scripts/pack-win.ps1 打包）");
+    return { skipped: true, reason: "no app/release" };
+  }
+  let binary = process.env.RUS_TERM_E2E_PACKAGED || null;
+  if (!binary) {
+    // 优先 win-unpacked/RusTerm.exe：与 NSIS 安装目录结构一致，且可由 Playwright 直接驱动；
+    // portable 是自解压 wrapper，解包子进程与启动器 PID 不同，需用显式环境变量指定。
+    const unpacked = path.join(release, "win-unpacked");
+    if (fs.existsSync(unpacked)) {
+      const exe = fs.readdirSync(unpacked).find((n) => n.toLowerCase() === "rusterm.exe")
+        || fs.readdirSync(unpacked).find((n) => n.toLowerCase().endsWith(".exe"));
+      if (exe) binary = path.join(unpacked, exe);
+    }
+    if (!binary) {
+      const portable = fs.readdirSync(release).find((n) => /portable/i.test(n) && n.endsWith(".exe"));
+      if (portable) binary = path.join(release, portable);
+    }
+  }
+  if (!binary || !fs.existsSync(binary)) {
+    log("skip packaged smoke: no portable/unpacked binary found");
+    return { skipped: true, reason: "no packaged binary" };
+  }
+
+  const userData = fs.mkdtempSync(path.join(os.tmpdir(), "rterm-pkg-e2e-"));
+  log(`packaged smoke launching ${binary}`);
+  const app = await electron.launch({
+    executablePath: binary,
+    args: [`--user-data-dir=${userData}`],
+    timeout: 60_000,
+  });
+  try {
+    const page = await app.firstWindow();
+    await page.waitForFunction(
+      () => /引擎就绪\s+127\.0\.0\.1:\d+/.test(document.getElementById("status-engine")?.textContent || ""),
+      null,
+      { timeout: 30_000 },
+    );
+    const status = await page.locator("#status-engine").innerText();
+    const electronPid = app.process().pid;
+    const deadline = Date.now() + 10_000;
+    let engines = [];
+    while (Date.now() < deadline) {
+      engines = findEnginePids(electronPid);
+      if (engines.length > 0) break;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    assert(engines.length > 0, "打包应用未拉起引擎进程");
+    // 直接取打包 exe 同级 resources 目录，避免选中系统中其它残留的引擎进程
+    const expectedDir = path.resolve(path.dirname(binary), "resources").replace(/\\/g, "/").toLowerCase();
+    const pidList = engines.join(",");
+    const pathsJson = execFileSync(
+      "powershell",
+      ["-NoProfile", "-Command", `(Get-CimInstance Win32_Process -Filter "ProcessId=${engines[0]}" | Select-Object ProcessId,ExecutablePath) | ConvertTo-Json`],
+      { encoding: "utf8" },
+    );
+    void pidList;
+    const infos = JSON.parse(pathsJson || "[]");
+    const list = Array.isArray(infos) ? infos : [infos];
+    const hit = list.find((it) => String(it?.ExecutablePath || "").replace(/\\/g, "/").toLowerCase().startsWith(`${expectedDir}/rus-term-engine`));
+    assert(hit, `引擎不是从 ${expectedDir}/resources 拉起: ${JSON.stringify(list)}`);
+    log(`packaged smoke ok: ${status}; engine=${hit.ExecutablePath}`);
+    return { skipped: false, status, engine: hit.ExecutablePath };
+  } finally {
+    await app.close().catch(() => {});
+    fs.rmSync(userData, { recursive: true, force: true });
+  }
+}
+
+const runDev = process.env.RUS_TERM_E2E_SKIP_DEV === "1" ? Promise.resolve() : main();
+runDev
+  .then(async () => {
+    if (process.env.RUS_TERM_E2E_SKIP_PACKAGED !== "1") {
+      await runPackagedSmoke();
+    }
+  })
+  .catch((err) => {
+    console.error("[e2e-ui] FAILED:", err);
+    process.exit(1);
+  });

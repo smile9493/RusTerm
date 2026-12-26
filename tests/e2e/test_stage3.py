@@ -353,6 +353,49 @@ def main():
             r = rpc(c, "tunnel.list", {}, on_event=hk)
             assert r["result"]["tunnels"] == [] or all(t["state"] != "active" for t in r["result"]["tunnels"] if t["id"].startswith("tun-")), r
 
+            # 8) A2：Connection 解耦 —— 同一 connectionId 开两个 PTY + SFTP + 隧道，关 PTY 不影响兄弟通道
+            r = rpc(c, "connection.open", {
+                "host": HOST, "port": 22, "username": user, "auth": auth, "keepaliveSecs": 30,
+            }, on_event=hk)
+            assert "result" in r and r["result"]["connectionId"], r
+            cid = r["result"]["connectionId"]
+            r = rpc(c, "session.open", {"id": "a2-p1", "connectionId": cid, "cols": 80, "rows": 24}, on_event=hk)
+            assert r["result"]["connectionId"] == cid, r
+            ch1 = r["result"]["channel"]
+            r2 = rpc(c, "session.open", {"id": "a2-p2", "connectionId": cid}, on_event=hk)
+            assert r2["result"]["connectionId"] == cid, r
+            ch2 = r2["result"]["channel"]
+            rpc(c, "sftp.connect", {"id": "a2-fs", "connectionId": cid}, on_event=hk)
+            rpc(c, "tunnel.start", {
+                "id": "a2-tun", "kind": "local", "connectionId": cid,
+                "listenHost": "127.0.0.1", "listenPort": 0,
+                "targetHost": "127.0.0.1", "targetPort": echo_port,
+            }, on_event=hk)
+            lp2 = [t for t in rpc(c, "tunnel.list", {}, on_event=hk)["result"]["tunnels"] if t["id"] == "a2-tun"][0]["listenPort"]
+            # 关掉第一个 PTY
+            rpc(c, "session.close", {"id": "a2-p1"}, on_event=hk)
+            assert c.pump_until(lambda cl: any(e["event"] == "session.exit" and e["data"]["id"] == "a2-p1" for e in cl.events), 10, hk)
+            # 第二个 PTY 仍存活
+            c.bins.pop(ch2, None)
+            a2mark = b"A2_P2_ALIVE_OK"
+            c.send_stdin_binary(ch2, b"echo " + a2mark + b"\n")
+            assert c.pump_until(lambda cl: a2mark in cl.bins.get(ch2, b""), 10, hk), "关闭兄弟 PTY 后第二个 PTY 失效"
+            # SFTP 与隧道仍可用
+            assert "result" in rpc(c, "sftp.list", {"id": "a2-fs", "path": "/tmp"}, on_event=hk)
+            _, got = tcp_exchange("127.0.0.1", lp2, b"a2-tunnel-after-pty-close")
+            assert got == b"a2-tunnel-after-pty-close"
+            # 再把第二个 PTY 也关掉：只要 SFTP/隧道仍持有 Connection，连接本身不中断
+            rpc(c, "session.close", {"id": "a2-p2"}, on_event=hk)
+            assert c.pump_until(lambda cl: any(e["event"] == "session.exit" and e["data"]["id"] == "a2-p2" for e in cl.events), 10, hk)
+            assert "result" in rpc(c, "sftp.list", {"id": "a2-fs", "path": "/tmp"}, on_event=hk)
+            _, got = tcp_exchange("127.0.0.1", lp2, b"a2-tunnel-after-all-ptys-closed")
+            assert got == b"a2-tunnel-after-all-ptys-closed"
+            print("OK A2 Connection 解耦：关闭单个乃至全部 PTY 后，同连接 SFTP 与隧道继续工作")
+            rpc(c, "sftp.disconnect", {"id": "a2-fs"}, on_event=hk)
+            rpc(c, "tunnel.stop", {"id": "a2-tun"}, on_event=hk)
+            assert c.pump_until(lambda cl: any(e["event"] == "tunnel.state" and e["data"]["id"] == "a2-tun" and e["data"]["state"] == "closed" for e in cl.events), 5, hk)
+            rpc(c, "connection.close", {"id": cid}, on_event=hk)
+
             c.send_req(999, "session.close", {"id": "s3"})
             c.response(999, on_event=hk)
             c.close()

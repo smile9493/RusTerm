@@ -1,6 +1,21 @@
 export type AuthKind = "password" | "key" | "agent" | "keyboard-interactive" | "auto";
 
+export type TunnelKind = "local" | "remote" | "dynamic" | "uds-local" | "uds-remote";
+
+/** 保存在 Profile 中自动启动的隧道模板（不含口令） */
+export type TunnelSpec = {
+  kind: TunnelKind;
+  listenHost?: string;
+  listenPort?: number;
+  targetHost?: string;
+  targetPort?: number;
+  remoteSocket?: string;
+  localSocket?: string;
+};
+
 export type ConnectionProfile = {
+  /** 稳定唯一键（UUID），重名不覆盖、改名不丢口令 */
+  id?: string;
   name: string;
   host: string;
   port?: number;
@@ -8,6 +23,14 @@ export type ConnectionProfile = {
   authKind: AuthKind;
   privateKeyPath?: string;
   proxyJump?: string;
+  /** 连接建立时自动启动的隧道 */
+  tunnels?: TunnelSpec[];
+};
+
+/** vault:list 返回项：只暴露是否存在凭据，绝不回传明文 */
+export type StoredProfileSummary = ConnectionProfile & {
+  hasSecret?: boolean;
+  hasPassphrase?: boolean;
 };
 
 export type ThemeMode = "system" | "light" | "dark";
@@ -41,12 +64,11 @@ export type SftpEntry = {
   permissions?: number | null;
 };
 
-export type TunnelKind = "local" | "remote" | "dynamic" | "uds-local" | "uds-remote";
-
 export type TunnelInfo = {
   id: string;
   kind: TunnelKind;
   sessionId?: string | null;
+  connectionId?: string | null;
   listenHost: string;
   listenPort: number;
   targetHost: string;
@@ -107,6 +129,7 @@ export function sanitizeProfile(raw: unknown): ConnectionProfile | null {
   if (!name || !host) return null;
   const authKind = AUTH_KINDS.has(item.authKind as AuthKind) ? (item.authKind as AuthKind) : "password";
   const profile: ConnectionProfile = { name, host, authKind };
+  if (typeof item.id === "string" && item.id.trim()) profile.id = item.id.trim();
   if (typeof item.port === "number" && Number.isInteger(item.port) && item.port > 0 && item.port < 65536) {
     profile.port = item.port;
   }
@@ -115,6 +138,24 @@ export function sanitizeProfile(raw: unknown): ConnectionProfile | null {
     profile.privateKeyPath = item.privateKeyPath.trim();
   }
   if (typeof item.proxyJump === "string" && item.proxyJump.trim()) profile.proxyJump = item.proxyJump.trim();
+  if (Array.isArray(item.tunnels)) {
+    const specs: TunnelSpec[] = [];
+    for (const raw of item.tunnels) {
+      if (!raw || typeof raw !== "object") continue;
+      const t = raw as Record<string, unknown>;
+      if (t.kind !== "local" && t.kind !== "remote" && t.kind !== "dynamic" && t.kind !== "uds-local" && t.kind !== "uds-remote") continue;
+      specs.push({
+        kind: t.kind,
+        ...(typeof t.listenHost === "string" ? { listenHost: t.listenHost } : {}),
+        ...(typeof t.listenPort === "number" ? { listenPort: t.listenPort } : {}),
+        ...(typeof t.targetHost === "string" ? { targetHost: t.targetHost } : {}),
+        ...(typeof t.targetPort === "number" ? { targetPort: t.targetPort } : {}),
+        ...(typeof t.remoteSocket === "string" ? { remoteSocket: t.remoteSocket } : {}),
+        ...(typeof t.localSocket === "string" ? { localSocket: t.localSocket } : {}),
+      });
+    }
+    if (specs.length) profile.tunnels = specs;
+  }
   return profile;
 }
 
@@ -179,20 +220,80 @@ export function sanitizeWorkspace(raw: unknown): WorkspaceState {
   return { version: WORKSPACE_VERSION, activeTabIndex, tabs };
 }
 
+export type EngineStateInfo = { running: boolean; port: number | null };
+export type EngineEventPayload = { event: string; data: Record<string, unknown> };
+
+export type OpenConnectionInput = {
+  /** 已保存连接的 UUID：主进程从 vault 解密口令 */
+  profileId?: string;
+  /** 或表单内联连接参数（临时口令仅传这一次给主进程） */
+  profile?: ConnectionProfile;
+  secret?: string;
+  passphrase?: string;
+  /** 标签级键：主进程仅在内存中缓存凭据供引擎重启自愈重登 */
+  healKey?: string;
+};
+
+export type OpenConnectionResult = { connectionId: string; target: string };
+
+export type HostKeyPrompt = {
+  id: string;
+  sessionId?: string;
+  host: string;
+  port: number;
+  fingerprint: string;
+  algorithm: string;
+  known: boolean;
+  changed: boolean;
+};
+
+export type KbdPrompt = {
+  id: string;
+  name?: string;
+  instruction?: string;
+  prompts: { prompt: string; echo: boolean }[];
+};
+
+export type PassphrasePrompt = { id: string; keyPath?: string; attempt?: number };
+
 export type BridgeApi = {
-  getEnginePort: () => Promise<number | null>;
-  getEngineToken: () => Promise<string | null>;
-  onEnginePort: (cb: (port: number) => void) => void;
-  listConnections: () => Promise<ConnectionProfile[]>;
+  getEngineState: () => Promise<EngineStateInfo>;
+  onEngineState: (cb: (state: EngineStateInfo) => void) => void;
+  onEngineEvent: (cb: (evt: EngineEventPayload) => void) => void;
+  onHostKeyVerify: (cb: (req: HostKeyPrompt) => void) => void;
+  respondHostKey: (id: string, accept: boolean) => Promise<void>;
+  onAuthKbd: (cb: (req: KbdPrompt) => void) => void;
+  respondKbd: (id: string, answers: string[]) => Promise<void>;
+  onAuthPassphrase: (cb: (req: PassphrasePrompt) => void) => void;
+  respondPassphrase: (id: string, passphrase: string | null) => Promise<void>;
+
+  openConnection: (input: OpenConnectionInput) => Promise<OpenConnectionResult>;
+  reopenHealedConnection: (healKey: string, profileId?: string) => Promise<OpenConnectionResult>;
+  closeConnection: (connectionId: string) => Promise<void>;
+  openPty: (args: { connectionId: string; id: string; cols: number; rows: number }) => Promise<{ id: string; channel: number }>;
+  ptyResize: (id: string, cols: number, rows: number) => Promise<void>;
+  ptyClose: (id: string) => Promise<void>;
+  onPtyOutput: (id: string, cb: (data: Uint8Array) => void) => () => void;
+  ptyWrite: (id: string, data: string) => void;
+
+  sftpConnect: (id: string, connectionId: string) => Promise<{ id: string; cwd: string }>;
+  sftpDisconnect: (id: string) => Promise<void>;
+  sftpCall: (method: string, params: Record<string, unknown>) => Promise<unknown>;
+
+  tunnelStart: (params: Record<string, unknown>) => Promise<TunnelInfo>;
+  tunnelStop: (id: string) => Promise<void>;
+  tunnelList: () => Promise<TunnelInfo[]>;
+
+  statsCall: (method: "stats.start" | "stats.stop" | "stats.now", id: string, intervalSecs?: number) => Promise<unknown>;
+  sessionExec: (id: string, command: string) => Promise<unknown>;
+
+  listConnections: () => Promise<StoredProfileSummary[]>;
   saveConnection: (
     profile: ConnectionProfile,
     secret: string | null,
-  ) => Promise<{ ok: boolean; error?: string; storedSecret?: boolean }>;
-  revealSecret: (name: string) => Promise<string | null>;
-  deleteConnection: (name: string) => Promise<{ ok: boolean }>;
-  /** 加密保存/读取私钥口令（可选独立保存，复用 safeStorage） */
-  savePassphrase: (name: string, passphrase: string | null) => Promise<{ ok: boolean }>;
-  revealPassphrase: (name: string) => Promise<string | null>;
+  ) => Promise<{ ok: boolean; id?: string; error?: string; storedSecret?: boolean }>;
+  deleteConnection: (key: string) => Promise<{ ok: boolean }>;
+  savePassphrase: (key: string, passphrase: string | null) => Promise<{ ok: boolean }>;
   getSettings: () => Promise<AppSettings>;
   saveSettings: (settings: AppSettings) => Promise<AppSettings>;
   listSnippets: () => Promise<Snippet[]>;
@@ -205,4 +306,6 @@ export type BridgeApi = {
   onNativeThemeChanged: (cb: (dark: boolean) => void) => void;
   getWorkspace: () => Promise<WorkspaceState>;
   saveWorkspace: (state: WorkspaceState) => Promise<{ ok: boolean }>;
+  /** 供旧脚本/兼容检查保留（不返回敏感数据） */
+  getEnginePort?: () => Promise<number | null>;
 };
