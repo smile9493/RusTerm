@@ -517,3 +517,51 @@ RusTerm 目前的真实定位是：**内核协议栈扎实、重型功能齐全�
 - **测试补强**：`test_tmux_smoke.py` 修正 `ch1` 误取 exec 响应的问题并断言 PTY 收到 `\x1b[?1049h` 界面字节；`scripts/e2e-ui.cjs` 新增孤儿弹窗关闭销毁、非法会话名拦截、关主窗格后自愈保持 `rusterm-2` 不漂移、`mouse on` 失败不误报等断言。
 
 - **远端 GitHub Actions CI（run [51910629514](https://github.com/smile9493/RusTerm/actions/runs/51910629514)，commit `c9b49d1`）**：Linux 与 Windows 两条 job 全部 `success`（Windows 首轮曾因子窗格窄导致 `TMUX_MOCK_CREATED:rusterm-2` 折行触发断言超时，改为去空白归一化比较后通过）。
+- **评审修复后远端 CI 与测试（2026-12-26）**：评审后最终提交 `6b23fcc` 对应 GitHub Actions run [51970878999](https://github.com/smile9493/RusTerm/actions/runs/51970878999) Windows 与 Linux job 均 `success`。Windows 自包含 E2E 覆盖弹窗计算样式断言、`mouse on` 失败 `code != 0` 不误报、孤儿弹窗随 PTY 退出销毁、非法会话名表单拦截、主窗格关闭后自愈保持 `rusterm-2` 不漂移；Linux 真实 tmux 冒烟修正 `ch1` 读取并断言 PTY 收到 `\x1b[?1049h`。
+
+---
+
+## 11. Phase 8 发布硬化记录（GitHub Release `v0.5.0`，2026-12-27）
+
+Phase 8 目标：不改桌面版本号（仍为 `0.5.0`）、不改 `PROTOCOL_VERSION`（仍为 `1`）的前提下，把已合入的 Phase 7 收口为正式可下载的 GitHub Release `v0.5.0`，并实测 `v0.4.0` 客户端检查更新链路。
+
+### 11.1 发布基线、CI 与产物核对
+
+- **文档与清单对齐**：提交 `71b018d`（`docs: align 0.5.0 release notes and add release checklist`）补齐 README `0.5.0` 发布说明、PLAN 第 1–4 节表头与状态、AGENTS 状态行，并新增发布检查清单 `docs/RELEASE.md`。
+- **Tag 指向 commit 的 CI 全绿**：commit `71b018ddff8f9171c7196b801bf0ca6b1eca552d` 对应 GitHub Actions run [51974832029](https://github.com/smile9493/RusTerm/actions/runs/51974832029) Linux 与 Windows job 均 `success`（产出 `rus-term-linux-x64` 217,896,156 B / `rus-term-windows-x64` 202,633,725 B artifact zip）。
+- **CI artifact 下载受阻与同源回退打包实录**：本机直连与 LAN 构建机直连下载 GitHub/Azure Blob artifact 均被出口网络限速在 1–2.6 KB/s（16 并发仍约 1.27 KB/s），420 MB zip 无法落盘（上传 `uploads.github.com` 实测约 200 KB/s 正常）。按发布计划第 2 节回退路径，从精确 commit `71b018d` 用 `git archive` 解出源码树：在 LAN 构建机交叉编译 `rus-term-engine.exe` 并经 `pack-linux.sh`（`electronDist` 指向本地缓存 Electron 38.8.6 zip）产出 Linux 两包；在本机用该交叉编译引擎经 `scripts/pack-win.ps1` 产出 Windows 两包。发布包源码树与 tag 完全一致。
+- **Annotated tag 与 Release**：
+  - Tag：`v0.5.0`（tag object `8e0510e1`，解引用 commit `71b018ddff8f9171c7196b801bf0ca6b1eca552d`）。
+  - Release：<https://github.com/smile9493/RusTerm/releases/tag/v0.5.0>（`draft=false`、`prerelease=false`、Latest，Release ID `498650307`）。
+
+| 附件名 | 精确大小（bytes） | SHA256 | 上传状态 |
+|---|---|---|---|
+| `RusTerm-Setup-0.5.0.exe` | 105,552,017 | `84def404cdb3f20b7beaef631c8d343b5b9b76d71c6e1f3145b500dada79c7b4` | `uploaded` |
+| `RusTerm-0.5.0-portable.exe` | 97,064,378 | `c993970f3df97d4ee95f1bb6983d443907537eb72894919700ca65532e1e5b3d` | `uploaded` |
+| `RusTerm-0.5.0-x86_64.AppImage` | 121,997,624 | `5fc13a129ba705fcd2374a0b9ae51da07fe989b8ad1799154b99b3f2ea736f9e` | `uploaded` |
+| `rus-term-app_0.5.0_amd64.deb` | 95,363,756 | `012e06ce14b886c68b6db62857f4f44b99864952f2914cd2ff1214321aa56c23` | `uploaded` |
+
+### 11.2 发布前打包冒烟
+
+- **Windows `resources` 引擎冒烟**（对实际发布的同一套源码树与交叉编译引擎，在重打目录前执行）：
+  - 命令：`RUS_TERM_E2E_SKIP_DEV=1 node scripts/e2e-ui.cjs`
+  - 输出：`[e2e-ui] packaged smoke ok: 引擎就绪 127.0.0.1:53564; engine=C:\githubprogram\RusTerm\app\release\win-unpacked\resources\rus-term-engine.exe`（确认非根目录/外部引擎，而是从同目录 `resources/` 拉起）。
+- **Linux 引擎冒烟**（构建机）：`linux-unpacked/resources/rus-term-engine` 可执行，启动输出 `{"event":"listening","port":43771,...}` 且 stdin EOF 后正常退出。
+
+### 11.3 检查更新链路实测输出
+
+1. **匿名 `releases/latest` API**（无 token，`User-Agent: RusTerm/0.4.0`）：HTTP `200`，`tag_name = v0.5.0`，`draft = false`，`prerelease = false`，返回全部 4 个 `browser_download_url`。
+2. **已发布的 `0.5.0` 客户端（`RusTerm-0.5.0-portable.exe` 解包运行）**：
+   - `checkUpdates()` 返回 `{"ok":true,"current":"0.5.0","latest":"v0.5.0","hasUpdate":false,...}`；
+   - 启动不弹更新提示；设置页点击「检查更新」显示：`当前已是最新版本 (0.5.0)`。
+3. **现有 `0.4.0` 客户端（本机原 `RusTerm-0.4.0-portable.exe` 解包运行，`current: "0.4.0"`）**：
+   - 启动自动检查弹出应用内弹窗：`发现新版本 | 发现 RusTerm v0.5.0（当前 0.4.0）。是否前往 GitHub Release 查看？`；
+   - `checkUpdates()` 返回 `ok:true, current:"0.4.0", latest:"v0.5.0", hasUpdate:true`；
+   - 鼠标点击「查看 Release」成功触发 `shell.openExternal("https://github.com/smile9493/RusTerm/releases/tag/v0.5.0")`。
+   - **发现并记录的 `0.4.0` 已知布局局限**：`0.4.0` 构建时缺少 `.dialog-overlay` / `.modal` CSS（在 Phase 7 评审修复才补齐），弹窗在 `0.4.0` 中呈非定位静态布局（按钮出现在窗口底部 `x:0,y:690`）。未打开设置面板时按钮仍在视口内可点击跳转；若先打开原生 `<dialog id="settings-dialog">` 手动检查更新，弹窗会被 modal `<dialog>` 遮挡无法点击。
+4. **后续补丁提交（不移动已发布 `v0.5.0` tag）**：提交 `258168b`（`fix(app): keep choice dialogs clickable above native settings dialog`）修复了从原生设置 `<dialog>` 内触发 `choiceDialog`/`confirmDialog`/`inputDialog` 被 modal top layer 拦截点击的问题（将浮层挂载到当前打开的 `dialog[open]` 内作为子节点），并在 `scripts/e2e-ui.cjs` 收紧检查更新断言（`ok=true` 时校验 `latest >= v0.5.0` semver 与 `hasUpdate` 布尔类型，网络失败打印明确 WARN 且不冒充成功）及设置弹窗内更新交互断言。
+
+### 11.4 明确保留的边界
+
+- 安装包仍未做代码签名（Windows SmartScreen 需手动允许）；更新仅提示并跳转 Release 页，需用户手动下载安装，不做 `electron-updater` 静默替换。
+- 会话生命周期仍为 **B1**（引擎随 Electron 退出），跨重启/自愈恢复远端现场依靠远端 tmux 接回（`tmuxMode: auto/create`），不做 B2 守护进程会话续接，也不做 `tmux -CC`。
