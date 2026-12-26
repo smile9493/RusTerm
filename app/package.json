@@ -1,10 +1,14 @@
 {
   "name": "rus-term-app",
-  "version": "0.2.1",
+  "version": "0.4.0",
   "private": true,
   "productName": "RusTerm",
   "description": "RusTerm desktop shell (Electron + TypeScript + xterm.js)",
-  "author": "RusTerm",
+  "author": {
+    "name": "RusTerm",
+    "email": "rus-term@users.noreply.github.com"
+  },
+  "homepage": "https://github.com/smile9493/RusTerm",
   "main": "dist/main.js",
   "scripts": {
     "build": "npm run build:main && npm run build:renderer && npm run build:minimal",
@@ -14,7 +18,8 @@
     "start": "electron .",
     "dev": "npm run build && electron .",
     "start:minimal": "npm run build && electron . --minimal",
-    "pack:win": "electron-builder --win nsis portable"
+    "pack:win": "electron-builder --win nsis portable --config electron-builder.config.cjs",
+    "pack:linux": "electron-builder --linux AppImage deb --config electron-builder.config.cjs"
   },
   "build": {
     "appId": "com.rusterm.app",
@@ -63,11 +68,43 @@
     },
     "portable": {
       "artifactName": "${productName}-${version}-portable.${ext}"
+    },
+    "linux": {
+      "icon": "build/icon.png",
+      "maintainer": "RusTerm <rus-term@users.noreply.github.com>",
+      "target": [
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "deb",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "category": "Network",
+      "description": "RusTerm SSH Client"
+    },
+    "appImage": {
+      "artifactName": "${productName}-${version}-${arch}.${ext}"
+    },
+    "deb": {
+      "artifactName": "${name}_${version}_${arch}.${ext}"
+    },
+    "mac": {
+      "icon": "build/icon.ico",
+      "category": "public.app-category.developer-tools",
+      "target": []
     }
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.10.0",
     "@xterm/addon-search": "^0.15.0",
+    "@xterm/addon-webgl": "^0.18.0",
     "@xterm/xterm": "^5.5.0"
   },
   "devDependencies": {

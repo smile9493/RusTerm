@@ -1,5 +1,5 @@
 import type { BridgeApi, ConnectionProfile, SftpEntry } from "./shared";
-import { confirmDialog, inputDialog } from "./ui-dialog";
+import { choiceDialog, confirmDialog, inputDialog } from "./ui-dialog";
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, text?: string): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
@@ -20,8 +20,20 @@ function fmtTime(mtime?: number | null): string {
   return new Date(mtime * 1000).toLocaleString("zh-CN", { hour12: false, month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
 }
 
+function joinRemote(dir: string, name: string): string {
+  if (dir === "/") return `/${name}`;
+  return `${dir.replace(/\/+$/, "")}/${name}`;
+}
+
+function parentRemote(p: string): string {
+  const clean = p.replace(/\/+$/, "");
+  const idx = clean.lastIndexOf("/");
+  return idx <= 0 ? "/" : clean.slice(0, idx);
+}
+
 type TransferRow = {
   id: string;
+  connId: string | null;
   label: string;
   direction: "upload" | "download";
   transferred: number;
@@ -33,6 +45,18 @@ type TransferRow = {
   barEl: HTMLDivElement;
   statusEl: HTMLSpanElement;
   cancelBtn: HTMLButtonElement;
+  resolveDone?: () => void;
+  rejectDone?: (err: Error) => void;
+};
+
+type SftpViewState = {
+  sftpId: string;
+  cwd: string;
+  label: string;
+  profileName: string;
+  rows: SftpEntry[];
+  selectedPath: string | null;
+  transfers: Map<string, TransferRow>;
 };
 
 export class SftpPanel {
@@ -43,12 +67,15 @@ export class SftpPanel {
   private statusEl: HTMLDivElement;
   private listEl: HTMLDivElement;
   private transfersEl: HTMLDivElement;
-  /** 按 connectionId 隔离的 SFTP 会话缓存（切标签不断开其它连接的 SFTP） */
-  private byConnection = new Map<string, { sftpId: string; cwd: string; label: string; profileName: string }>();
+  private clearTransfersBtn: HTMLButtonElement;
+  private transfersTitle: HTMLSpanElement;
+  /** 按 connectionId 隔离的 SFTP 完整视图状态（切标签不断开、不丢 cwd/选中/传输历史） */
+  private byConnection = new Map<string, SftpViewState>();
   private activeConnectionId: string | null = null;
   private sftpId: string | null = null;
   private cwd = ".";
   private rows: SftpEntry[] = [];
+  private selectedPath: string | null = null;
   private transfers = new Map<string, TransferRow>();
   private activeProfile: { connectionId: string; profile: ConnectionProfile } | null = null;
 
@@ -90,26 +117,84 @@ export class SftpPanel {
 
     const btnUp = el("button", "small-btn", "上级");
     btnUp.type = "button";
-    btnUp.onclick = () => {
-      const p = this.cwd.replace(/\/+$/, "");
-      const idx = p.lastIndexOf("/");
-      void this.loadPath(idx <= 0 ? "/" : p.slice(0, idx));
-    };
+    btnUp.onclick = () => void this.loadPath(parentRemote(this.cwd));
     const btnRefresh = el("button", "small-btn", "刷新");
     btnRefresh.type = "button";
     btnRefresh.onclick = () => void this.loadPath(this.cwd);
     const btnMkdir = el("button", "small-btn", "新建目录");
     btnMkdir.type = "button";
     btnMkdir.onclick = () => void this.mkdirPrompt();
-    const btnUpload = el("button", "small-btn accent-outline", "上传文件…");
+    const btnUpload = el("button", "small-btn accent-outline", "上传…");
     btnUpload.type = "button";
+    btnUpload.title = "上传文件或文件夹；也可直接把文件/文件夹拖入下方列表";
     btnUpload.onclick = () => void this.uploadDialog();
 
     this.toolbar.append(this.pathInput, btnUp, btnRefresh, btnMkdir, btnUpload);
-    this.statusEl = el("div", "panel-hint", "双击目录进入，双击文件下载到本机。");
+    this.statusEl = el("div", "panel-hint", "双击目录进入；拖入本地文件/文件夹直接上传。");
     this.listEl = el("div", "sftp-list");
+
+    const transfersHead = el("div", "sftp-transfers-head");
+    this.transfersTitle = el("span", "sftp-transfers-title", "传输记录");
+    this.clearTransfersBtn = el("button", "text-btn", "清空已结束");
+    this.clearTransfersBtn.type = "button";
+    this.clearTransfersBtn.onclick = () => this.clearFinishedTransfers();
+    transfersHead.append(this.transfersTitle, this.clearTransfersBtn);
+
     this.transfersEl = el("div", "sftp-transfers");
-    this.root.append(head, targetBar, this.toolbar, this.statusEl, this.listEl, this.transfersEl);
+    const transferWrap = el("div", "sftp-transfers-wrap");
+    transferWrap.append(transfersHead, this.transfersEl);
+    this.root.append(head, targetBar, this.toolbar, this.statusEl, this.listEl, transferWrap);
+
+    this.setupDragDrop();
+  }
+
+  private bindTransfersForActive(cid: string | null): Map<string, TransferRow> {
+    if (!cid) return new Map();
+    let st = this.byConnection.get(cid);
+    if (!st) {
+      st = {
+        sftpId: this.sftpId ?? "",
+        cwd: this.cwd,
+        label: "",
+        profileName: this.activeProfile?.profile.name ?? "",
+        rows: this.rows,
+        selectedPath: this.selectedPath,
+        transfers: new Map(),
+      };
+      this.byConnection.set(cid, st);
+    }
+    return st.transfers;
+  }
+
+  private setupDragDrop(): void {
+    this.listEl.addEventListener("dragover", (ev) => {
+      if (!ev.dataTransfer?.types.includes("Files")) return;
+      ev.preventDefault();
+      ev.dataTransfer.dropEffect = "copy";
+      this.listEl.classList.add("drag-over");
+    });
+    this.listEl.addEventListener("dragleave", (ev) => {
+      if (ev.relatedTarget && this.listEl.contains(ev.relatedTarget as Node)) return;
+      this.listEl.classList.remove("drag-over");
+    });
+    this.listEl.addEventListener("drop", (ev) => {
+      ev.preventDefault();
+      this.listEl.classList.remove("drag-over");
+      if (!this.requireSftp()) return;
+      const files = Array.from(ev.dataTransfer?.files ?? []);
+      const api = this.getApi();
+      if (!files.length || !api) return;
+      const paths = files
+        .map((f) => {
+          try {
+            return api.getPathForFile(f);
+          } catch {
+            return (f as unknown as { path?: string }).path || "";
+          }
+        })
+        .filter(Boolean);
+      void this.uploadLocalPaths(paths);
+    });
   }
 
   /** 当前聚焦标签变化：只切换展示的 SFTP，不断开上一台机器的子系统 */
@@ -118,33 +203,42 @@ export class SftpPanel {
     this.activeConnectionId = connectionId;
     if (!connectionId || !profile) {
       this.sftpId = null;
+      this.transfers = new Map();
+      this.renderTransfersDom();
       this.listEl.replaceChildren();
       this.targetLabelEl.textContent = "尚未连接文件会话";
       return;
     }
     const cached = this.byConnection.get(connectionId);
     if (cached) {
-      this.sftpId = cached.sftpId;
+      this.sftpId = cached.sftpId || this.sftpId;
       this.cwd = cached.cwd;
+      this.rows = cached.rows;
+      this.selectedPath = cached.selectedPath;
+      this.transfers = cached.transfers;
       this.pathInput.value = cached.cwd;
-      this.targetLabelEl.textContent = `${profile.name} (${profile.username ? profile.username + "@" : ""}${profile.host})`;
-      void this.loadPath(cached.cwd);
+      this.targetLabelEl.textContent = cached.label || `${profile.name}`;
+      this.renderList();
+      this.renderTransfersDom();
+      this.statusEl.textContent = `${this.rows.length} 项 · 双击目录进入，拖入文件/文件夹上传`;
       return;
     }
-    // 若当前标签还没有 SFTP，则按需为该 Connection 建立（保留其它连接的 SFTP）
+    this.transfers = new Map();
+    this.renderTransfersDom();
     void this.ensureForConnection(connectionId, profile);
   }
 
   async ensureForSession(sessionId: string, profile: ConnectionProfile): Promise<void> {
-    // 兼容旧调用名：参数实为该标签的 connectionId
     await this.ensureForConnection(sessionId, profile);
   }
 
   async ensureForConnection(connectionId: string, profile: ConnectionProfile): Promise<void> {
     const cached = this.byConnection.get(connectionId);
-    if (cached) {
+    if (cached && cached.sftpId) {
       this.activeConnectionId = connectionId;
       this.sftpId = cached.sftpId;
+      this.transfers = cached.transfers;
+      this.renderTransfersDom();
       await this.loadPath(cached.cwd);
       return;
     }
@@ -155,7 +249,16 @@ export class SftpPanel {
     try {
       const res = await api.sftpConnect(id, connectionId);
       const label = `${profile.name} (${profile.username ? profile.username + "@" : ""}${profile.host})`;
-      this.byConnection.set(connectionId, { sftpId: id, cwd: res.cwd || ".", label, profileName: profile.name });
+      const prev = this.byConnection.get(connectionId);
+      this.byConnection.set(connectionId, {
+        sftpId: id,
+        cwd: res.cwd || ".",
+        label,
+        profileName: profile.name,
+        rows: prev?.rows ?? [],
+        selectedPath: prev?.selectedPath ?? null,
+        transfers: prev?.transfers ?? new Map(),
+      });
       if (this.activeConnectionId === connectionId || this.activeConnectionId === null) {
         this.activeConnectionId = connectionId;
         this.sftpId = id;
@@ -175,17 +278,18 @@ export class SftpPanel {
     const item = this.byConnection.get(connectionId);
     if (!item) return;
     this.byConnection.delete(connectionId);
-    await this.getApi()?.sftpDisconnect(item.sftpId);
+    if (item.sftpId) await this.getApi()?.sftpDisconnect(item.sftpId);
     if (this.activeConnectionId === connectionId) {
       this.activeConnectionId = null;
       this.sftpId = null;
       this.rows = [];
+      this.transfers = new Map();
       this.listEl.replaceChildren();
+      this.renderTransfersDom();
       this.targetLabelEl.textContent = "尚未连接文件会话";
     }
   }
 
-  /** 关闭整个标签或引擎重启时清理全部 SFTP 会话 */
   async disconnectAll(): Promise<void> {
     const api = this.getApi();
     const all = [...this.byConnection.values()];
@@ -193,16 +297,17 @@ export class SftpPanel {
     this.sftpId = null;
     this.activeConnectionId = null;
     this.rows = [];
+    this.transfers = new Map();
     this.listEl.replaceChildren();
+    this.renderTransfersDom();
     this.targetLabelEl.textContent = "尚未连接文件会话";
     if (api) {
-      await Promise.all(all.map((item) => api.sftpDisconnect(item.sftpId)));
+      await Promise.all(all.filter((i) => i.sftpId).map((item) => api.sftpDisconnect(item.sftpId)));
     }
   }
 
-  /** 引擎崩溃时句柄失效，只清空本地映射 */
   resetAfterEngineLoss(): void {
-    this.byConnection.clear();
+    for (const item of this.byConnection.values()) item.sftpId = "";
     this.sftpId = null;
     this.listEl.replaceChildren();
     this.targetLabelEl.textContent = "引擎已重启，等待重新连接";
@@ -232,16 +337,21 @@ export class SftpPanel {
     const sid = this.requireSftp();
     const c = this.getApi();
     if (!sid || !c) return;
+    const cid = this.activeConnectionId;
     try {
-      const res = await c.sftpCall("sftp.list", { id: sid, path: path.trim() || "." }) as { cwd: string; entries: SftpEntry[] };
+      const res = (await c.sftpCall("sftp.list", { id: sid, path: path.trim() || "." })) as { cwd: string; entries: SftpEntry[] };
+      if (cid !== this.activeConnectionId) return;
       this.cwd = res.cwd;
-      this.pathInput.value = res.cwd;
-      if (this.activeConnectionId) {
-        const item = this.byConnection.get(this.activeConnectionId);
-        if (item) item.cwd = res.cwd;
-      }
       this.rows = res.entries;
-      this.statusEl.textContent = `${res.entries.length} 项 · 双击目录进入，双击文件下载`;
+      this.pathInput.value = res.cwd;
+      if (cid) {
+        const item = this.byConnection.get(cid);
+        if (item) {
+          item.cwd = res.cwd;
+          item.rows = res.entries;
+        }
+      }
+      this.statusEl.textContent = `${res.entries.length} 项 · 双击目录进入，拖入文件/文件夹上传`;
       this.renderList();
     } catch (err) {
       this.statusEl.textContent = `读取目录失败：${String(err)}`;
@@ -251,7 +361,8 @@ export class SftpPanel {
   private renderList(): void {
     this.listEl.replaceChildren();
     for (const item of this.rows) {
-      const row = el("div", "sftp-row");
+      const row = el("div", `sftp-row${this.selectedPath === item.path ? " selected" : ""}`);
+      row.dataset.path = item.path;
       row.title = item.path;
       const icon = el("span", `sftp-icon ${item.kind}`, item.kind === "dir" ? "📁" : item.kind === "symlink" ? "↗" : "·");
       const name = el("span", "sftp-name", item.name);
@@ -259,15 +370,13 @@ export class SftpPanel {
       const mtime = el("span", "sftp-mtime mono", fmtTime(item.mtime));
 
       const actions = el("span", "sftp-row-actions");
-      if (item.kind !== "dir") {
-        const dl = el("button", "row-btn", "下载");
-        dl.type = "button";
-        dl.onclick = (e) => {
-          e.stopPropagation();
-          void this.downloadEntry(item);
-        };
-        actions.appendChild(dl);
-      }
+      const dl = el("button", "row-btn", "下载");
+      dl.type = "button";
+      dl.onclick = (e) => {
+        e.stopPropagation();
+        void this.downloadEntry(item);
+      };
+      actions.appendChild(dl);
       const ren = el("button", "row-btn", "改名");
       ren.type = "button";
       ren.onclick = (e) => {
@@ -283,6 +392,14 @@ export class SftpPanel {
       actions.append(ren, del);
 
       row.append(icon, name, size, mtime, actions);
+      row.onclick = () => {
+        this.selectedPath = item.path;
+        if (this.activeConnectionId) {
+          const st = this.byConnection.get(this.activeConnectionId);
+          if (st) st.selectedPath = item.path;
+        }
+        this.renderList();
+      };
       row.ondblclick = () => {
         if (item.kind === "dir" || item.kind === "symlink") void this.loadPath(item.path);
         else void this.downloadEntry(item);
@@ -290,7 +407,7 @@ export class SftpPanel {
       this.listEl.appendChild(row);
     }
     if (!this.rows.length) {
-      this.listEl.appendChild(el("div", "conn-empty", "空目录"));
+      this.listEl.appendChild(el("div", "conn-empty", "空目录（可直接把本地文件或文件夹拖到这里上传）"));
     }
   }
 
@@ -301,8 +418,7 @@ export class SftpPanel {
     const name = await inputDialog("新建远端目录", "new-dir");
     if (!name || !name.trim()) return;
     try {
-      const full = this.cwd.endsWith("/") ? `${this.cwd}${name.trim()}` : `${this.cwd}/${name.trim()}`;
-      await c.sftpCall("sftp.mkdir", { id: sid, path: full });
+      await c.sftpCall("sftp.mkdir", { id: sid, path: joinRemote(this.cwd, name.trim()) });
       await this.loadPath(this.cwd);
     } catch (err) {
       this.statusEl.textContent = `新建目录失败：${String(err)}`;
@@ -315,11 +431,9 @@ export class SftpPanel {
     if (!sid || !c) return;
     const next = await inputDialog("重命名远端项目", item.name);
     if (!next || next.trim() === item.name) return;
-    const dir = this.cwd;
-    const target = dir.endsWith("/") ? `${dir}${next.trim()}` : `${dir}/${next.trim()}`;
     try {
-      await c.sftpCall("sftp.rename", { id: sid, oldPath: item.path, newPath: target });
-      await this.loadPath(dir);
+      await c.sftpCall("sftp.rename", { id: sid, oldPath: item.path, newPath: joinRemote(this.cwd, next.trim()) });
+      await this.loadPath(this.cwd);
     } catch (err) {
       this.statusEl.textContent = `重命名失败：${String(err)}`;
     }
@@ -339,35 +453,173 @@ export class SftpPanel {
   }
 
   private async uploadDialog(): Promise<void> {
-    const sid = this.requireSftp();
-    const c = this.getApi();
-    const api = this.getApi();
-    if (!sid || !c || !api) return;
-    const files = await api.pickLocalFiles();
-    for (const local of files) {
-      const name = local.split(/[\\/]/).pop() || "upload.bin";
-      const remote = this.cwd.endsWith("/") ? `${this.cwd}${name}` : `${this.cwd}/${name}`;
-      const go = await confirmDialog("上传文件", `上传到 ${remote}\n若远端已存在同名文件，将直接覆盖。`, "开始上传");
-      if (!go) continue;
-      await this.startTransfer("upload", local, remote);
-    }
+    if (!this.requireSftp()) return;
+    const files = await this.getApi()?.pickLocalFiles() ?? [];
+    await this.uploadLocalPaths(files);
   }
 
+  /** 上传本地文件或目录（本地递归展开 + 远端同名冲突询问：覆盖/跳过/取消） */
+  async uploadLocalPaths(paths: string[]): Promise<void> {
+    const sid = this.requireSftp();
+    const api = this.getApi();
+    if (!sid || !api || !paths.length) return;
+    const infos = await api.localPathInfo(paths);
+    // 冲突策略状态：0 覆盖，1 跳过，2 取消；若用户对当前冲突选择后只对当前项生效？这里提供「全部覆盖/全部跳过」语义更顺手：
+    // 0 = 覆盖当前及后续同名（批处理友好）；用户单独测试「同名才询问」依然每次新批次首次询问。
+    let policy: string = "ask";
+    let uploaded = 0;
+    let skipped = 0;
+
+    const remoteExists = async (remotePath: string): Promise<boolean> => {
+      try {
+        const res = (await api.sftpCall("sftp.list", { id: sid, path: parentRemote(remotePath) })) as { entries: SftpEntry[] };
+        const name = remotePath.split("/").pop();
+        return res.entries.some((e) => e.name === name);
+      } catch {
+        return false;
+      }
+    };
+
+    const uploadOneFile = async (localPath: string, remotePath: string, overwrite: boolean): Promise<void> => {
+      await this.startTransfer("upload", localPath, remotePath, overwrite, true);
+      uploaded++;
+    };
+
+    const walkLocal = async (localPath: string, remoteBase: string): Promise<void> => {
+      const st = await api.localStat(localPath);
+      if (!st.exists) return;
+      const name = localPath.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "item";
+      const targetRemote = remoteBase ? joinRemote(remoteBase, name) : name;
+      if (st.isDir) {
+        if (await remoteExists(targetRemote)) {
+          if (policy === "ask") {
+            const choice = await choiceDialog(
+              "远端已存在同名目录",
+              `远端目录 ${targetRemote} 已存在。\n合并并覆盖同名文件？（覆盖 / 跳过 / 取消）`,
+              ["覆盖同名文件", "跳过该目录", "取消上传"],
+              2,
+            );
+            if (choice === 2) {
+              policy = "abort";
+              return;
+            }
+            if (choice === 1) {
+              skipped++;
+              return;
+            }
+          } else if (policy === "skip") {
+            skipped++;
+            return;
+          } else if (policy === "abort") {
+            return;
+          }
+        }
+        try {
+          await api.sftpCall("sftp.mkdir", { id: sid, path: targetRemote });
+        } catch {
+          // 目录已存在则忽略
+        }
+        const entries = await api.localListDir(localPath);
+        for (const entry of entries) {
+          if (policy === "abort") break;
+          await walkLocal(entry.path, targetRemote);
+        }
+        return;
+      }
+      if (await remoteExists(targetRemote)) {
+        if (policy === "ask") {
+          const choice = await choiceDialog(
+            "远端已存在同名文件",
+            `远端已有文件：${targetRemote}`,
+            ["覆盖", "跳过", "取消上传"],
+            2,
+          );
+          if (choice === 2) {
+            policy = "abort";
+            return;
+          }
+          if (choice === 1) {
+            skipped++;
+            return;
+          }
+        } else if (policy === "skip" || policy === "abort") {
+          skipped++;
+          return;
+        }
+      }
+      await uploadOneFile(localPath, targetRemote, true);
+    };
+
+    for (const info of infos) {
+      if (policy === "abort") break;
+      await walkLocal(info.path, this.cwd);
+    }
+    this.statusEl.textContent = `上传处理完成：已提交 ${uploaded} 个文件${skipped ? `，跳过 ${skipped} 项` : ""}`;
+    void uploaded;
+    if (infos.length) await this.loadPath(this.cwd);
+    this.statusEl.textContent = `上传完成：提交 ${uploaded} 个文件${skipped ? `，跳过 ${skipped} 项` : ""}`;
+  }
+
+  /** 下载文件或目录（sftp.list 递归 + 本地目录创建）；若选择保存目录则默认落在该目录下 */
   private async downloadEntry(item: SftpEntry): Promise<void> {
     const sid = this.requireSftp();
     const api = this.getApi();
     if (!sid || !api) return;
+    if (item.kind === "dir") {
+      const destDir = await api.pickLocalDirectory(item.name);
+      if (!destDir) return;
+      const sep = destDir.includes("\\") ? "\\" : "/";
+      await this.downloadDirRecursive(item.path, `${destDir.replace(/[\\/]+$/, "")}${sep}${item.name}`);
+      return;
+    }
     const local = await api.pickSavePath(item.name);
     if (!local) return;
-    await this.startTransfer("download", local, item.path);
+    await this.startTransfer("download", local, item.path, true);
   }
 
-  private async startTransfer(direction: "upload" | "download", localPath: string, remotePath: string): Promise<void> {
+  private async downloadDirRecursive(remoteDir: string, localDir: string): Promise<void> {
+    const api = this.getApi();
+    const sid = this.sftpId;
+    if (!api || !sid) return;
+    await api.localMkdirp(localDir);
+    const sep = localDir.includes("\\") ? "\\" : "/";
+    try {
+      const res = (await api.sftpCall("sftp.list", { id: sid, path: remoteDir })) as { entries: SftpEntry[] };
+      for (const entry of res.entries) {
+        const childLocal = `${localDir}${sep}${entry.name}`;
+        if (entry.kind === "dir") await this.downloadDirRecursive(entry.path, childLocal);
+        else if (entry.kind === "file" || entry.kind === "symlink") {
+          await this.startTransfer("download", childLocal, entry.path, true, true);
+        }
+      }
+    } catch (err) {
+      this.statusEl.textContent = `下载目录失败：${String(err)}`;
+    }
+  }
+
+  private async startTransfer(
+    direction: "upload" | "download",
+    localPath: string,
+    remotePath: string,
+    overwrite: boolean,
+    waitDone = false,
+  ): Promise<void> {
     const sid = this.requireSftp();
     const c = this.getApi();
     if (!sid || !c) return;
-    const id = `tr-${Date.now()}-${Math.floor(Math.random() * 1e4)}`;
-    const row = this.addTransferRow(id, direction, direction === "upload" ? `上传 ${localPath.split(/[\\/]/).pop()}` : `下载 ${remotePath.split("/").pop()}`);
+    const cid = this.activeConnectionId;
+    const id = `tr-${Date.now()}-${Math.floor(Math.random() * 1e6)}-${Math.floor(Math.random() * 1e6)}`;
+    const label = direction === "upload" ? `上传 ${localPath.split(/[\\/]/).pop()}` : `下载 ${remotePath.split("/").pop()}`;
+    const map = cid ? this.bindTransfersForActive(cid) : this.transfers;
+    this.transfers = map;
+    const row = this.addTransferRow(map, id, direction, label);
+    let donePromise: Promise<void> | null = null;
+    if (waitDone) {
+      donePromise = new Promise<void>((resolve, reject) => {
+        row.resolveDone = resolve;
+        row.rejectDone = reject;
+      });
+    }
     try {
       const method = direction === "upload" ? "sftp.upload" : "sftp.download";
       const res = (await c.sftpCall(method, {
@@ -375,24 +627,46 @@ export class SftpPanel {
         sftpId: sid,
         localPath,
         remotePath,
-        overwrite: true,
+        overwrite,
       })) as { id: string; total: number };
       row.total = res.total;
       this.updateTransferRow(row);
+      if (donePromise) await donePromise;
     } catch (err) {
       row.done = true;
       row.ok = false;
       row.error = String(err);
       this.updateTransferRow(row);
       this.onStatus(`${direction === "upload" ? "上传" : "下载"}失败: ${String(err)}`);
+      if (!donePromise) return;
+      throw err;
     }
   }
 
-  private addTransferRow(id: string, direction: "upload" | "download", label: string): TransferRow {
+  private allTransfers(): Map<string, TransferRow> {
+    const merged = new Map(this.transfers);
+    for (const st of this.byConnection.values()) {
+      for (const [k, v] of st.transfers) merged.set(k, v);
+    }
+    return merged;
+  }
+
+  private clearFinishedTransfers(): void {
+    for (const [id, rec] of this.allTransfers()) {
+      if (!rec.done) continue;
+      rec.rowEl.remove();
+      this.transfers.delete(id);
+      for (const st of this.byConnection.values()) st.transfers.delete(id);
+    }
+    this.renderTransfersDom();
+  }
+
+  private addTransferRow(map: Map<string, TransferRow>, id: string, direction: "upload" | "download", label: string): TransferRow {
     const rowEl = el("div", "transfer-item");
+    rowEl.dataset.transferId = id;
     const top = el("div", "transfer-top");
     top.appendChild(el("span", "transfer-label mono", label));
-    const statusEl = el("span", "transfer-status", "排队中");
+    const statusEl = el("span", "transfer-status", "传输中");
     top.appendChild(statusEl);
     const track = el("div", "progress-track");
     const barEl = el("div", "progress-bar");
@@ -401,6 +675,7 @@ export class SftpPanel {
     cancelBtn.type = "button";
     const rec: TransferRow = {
       id,
+      connId: this.activeConnectionId,
       label,
       direction,
       transferred: 0,
@@ -419,8 +694,18 @@ export class SftpPanel {
     bottom.append(statusEl, cancelBtn);
     rowEl.append(top, track, bottom);
     this.transfersEl.prepend(rowEl);
-    this.transfers.set(id, rec);
+    map.set(id, rec);
     return rec;
+  }
+
+  private renderTransfersDom(): void {
+    this.transfersEl.replaceChildren();
+    const items = [...this.transfers.values()];
+    for (const rec of items) {
+      this.transfersEl.appendChild(rec.rowEl);
+    }
+    const active = items.filter((r) => !r.done).length;
+    this.transfersTitle.textContent = active ? `传输记录（${active} 个进行中 / 共 ${items.length} 条）` : `传输记录（共 ${items.length} 条）`;
   }
 
   private updateTransferRow(rec: TransferRow): void {
@@ -428,24 +713,25 @@ export class SftpPanel {
     rec.barEl.style.width = `${pct.toFixed(1)}%`;
     if (rec.done) {
       rec.barEl.classList.add(rec.ok ? "ok" : "err");
-      rec.statusEl.textContent = rec.ok ? `完成 · ${fmtSize(rec.transferred)}` : `失败：${rec.error ?? "已取消"}`;
+      rec.statusEl.textContent = rec.ok ? `完成 · ${fmtSize(rec.transferred)}` : `失败/取消：${rec.error ?? "已取消"}`;
       rec.cancelBtn.hidden = true;
     } else {
       rec.statusEl.textContent = rec.total > 0 ? `${pct.toFixed(0)}% · ${fmtSize(rec.transferred)}/${fmtSize(rec.total)}` : fmtSize(rec.transferred);
     }
+    this.renderTransfersDom();
   }
 
   handleEvent(evt: { event: string; data: Record<string, unknown> }): void {
     if (evt.event === "sftp.progress") {
       const d = evt.data as { id: string; transferred: number; total: number };
-      const rec = this.transfers.get(String(d.id));
+      const rec = this.allTransfers().get(String(d.id));
       if (!rec) return;
       rec.transferred = d.transferred;
       rec.total = d.total;
       this.updateTransferRow(rec);
     } else if (evt.event === "sftp.done") {
       const d = evt.data as { id: string; ok: boolean; bytes?: number; error?: string };
-      const rec = this.transfers.get(String(d.id));
+      const rec = this.allTransfers().get(String(d.id));
       if (!rec) return;
       rec.done = true;
       rec.ok = d.ok;
@@ -455,8 +741,14 @@ export class SftpPanel {
         rec.total = Math.max(rec.total, d.bytes);
       }
       this.updateTransferRow(rec);
-      if (d.ok && rec.direction === "upload") void this.loadPath(this.cwd);
+      if (d.ok) {
+        rec.resolveDone?.();
+      } else {
+        rec.rejectDone?.(new Error(d.error || "传输已取消"));
+      }
+      rec.resolveDone = undefined;
+      rec.rejectDone = undefined;
+      if (d.ok && rec.direction === "upload" && rec.connId === this.activeConnectionId) void this.loadPath(this.cwd);
     }
   }
 }
-

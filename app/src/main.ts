@@ -1,7 +1,7 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, safeStorage, shell } from "electron";
 import { randomBytes, randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import path from "node:path";
 import { EngineBridge } from "./engine-bridge";
@@ -11,6 +11,7 @@ import {
   type AppSettings,
   type ConnectionProfile,
   type Snippet,
+  type UpdateCheckResult,
   type WorkspaceState,
 } from "./shared";
 
@@ -23,7 +24,26 @@ const DEFAULT_SETTINGS: AppSettings = {
   fontSize: 13,
   statsEnabled: true,
   statsIntervalSec: 5,
+  scrollback: 5000,
+  copyOnSelect: false,
+  rightClickPaste: false,
+  sessionLogEnabled: false,
 };
+
+function sanitizeSettings(raw: Partial<AppSettings>): AppSettings {
+  return {
+    themeMode: raw.themeMode === "light" || raw.themeMode === "dark" ? raw.themeMode : "system",
+    themeName: raw.themeName === "onedark" || raw.themeName === "solarized" ? raw.themeName : "argus",
+    fontFamily: typeof raw.fontFamily === "string" && raw.fontFamily.trim() ? raw.fontFamily : DEFAULT_SETTINGS.fontFamily,
+    fontSize: typeof raw.fontSize === "number" ? Math.min(24, Math.max(10, raw.fontSize)) : DEFAULT_SETTINGS.fontSize,
+    statsEnabled: raw.statsEnabled !== false,
+    statsIntervalSec: typeof raw.statsIntervalSec === "number" ? Math.min(60, Math.max(2, raw.statsIntervalSec)) : 5,
+    scrollback: typeof raw.scrollback === "number" ? Math.min(50000, Math.max(500, Math.trunc(raw.scrollback))) : DEFAULT_SETTINGS.scrollback,
+    copyOnSelect: Boolean(raw.copyOnSelect),
+    rightClickPaste: Boolean(raw.rightClickPaste),
+    sessionLogEnabled: Boolean(raw.sessionLogEnabled),
+  };
+}
 
 let mainWindow: BrowserWindow | null = null;
 let engine: ChildProcess | null = null;
@@ -40,17 +60,15 @@ const engineBridge = new EngineBridge(() => mainWindow, {
 
 function engineCandidates(): string[] {
   const root = path.join(__dirname, "..", "..");
-  const packaged = app.isPackaged
-    ? [path.join(process.resourcesPath, "rus-term-engine.exe")]
-    : [];
+  const exe = process.platform === "win32" ? "rus-term-engine.exe" : "rus-term-engine";
+  const packaged = app.isPackaged ? [path.join(process.resourcesPath, exe)] : [];
   return [
     ...packaged,
     process.env.RUS_TERM_ENGINE ?? "",
     path.join(root, "engine", "target", "x86_64-pc-windows-msvc", "release", "rus-term-engine.exe"),
-    path.join(root, "engine", "target", "release", "rus-term-engine.exe"),
-    path.join(root, "dist", "rus-term-engine.exe"),
     path.join(root, "engine", "target", "release", "rus-term-engine"),
-    path.join(root, "dist", "rus-term-engine"),
+    path.join(root, "engine", "target", "release", "rus-term-engine.exe"),
+    path.join(root, "dist", exe),
   ];
 }
 
@@ -232,28 +250,13 @@ function registerVaultIpc(): void {
   const settingsFile = () => path.join(app.getPath("userData"), "settings.json");
   ipcMain.handle("settings:get", (): AppSettings => {
     try {
-      const raw = JSON.parse(readFileSync(settingsFile(), "utf8")) as Partial<AppSettings>;
-      return {
-        themeMode: raw.themeMode === "light" || raw.themeMode === "dark" ? raw.themeMode : "system",
-        themeName: raw.themeName === "onedark" || raw.themeName === "solarized" ? raw.themeName : "argus",
-        fontFamily: typeof raw.fontFamily === "string" && raw.fontFamily.trim() ? raw.fontFamily : DEFAULT_SETTINGS.fontFamily,
-        fontSize: typeof raw.fontSize === "number" ? Math.min(24, Math.max(10, raw.fontSize)) : DEFAULT_SETTINGS.fontSize,
-        statsEnabled: raw.statsEnabled !== false,
-        statsIntervalSec: typeof raw.statsIntervalSec === "number" ? Math.min(60, Math.max(2, raw.statsIntervalSec)) : 5,
-      };
+      return sanitizeSettings(JSON.parse(readFileSync(settingsFile(), "utf8")) as Partial<AppSettings>);
     } catch {
       return { ...DEFAULT_SETTINGS };
     }
   });
   ipcMain.handle("settings:save", (_event, next: AppSettings): AppSettings => {
-    const clean: AppSettings = {
-      themeMode: next.themeMode === "light" || next.themeMode === "dark" ? next.themeMode : "system",
-      themeName: next.themeName === "onedark" || next.themeName === "solarized" ? next.themeName : "argus",
-      fontFamily: String(next.fontFamily || DEFAULT_SETTINGS.fontFamily),
-      fontSize: Math.min(24, Math.max(10, Number(next.fontSize) || 13)),
-      statsEnabled: Boolean(next.statsEnabled),
-      statsIntervalSec: Math.min(60, Math.max(2, Number(next.statsIntervalSec) || 5)),
-    };
+    const clean = sanitizeSettings(next);
     mkdirSync(path.dirname(settingsFile()), { recursive: true });
     writeFileSync(settingsFile(), JSON.stringify(clean, null, 2), "utf8");
     nativeTheme.themeSource = clean.themeMode;
@@ -278,7 +281,15 @@ function registerVaultIpc(): void {
   ipcMain.handle("snippets:list", (): Snippet[] => readSnippets());
   ipcMain.handle("snippets:save", (_event, snippet: Snippet): Snippet[] => {
     const list = readSnippets().filter((s) => s.id !== snippet.id);
-    list.push({ ...snippet, id: snippet.id || `snip-${Date.now()}` });
+    const clean: Snippet = {
+      id: snippet.id || `snip-${Date.now()}`,
+      name: String(snippet.name || "").trim(),
+      command: String(snippet.command ?? ""),
+      ...(snippet.group?.trim() ? { group: snippet.group.trim() } : {}),
+      noEnter: Boolean(snippet.noEnter),
+      ...(snippet.shortcut?.trim() ? { shortcut: snippet.shortcut.trim() } : {}),
+    };
+    list.push(clean);
     writeSnippets(list);
     return list;
   });
@@ -308,6 +319,17 @@ function registerVaultIpc(): void {
     return res.canceled || !res.filePath ? null : res.filePath;
   });
 
+  ipcMain.handle("dialog:pick-directory", async (_event, defaultName?: string): Promise<string | null> => {
+    if (process.env.RUS_TERM_E2E_SAVE_DIR) return process.env.RUS_TERM_E2E_SAVE_DIR;
+    if (!mainWindow) return null;
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: "选择本地保存目录",
+      defaultPath: defaultName || undefined,
+      properties: ["openDirectory", "createDirectory"],
+    });
+    return res.canceled || !res.filePaths[0] ? null : res.filePaths[0];
+  });
+
   ipcMain.handle("dialog:pick-key", async (): Promise<string | null> => {
     if (!mainWindow) return null;
     const res = await dialog.showOpenDialog(mainWindow, {
@@ -320,6 +342,153 @@ function registerVaultIpc(): void {
 
   ipcMain.handle("shell:open-path", async (_event, p: string) => {
     if (p && typeof p === "string") await shell.openPath(p);
+  });
+
+  // 本地文件/目录遍历：供 SFTP 目录递归上传与远端目录下载落盘
+  ipcMain.handle("local:path-info", (_e, paths: string[]) =>
+    (Array.isArray(paths) ? paths : []).filter((p) => typeof p === "string" && p).map((p) => {
+      try {
+        const st = statSync(p);
+        return { path: p, isDir: st.isDirectory() };
+      } catch {
+        return { path: p, isDir: false };
+      }
+    }),
+  );
+  ipcMain.handle("local:list-dir", (_e, dir: string) => {
+    try {
+      return readdirSync(dir).map((name) => {
+        const full = path.join(dir, name);
+        try {
+          const st = statSync(full);
+          return { name, path: full, isDir: st.isDirectory(), size: st.size };
+        } catch {
+          return { name, path: full, isDir: false, size: 0 };
+        }
+      });
+    } catch {
+      return [];
+    }
+  });
+  ipcMain.handle("local:mkdirp", (_e, dir: string) => {
+    if (typeof dir === "string" && dir) mkdirSync(dir, { recursive: true });
+  });
+  ipcMain.handle("local:stat", (_e, p: string) => {
+    try {
+      const st = statSync(p);
+      return { exists: true, isDir: st.isDirectory(), size: st.size };
+    } catch {
+      return { exists: false, isDir: false, size: 0 };
+    }
+  });
+
+  // GitHub Releases 检查更新（不静默下载/安装，无 Release 或断网不抛异常）
+  ipcMain.handle("update:check", async (): Promise<UpdateCheckResult> => {
+    // RUS_TERM_E2E_APP_VERSION 仅用于自动化测试模拟旧版本客户端检查线上 Release，不影响正常启动
+    const current = (app.isPackaged ? process.env.RUS_TERM_E2E_APP_VERSION : undefined) || app.getVersion();
+    try {
+      const res = await fetch("https://api.github.com/repos/smile9493/RusTerm/releases/latest", {
+        headers: { Accept: "application/vnd.github+json", "User-Agent": `RusTerm/${current}` },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (res.status === 404) return { ok: true, current, hasUpdate: false, error: "远端暂未发布 Release" };
+      if (!res.ok) return { ok: false, current, hasUpdate: false, error: `GitHub API 返回 HTTP ${res.status}` };
+      const body = (await res.json()) as { tag_name?: string; html_url?: string; body?: string };
+      const tag = String(body.tag_name ?? "").trim();
+      const latest = tag.replace(/^v/i, "");
+      const hasUpdate = compareSemver(latest, current) > 0;
+      return {
+        ok: true,
+        current,
+        latest: tag,
+        url: body.html_url || "https://github.com/smile9493/RusTerm/releases/latest",
+        notes: body.body || "",
+        hasUpdate,
+      };
+    } catch (err) {
+      return { ok: false, current, hasUpdate: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+  ipcMain.handle("shell:open-external", async (_e, url: string) => {
+    if (typeof url === "string" && url.startsWith("https://")) await shell.openExternal(url);
+  });
+}
+
+function compareSemver(a: string, b: string): number {
+  const pa = a.split(/[-+]/)[0]!.split(".").map((n) => parseInt(n, 10) || 0);
+  const pb = b.split(/[-+]/)[0]!.split(".").map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff > 0 ? 1 : -1;
+  }
+  return 0;
+}
+
+// ---------- 会话日志（主进程旁路写入原始字节，不含口令） ----------
+
+const sessionLogs = new Map<string, { fd: number; file: string }>();
+
+function safeFilePart(s: string): string {
+  return s.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").replace(/\s+/g, "_").slice(0, 48) || "session";
+}
+
+function stopSessionLog(id: string): void {
+  const rec = sessionLogs.get(id);
+  if (!rec) return;
+  sessionLogs.delete(id);
+  try {
+    closeSync(rec.fd);
+  } catch {
+    // 已关闭则忽略
+  }
+}
+
+function openSessionLog(id: string, profileName: string): string | null {
+  stopSessionLog(id);
+  try {
+    const dir = path.join(app.getPath("userData"), "session-logs");
+    mkdirSync(dir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const file = path.join(dir, `${safeFilePart(profileName)}-${stamp}.log`);
+    const fd = openSync(file, "a");
+    sessionLogs.set(id, { fd, file });
+    return file;
+  } catch {
+    return null;
+  }
+}
+
+function registerSessionLog(): void {
+  engineBridge.sessionLogAutoStart = (id, profileName) => {
+    try {
+      const s = sanitizeSettings(JSON.parse(readFileSync(path.join(app.getPath("userData"), "settings.json"), "utf8")) as Partial<AppSettings>);
+      if (s.sessionLogEnabled) openSessionLog(id, profileName);
+    } catch {
+      // 默认不启用
+    }
+  };
+  engineBridge.sessionLogSink = (id, data) => {
+    if (!data) {
+      stopSessionLog(id);
+      return;
+    }
+    const rec = sessionLogs.get(id);
+    if (!rec) return;
+    try {
+      appendFileSync(rec.fd, data);
+    } catch {
+      stopSessionLog(id);
+    }
+  };
+  ipcMain.handle("session-log:start", (_e, args: { id: string; profileName: string }) => {
+    if (!sessionLogs.has(args.id)) openSessionLog(args.id, args.profileName);
+    return sessionLogs.get(args.id)?.file ?? null;
+  });
+  ipcMain.handle("session-log:stop", (_e, id: string) => {
+    stopSessionLog(id);
+  });
+  app.on("before-quit", () => {
+    for (const id of [...sessionLogs.keys()]) stopSessionLog(id);
   });
 }
 
@@ -416,6 +585,7 @@ app.whenReady().then(() => {
   });
   registerVaultIpc();
   registerWorkspaceIpc();
+  registerSessionLog();
   startEngine();
   createWindow();
 

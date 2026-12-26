@@ -1,6 +1,7 @@
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
+import { WebglAddon } from "@xterm/addon-webgl";
 import "@xterm/xterm/css/xterm.css";
 import type { BridgeApi, AppSettings, ConnectionProfile } from "./shared";
 import { termPalette, resolveThemeMode } from "./theme";
@@ -20,6 +21,9 @@ export class SessionView {
   private searchInput!: HTMLInputElement;
   private searchCount!: HTMLSpanElement;
   private settings: AppSettings;
+  private webgl: WebglAddon | null = null;
+  private oscTitle = "";
+  private logging = false;
   private mask: HTMLDivElement;
   private maskText: HTMLParagraphElement;
   private retryBtn: HTMLButtonElement;
@@ -27,6 +31,7 @@ export class SessionView {
   exitCode: number | null = null;
   onRetry: (() => void) | null = null;
   onCloseRequest: (() => void) | null = null;
+  onOscTitle: ((title: string) => void) | null = null;
   /** 分屏格获得焦点时回调（用于高亮当前格子） */
   onActivate: (() => void) | null = null;
   /** 自定义关闭文案 */
@@ -50,7 +55,7 @@ export class SessionView {
       fontSize: settings.fontSize,
       fontFamily: settings.fontFamily,
       theme: termPalette(resolveThemeMode(settings.themeMode), settings.themeName),
-      scrollback: 5000,
+      scrollback: Math.min(50000, Math.max(500, settings.scrollback || 5000)),
       allowProposedApi: false,
     });
     this.term.loadAddon(this.fit);
@@ -58,6 +63,18 @@ export class SessionView {
     this.term.loadAddon(this.search);
     // 必须在可见容器里 open，否则 xterm 量到 0 尺寸会渲染出错行
     this.term.open(this.el);
+    this.enableWebgl();
+
+    this.term.onTitleChange((title) => {
+      this.oscTitle = title.trim();
+      this.onOscTitle?.(this.oscTitle);
+    });
+
+    this.term.onSelectionChange(() => {
+      if (!this.settings.copyOnSelect) return;
+      const sel = this.term.getSelection();
+      if (sel) void navigator.clipboard.writeText(sel).catch(() => undefined);
+    });
 
     this.term.attachCustomKeyEventHandler((ev) => {
       if (ev.ctrlKey && !ev.shiftKey && ev.key.toLowerCase() === "f") {
@@ -187,11 +204,51 @@ export class SessionView {
     this.term.focus();
   }
 
+  private enableWebgl(): void {
+    if (this.webgl) return;
+    try {
+      const addon = new WebglAddon();
+      addon.onContextLoss(() => {
+        addon.dispose();
+        if (this.webgl === addon) this.webgl = null;
+      });
+      this.term.loadAddon(addon);
+      this.webgl = addon;
+    } catch {
+      this.webgl = null;
+    }
+  }
+
+  get rightClickPasteEnabled(): boolean {
+    return this.settings.rightClickPaste;
+  }
+
+  get title(): string {
+    return this.oscTitle || this.profile.name;
+  }
+
+  get hasWebgl(): boolean {
+    return this.webgl !== null;
+  }
+
+  /** 读取当前屏幕及最近回滚文本（渲染器无关，WebGL/Canvas/DOM 均适用） */
+  screenText(lines = 120): string {
+    const buf = this.term.buffer.active;
+    const start = Math.max(0, buf.baseY + buf.cursorY - lines);
+    const out: string[] = [];
+    for (let i = start; i <= buf.baseY + buf.cursorY && i < buf.length; i++) {
+      const line = buf.getLine(i);
+      if (line) out.push(line.translateToString(true));
+    }
+    return out.join("\n");
+  }
+
   applySettings(settings: AppSettings): void {
     this.settings = { ...settings };
     this.term.options.theme = termPalette(resolveThemeMode(settings.themeMode), settings.themeName);
     this.term.options.fontFamily = settings.fontFamily;
     this.term.options.fontSize = settings.fontSize;
+    this.term.options.scrollback = Math.min(50000, Math.max(500, settings.scrollback || 5000));
     this.fitNow();
   }
 
@@ -228,6 +285,12 @@ export class SessionView {
     this.channel = channel;
     this.state = "open";
     this.mask.hidden = true;
+    if (this.settings.sessionLogEnabled && !this.logging) {
+      this.logging = true;
+      void this.client.sessionLogStart(this.id, this.profile.name || this.profile.host).catch(() => {
+        this.logging = false;
+      });
+    }
     this.detachBinary = this.client.onPtyOutput(this.id, (data) => {
       this.term.write(data);
     });
@@ -331,6 +394,12 @@ export class SessionView {
 
   dispose(): void {
     this.detachBinary?.();
+    if (this.logging) {
+      this.logging = false;
+      void this.client.sessionLogStop(this.id).catch(() => undefined);
+    }
+    this.webgl?.dispose();
+    this.webgl = null;
     this.observer?.disconnect();
     this.term.dispose();
     this.el.remove();

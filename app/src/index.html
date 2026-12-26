@@ -18,8 +18,8 @@
       <div id="tabs" role="tablist"></div>
       <button type="button" class="icon-btn" id="tab-add" title="新建连接 (Ctrl+T)">+</button>
       <div class="topbar-divider"></div>
-      <button type="button" class="icon-btn" id="btn-split-row" title="左右分屏复制当前会话" disabled>◫</button>
-      <button type="button" class="icon-btn" id="btn-split-col" title="上下分屏复制当前会话" disabled>⬒</button>
+      <button type="button" class="icon-btn" id="btn-split-row" title="左右分屏复制当前会话 (Ctrl+Shift+D)" disabled>◫</button>
+      <button type="button" class="icon-btn" id="btn-split-col" title="上下分屏复制当前会话 (Ctrl+Shift+E)" disabled>⬒</button>
       <button type="button" class="icon-btn" id="btn-search" title="终端查找 (Ctrl+F)" disabled>⌕</button>
       <button type="button" class="icon-btn" id="btn-settings" title="主题与偏好设置">⚙</button>
       <button type="button" class="icon-btn" id="btn-right-sidebar" title="显示/隐藏右侧工具栏" aria-pressed="true">▤</button>
@@ -137,6 +137,17 @@
           <input id="f-proxy-jump" placeholder="留空则读 ~/.ssh/config，格式 user@跳板:22" autocomplete="off" />
         </div>
 
+        <div class="row">
+          <div class="field">
+            <label for="f-group">分组（可选）</label>
+            <input id="f-group" placeholder="如 生产环境 / 个人" autocomplete="off" />
+          </div>
+          <div class="field">
+            <label for="f-startup-cmd">启动命令（可选）</label>
+            <input id="f-startup-cmd" placeholder="如 tmux new -As rusterm" autocomplete="off" />
+          </div>
+        </div>
+
         <label class="checkbox">
           <input id="f-save" type="checkbox" />
           <span>保存连接（凭据用系统加密存储）</span>
@@ -189,6 +200,26 @@
       <div class="field">
         <label for="set-stats-interval">状态采样间隔（秒，2–60）</label>
         <input id="set-stats-interval" type="number" min="2" max="60" />
+      </div>
+      <div class="field">
+        <label for="set-scrollback">终端回滚行数（500–50000）</label>
+        <input id="set-scrollback" type="number" min="500" max="50000" />
+      </div>
+      <label class="checkbox">
+        <input id="set-copy-on-select" type="checkbox" />
+        <span>选中即复制到剪贴板</span>
+      </label>
+      <label class="checkbox">
+        <input id="set-right-click-paste" type="checkbox" />
+        <span>右键直接粘贴（关闭时显示右键菜单）</span>
+      </label>
+      <label class="checkbox">
+        <input id="set-session-log" type="checkbox" />
+        <span>记录会话原始输出到日志目录（不含口令，保存后新会话生效）</span>
+      </label>
+      <div class="update-row">
+        <button type="button" class="secondary-btn" id="btn-check-update">检查更新</button>
+        <span class="update-hint" id="update-hint">仅检查 GitHub Release，不自动下载</span>
       </div>
       <div class="dialog-actions">
         <button type="button" id="set-cancel">取消</button>

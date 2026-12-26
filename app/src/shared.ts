@@ -25,6 +25,10 @@ export type ConnectionProfile = {
   proxyJump?: string;
   /** 连接建立时自动启动的隧道 */
   tunnels?: TunnelSpec[];
+  /** 侧栏分组名称（可选） */
+  group?: string;
+  /** PTY attach 成功后自动发送的命令（如 tmux new -As rusterm），前端行为 */
+  startupCommand?: string;
 };
 
 /** vault:list 返回项：只暴露是否存在凭据，绝不回传明文 */
@@ -44,6 +48,14 @@ export type AppSettings = {
   fontSize: number;
   statsEnabled: boolean;
   statsIntervalSec: number;
+  /** 回滚行数 500–50000，默认 5000 */
+  scrollback: number;
+  /** 选中即复制到剪贴板 */
+  copyOnSelect: boolean;
+  /** 右键直接粘贴（关闭时弹出右键菜单） */
+  rightClickPaste: boolean;
+  /** PTY 原始输出落盘到 userData/session-logs/（默认关） */
+  sessionLogEnabled: boolean;
 };
 
 export type Snippet = {
@@ -53,6 +65,18 @@ export type Snippet = {
   group?: string;
   /** 插入后不自动回车 */
   noEnter?: boolean;
+  /** 快捷键字符串，如 Ctrl+Alt+1 */
+  shortcut?: string;
+};
+
+export type UpdateCheckResult = {
+  ok: boolean;
+  current: string;
+  latest?: string;
+  url?: string;
+  notes?: string;
+  hasUpdate: boolean;
+  error?: string;
 };
 
 export type SftpEntry = {
@@ -92,10 +116,15 @@ export type ServerStats = {
   net: { rxBytesPerSec?: number | null; txBytesPerSec?: number | null };
 };
 
-/** 与渲染进程分屏树一致：leaf 用 sessionId，split 用 dir/children */
+export function clampRatio(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return 0.5;
+  return Math.min(0.85, Math.max(0.15, value));
+}
+
+/** 与渲染进程分屏树一致：leaf 用 sessionId，split 用 dir/children/ratio */
 export type WorkspaceLayout =
   | { type: "leaf"; sessionId: string }
-  | { type: "split"; dir: "row" | "col"; children: [WorkspaceLayout, WorkspaceLayout] };
+  | { type: "split"; dir: "row" | "col"; ratio?: number; children: [WorkspaceLayout, WorkspaceLayout] };
 
 export type WorkspaceTab = {
   profile: ConnectionProfile;
@@ -138,6 +167,10 @@ export function sanitizeProfile(raw: unknown): ConnectionProfile | null {
     profile.privateKeyPath = item.privateKeyPath.trim();
   }
   if (typeof item.proxyJump === "string" && item.proxyJump.trim()) profile.proxyJump = item.proxyJump.trim();
+  if (typeof item.group === "string" && item.group.trim()) profile.group = item.group.trim();
+  if (typeof item.startupCommand === "string" && item.startupCommand.trim()) {
+    profile.startupCommand = item.startupCommand.trim();
+  }
   if (Array.isArray(item.tunnels)) {
     const specs: TunnelSpec[] = [];
     for (const raw of item.tunnels) {
@@ -182,6 +215,7 @@ function sanitizeLayout(raw: unknown, fallbackKey: string): WorkspaceLayout {
       return {
         type: "split",
         dir,
+        ratio: clampRatio(item.ratio),
         children: [sanitizeLayout(item.children[0], `${fallbackKey}.1`), sanitizeLayout(item.children[1], `${fallbackKey}.2`)],
       };
     }
@@ -189,6 +223,7 @@ function sanitizeLayout(raw: unknown, fallbackKey: string): WorkspaceLayout {
     return {
       type: "split",
       dir,
+      ratio: clampRatio(item.ratio),
       children: [sanitizeLayout(item.first, `${fallbackKey}.1`), sanitizeLayout(item.second, `${fallbackKey}.2`)],
     };
   }
@@ -270,10 +305,11 @@ export type BridgeApi = {
   openConnection: (input: OpenConnectionInput) => Promise<OpenConnectionResult>;
   reopenHealedConnection: (healKey: string, profileId?: string) => Promise<OpenConnectionResult>;
   closeConnection: (connectionId: string) => Promise<void>;
-  openPty: (args: { connectionId: string; id: string; cols: number; rows: number }) => Promise<{ id: string; channel: number }>;
+  openPty: (args: { connectionId: string; id: string; cols: number; rows: number; profileName?: string }) => Promise<{ id: string; channel: number }>;
   ptyResize: (id: string, cols: number, rows: number) => Promise<void>;
   ptyClose: (id: string) => Promise<void>;
   onPtyOutput: (id: string, cb: (data: Uint8Array) => void) => () => void;
+  /** 预留同步写接口：日志实际由主进程引擎 socket 旁路直接写入 */
   ptyWrite: (id: string, data: string) => void;
 
   sftpConnect: (id: string, connectionId: string) => Promise<{ id: string; cwd: string }>;
@@ -301,11 +337,23 @@ export type BridgeApi = {
   deleteSnippet: (id: string) => Promise<Snippet[]>;
   pickLocalFiles: () => Promise<string[]>;
   pickSavePath: (defaultName?: string) => Promise<string | null>;
+  pickLocalDirectory: (defaultName?: string) => Promise<string | null>;
   pickKeyFile: () => Promise<string | null>;
   openLocalPath: (p: string) => Promise<void>;
   onNativeThemeChanged: (cb: (dark: boolean) => void) => void;
   getWorkspace: () => Promise<WorkspaceState>;
   saveWorkspace: (state: WorkspaceState) => Promise<{ ok: boolean }>;
+  checkUpdates: () => Promise<UpdateCheckResult>;
+  openExternalUrl: (url: string) => Promise<void>;
+  /** 会话日志（主进程按窗格追加原始字节，不含口令） */
+  sessionLogStart: (id: string, profileName: string) => Promise<string | null>;
+  sessionLogAppend: (id: string, bytes: Uint8Array) => void;
+  sessionLogStop: (id: string) => Promise<void>;
+  getPathForFile: (file: File) => string;
+  localPathInfo: (paths: string[]) => Promise<Array<{ path: string; isDir: boolean }>>;
+  localListDir: (dir: string) => Promise<Array<{ name: string; path: string; isDir: boolean; size: number }>>;
+  localMkdirp: (dir: string) => Promise<void>;
+  localStat: (p: string) => Promise<{ exists: boolean; isDir: boolean; size: number }>;
   /** 供旧脚本/兼容检查保留（不返回敏感数据） */
   getEnginePort?: () => Promise<number | null>;
 };

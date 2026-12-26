@@ -63,6 +63,10 @@ export class EngineBridge {
     private vault: VaultAccess,
   ) {}
 
+  /** 会话日志旁路：null data 表示该窗格 PTY 已结束/关闭 */
+  sessionLogSink: ((id: string, data: Uint8Array | null) => void) | null = null;
+  sessionLogAutoStart: ((id: string, profileName: string) => void) | null = null;
+
   private sendToRenderer(channel: string, ...args: unknown[]): void {
     const win = this.getWindow();
     if (win && !win.isDestroyed()) win.webContents.send(channel, ...args);
@@ -171,6 +175,7 @@ export class EngineBridge {
         this.earlyOutput.set(channel, entry);
         return;
       }
+      this.sessionLogSink?.(sid, payload);
       this.enqueueOutput(sid, payload);
       return;
     }
@@ -190,6 +195,7 @@ export class EngineBridge {
         this.sendToRenderer("engine:auth-passphrase", evt.data as unknown as PassphrasePrompt);
       } else if (evt.event === "session.exit") {
         const sid = String(evt.data.id);
+        this.sessionLogSink?.(sid, null);
         const ch = this.sessionToChannel.get(sid);
         if (ch !== undefined) this.channelToSession.delete(ch);
         this.sessionToChannel.delete(sid);
@@ -358,7 +364,10 @@ export class EngineBridge {
     throw new Error(`缺少重连凭据 (${healKey})`);
   }
 
-  async openPty(args: { connectionId: string; id: string; cols: number; rows: number }, event: IpcMainInvokeEvent): Promise<{ id: string; channel: number }> {
+  async openPty(
+    args: { connectionId: string; id: string; cols: number; rows: number; profileName?: string },
+    event: IpcMainInvokeEvent,
+  ): Promise<{ id: string; channel: number }> {
     await this.ensureConnected();
     const res = await this.request<{ id: string; channel: number; connectionId: string }>("session.open", {
       connectionId: args.connectionId,
@@ -368,6 +377,7 @@ export class EngineBridge {
     });
     this.channelToSession.set(res.channel, args.id);
     this.sessionToChannel.set(args.id, res.channel);
+    this.sessionLogAutoStart?.(args.id, args.profileName ?? "session");
     this.attachPort(args.id, event);
     const early = this.earlyOutput.get(res.channel);
     if (early) {
@@ -415,6 +425,7 @@ export class EngineBridge {
   }
 
   private closeLocalPty(id: string): void {
+    this.sessionLogSink?.(id, null);
     this.notify("session.close", { id });
     const st = this.ports.get(id);
     if (st) {
@@ -443,11 +454,14 @@ export class EngineBridge {
       this.reopenHealedConnection(args.healKey, args.profileId),
     );
     ipcMain.handle("connection:close", (_e, connectionId: string) => this.closeConnection(connectionId));
-    ipcMain.handle("pty:open", (e, args: { connectionId: string; id: string; cols: number; rows: number }) => this.openPty(args, e));
+    ipcMain.handle("pty:open", (e, args: { connectionId: string; id: string; cols: number; rows: number; profileName?: string }) =>
+      this.openPty(args, e),
+    );
     ipcMain.handle("pty:resize", (_e, args: { id: string; cols: number; rows: number }) => {
       this.notify("session.resize", args);
     });
     ipcMain.handle("pty:close", (_e, id: string) => {
+      this.sessionLogSink?.(id, null);
       const ch = this.sessionToChannel.get(id);
       if (ch !== undefined) this.channelToSession.delete(ch);
       this.sessionToChannel.delete(id);

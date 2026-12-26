@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from "electron";
+import { contextBridge, ipcRenderer, webUtils } from "electron";
 import type {
   AppSettings,
   BridgeApi,
@@ -109,6 +109,7 @@ const api: BridgeApi = {
   deleteSnippet: (id: string) => ipcRenderer.invoke("snippets:delete", id),
   pickLocalFiles: () => ipcRenderer.invoke("dialog:pick-files"),
   pickSavePath: (defaultName?: string) => ipcRenderer.invoke("dialog:pick-save", defaultName),
+  pickLocalDirectory: (defaultName?: string) => ipcRenderer.invoke("dialog:pick-directory", defaultName),
   pickKeyFile: () => ipcRenderer.invoke("dialog:pick-key"),
   openLocalPath: (p: string) => ipcRenderer.invoke("shell:open-path", p),
   onNativeThemeChanged: (cb) => {
@@ -116,6 +117,16 @@ const api: BridgeApi = {
   },
   getWorkspace: () => ipcRenderer.invoke("workspace:get"),
   saveWorkspace: (state: WorkspaceState) => ipcRenderer.invoke("workspace:save", state),
+  checkUpdates: () => ipcRenderer.invoke("update:check"),
+  openExternalUrl: (url: string) => ipcRenderer.invoke("shell:open-external", url),
+  sessionLogStart: (id: string, profileName: string) => ipcRenderer.invoke("session-log:start", { id, profileName }),
+  sessionLogAppend: () => undefined,
+  sessionLogStop: (id: string) => ipcRenderer.invoke("session-log:stop", id),
+  getPathForFile: (file: File) => webUtils.getPathForFile(file),
+  localPathInfo: (paths: string[]) => ipcRenderer.invoke("local:path-info", paths),
+  localListDir: (dir: string) => ipcRenderer.invoke("local:list-dir", dir),
+  localMkdirp: (dir: string) => ipcRenderer.invoke("local:mkdirp", dir),
+  localStat: (p: string) => ipcRenderer.invoke("local:stat", p),
 };
 
 contextBridge.exposeInMainWorld("rusTerm", api);

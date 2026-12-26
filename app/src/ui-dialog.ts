@@ -55,6 +55,64 @@ export function inputDialog(title: string, initialValue = "", okLabel = "确定"
   });
 }
 
+/** 三选对话框：返回选项索引 0/1/2（Escape / 点遮罩视为取消，返回 cancelIndex） */
+export function choiceDialog(
+  title: string,
+  message: string,
+  options: [string, string, string],
+  cancelIndex = 2,
+): Promise<number> {
+  return new Promise((resolve) => {
+    const overlay = document.createElement("div");
+    overlay.className = "dialog-overlay";
+    const modal = document.createElement("div");
+    modal.className = "modal";
+    const h = document.createElement("h2");
+    h.textContent = title;
+    const p = document.createElement("p");
+    p.className = "hostkey-body";
+    p.style.cssText = "white-space:pre-wrap;word-break:break-all;";
+    p.textContent = message;
+    modal.append(h, p);
+
+    const actions = document.createElement("div");
+    actions.className = "modal-actions";
+    const btns = options.map((label, i) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = i === 0 ? "primary-btn" : "secondary-btn";
+      b.textContent = label;
+      b.dataset.choiceIndex = String(i);
+      b.onclick = () => finish(i);
+      actions.appendChild(b);
+      return b;
+    });
+    modal.appendChild(actions);
+    overlay.appendChild(modal);
+    document.body.appendChild(overlay);
+
+    let done = false;
+    const finish = (idx: number): void => {
+      if (done) return;
+      done = true;
+      window.removeEventListener("keydown", onKey);
+      overlay.remove();
+      resolve(idx);
+    };
+    overlay.onmousedown = (e) => {
+      if (e.target === overlay) finish(cancelIndex);
+    };
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        finish(cancelIndex);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    btns[0]?.focus();
+  });
+}
+
 export function confirmDialog(title: string, message: string, okLabel = "确定"): Promise<boolean> {
   return new Promise((resolve) => {
     const overlay = document.createElement("div");
