@@ -10,6 +10,7 @@ import type {
   OpenConnectionInput,
   PassphrasePrompt,
   Snippet,
+  SnippetPackInfo,
   WorkspaceState,
 } from "./shared";
 
@@ -141,6 +142,15 @@ const api: BridgeApi = {
   listSnippets: () => ipcRenderer.invoke("snippets:list"),
   saveSnippet: (snippet: Snippet) => ipcRenderer.invoke("snippets:save", snippet),
   deleteSnippet: (id: string) => ipcRenderer.invoke("snippets:delete", id),
+  listSnippetPacks: () => ipcRenderer.invoke("snippet-packs:list"),
+  setSnippetPackEnabled: (packId: string, enabled: boolean) =>
+    ipcRenderer.invoke("snippet-packs:set-enabled", packId, enabled) as Promise<SnippetPackInfo[]>,
+  importSnippetPack: (filePath?: string) =>
+    ipcRenderer.invoke("snippet-packs:import", { filePath }) as Promise<{ ok: boolean; packId?: string; error?: string; packs?: SnippetPackInfo[] }>,
+  removeSnippetPack: (packId: string) => ipcRenderer.invoke("snippet-packs:remove", packId) as Promise<SnippetPackInfo[]>,
+  onSnippetsChanged: (cb) => {
+    ipcRenderer.on("snippets:changed", () => cb());
+  },
   pickLocalFiles: () => ipcRenderer.invoke("dialog:pick-files"),
   pickSavePath: (defaultName?: string) => ipcRenderer.invoke("dialog:pick-save", defaultName),
   pickLocalDirectory: (defaultName?: string) => ipcRenderer.invoke("dialog:pick-directory", defaultName),

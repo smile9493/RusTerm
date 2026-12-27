@@ -31,6 +31,7 @@ import {
 import { decryptBackupPayload, encryptBackupPayload } from "./vault-backup";
 import { SftpEditManager } from "./sftp-edit";
 import { WorkspacePresetStore } from "./workspace-presets";
+import { BUILTIN_LINUX_OPS_ID, builtinPacks, expandPackSnippets, isBuiltinPackId, validateImportedPack } from "./snippet-packs";
 import {
   emptyWorkspace,
   DEFAULT_GUARD_PATTERNS,
@@ -41,6 +42,8 @@ import {
   type AppSettings,
   type ConnectionProfile,
   type Snippet,
+  type SnippetPack,
+  type SnippetPackInfo,
   type UpdateCheckResult,
   type WorkspaceState,
 } from "./shared";
@@ -809,22 +812,41 @@ function registerVaultIpc(): void {
   });
 
   const snippetsFile = () => path.join(app.getPath("userData"), "snippets.json");
-  const readSnippets = (): Snippet[] => {
+  const readUserSnippets = (): Snippet[] => {
     try {
       const parsed = JSON.parse(readFileSync(snippetsFile(), "utf8")) as unknown;
-      if (!Array.isArray(parsed)) return defaultSnippets();
-      return parsed.filter((s): s is Snippet => Boolean(s && typeof s.id === "string" && typeof s.command === "string"));
+      if (Array.isArray(parsed)) {
+        return parsed.filter(
+          (s): s is Snippet => Boolean(s && typeof s.id === "string" && typeof s.command === "string" && !s.packId),
+        );
+      }
     } catch {
-      return defaultSnippets();
+      // 首次使用：落盘一次旧 4 条作为用户片段，老用户升级后原条目仍可编辑删除
     }
+    const initial = defaultSnippets();
+    writeSnippets(initial);
+    return initial;
   };
   const writeSnippets = (list: Snippet[]): void => {
     mkdirSync(path.dirname(snippetsFile()), { recursive: true });
-    writeFileSync(snippetsFile(), JSON.stringify(list, null, 2), "utf8");
+    writeFileSync(snippetsFile(), JSON.stringify(list.filter((s) => !s.packId), null, 2), "utf8");
   };
+  const readSnippets = (): Snippet[] => {
+    const state = readPacksState();
+    const enabledSet = new Set(state.enabled);
+    const fromPacks = [...builtinPacks(), ...state.imported]
+      .filter((p) => enabledSet.has(p.id))
+      .flatMap((p) => expandPackSnippets(p));
+    return [...fromPacks, ...readUserSnippets()];
+  };
+  const broadcastSnippetsChanged = (): void => broadcastToAll("snippets:changed");
+
   ipcMain.handle("snippets:list", (): Snippet[] => readSnippets());
   ipcMain.handle("snippets:save", (_event, snippet: Snippet): Snippet[] => {
-    const list = readSnippets().filter((s) => s.id !== snippet.id);
+    ensureVaultUnlocked();
+    if (!snippet || snippet.packId || String(snippet.id || "").startsWith("pack:")) {
+      throw new Error("包内片段为只读，请使用「复制为我的片段」");
+    }
     const clean: Snippet = {
       id: snippet.id || `snip-${Date.now()}`,
       name: String(snippet.name || "").trim(),
@@ -832,15 +854,80 @@ function registerVaultIpc(): void {
       ...(snippet.group?.trim() ? { group: snippet.group.trim() } : {}),
       noEnter: Boolean(snippet.noEnter),
       ...(snippet.shortcut?.trim() ? { shortcut: snippet.shortcut.trim() } : {}),
+      ...(snippet.risk ? { risk: snippet.risk } : {}),
+      ...(snippet.confirm ? { confirm: true } : {}),
     };
+    if (!clean.name || !clean.command.trim()) throw new Error("片段名称与命令不能为空");
+    const list = readUserSnippets().filter((s) => s.id !== clean.id);
     list.push(clean);
     writeSnippets(list);
-    return list;
+    broadcastSnippetsChanged();
+    return readSnippets();
   });
   ipcMain.handle("snippets:delete", (_event, id: string): Snippet[] => {
-    const list = readSnippets().filter((s) => s.id !== id);
+    ensureVaultUnlocked();
+    if (String(id).startsWith("pack:")) throw new Error("包内片段为只读，可在指令包管理中禁用对应指令包");
+    const list = readUserSnippets().filter((s) => s.id !== id);
     writeSnippets(list);
-    return list;
+    broadcastSnippetsChanged();
+    return readSnippets();
+  });
+
+  ipcMain.handle("snippet-packs:list", () => packInfoList());
+  ipcMain.handle("snippet-packs:set-enabled", (_event, packId: string, enabled: boolean) => {
+    ensureVaultUnlocked();
+    const state = readPacksState();
+    if (![...builtinPacks(), ...state.imported].some((p) => p.id === packId)) {
+      throw new Error(`指令包不存在：${packId}`);
+    }
+    const set = new Set(state.enabled);
+    if (enabled) set.add(packId);
+    else set.delete(packId);
+    state.enabled = [...set];
+    writePacksState(state);
+    broadcastSnippetsChanged();
+    return packInfoList(state);
+  });
+  ipcMain.handle("snippet-packs:import", async (event, args?: { filePath?: string }) => {
+    ensureVaultUnlocked();
+    let filePath = args?.filePath || process.env.RUS_TERM_E2E_IMPORT_PACK;
+    if (!filePath) {
+      const win = BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
+      if (!win) return { ok: false, error: "窗口未就绪" };
+      const res = await dialog.showOpenDialog(win, {
+        title: "导入 JSON 指令包",
+        filters: [{ name: "RusTerm 指令包", extensions: ["json"] }],
+        properties: ["openFile"],
+      });
+      if (res.canceled || !res.filePaths[0]) return { ok: false, error: "已取消" };
+      filePath = res.filePaths[0];
+    }
+    try {
+      const stat = statSync(filePath);
+      if (stat.size > 512 * 1024) throw new Error("指令包文件不能超过 512 KB");
+      const parsed = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
+      const pack = validateImportedPack(parsed);
+      const state = readPacksState();
+      const idx = state.imported.findIndex((p) => p.id === pack.id);
+      if (idx >= 0) state.imported[idx] = pack;
+      else state.imported.push(pack);
+      // 导入后默认禁用；覆盖已有包时保留原启用状态
+      writePacksState(state);
+      broadcastSnippetsChanged();
+      return { ok: true, packId: pack.id, packs: packInfoList(state) };
+    } catch (err) {
+      return { ok: false, error: (err as Error).message || String(err) };
+    }
+  });
+  ipcMain.handle("snippet-packs:remove", (_event, packId: string) => {
+    ensureVaultUnlocked();
+    if (isBuiltinPackId(packId)) throw new Error("内置指令包不可卸载，只能禁用");
+    const state = readPacksState();
+    state.imported = state.imported.filter((p) => p.id !== packId);
+    state.enabled = state.enabled.filter((id) => id !== packId);
+    writePacksState(state);
+    broadcastSnippetsChanged();
+    return packInfoList(state);
   });
 
   ipcMain.handle("dialog:pick-files", async (event): Promise<string[]> => {
@@ -1046,6 +1133,49 @@ function defaultSnippets(): Snippet[] {
     { id: "snip-top", name: "查看最耗内存进程", command: "ps aux --sort=-%mem | head -n 10" },
     { id: "snip-ports", name: "监听端口列表", command: "ss -tulnp" },
   ];
+}
+
+type SnippetPacksState = { enabled: string[]; imported: SnippetPack[] };
+
+const snippetPacksFile = (): string => path.join(app.getPath("userData"), "snippet-packs.json");
+
+function readPacksState(): SnippetPacksState {
+  try {
+    const raw = JSON.parse(readFileSync(snippetPacksFile(), "utf8")) as Partial<SnippetPacksState>;
+    const imported: SnippetPack[] = [];
+    if (Array.isArray(raw.imported)) {
+      for (const item of raw.imported) {
+        try {
+          imported.push(validateImportedPack(item));
+        } catch {
+          // 跳过损坏的导入包
+        }
+      }
+    }
+    const enabledRaw = Array.isArray(raw.enabled) ? raw.enabled.filter((x): x is string => typeof x === "string") : null;
+    const validIds = new Set([...builtinPacks().map((p) => p.id), ...imported.map((p) => p.id)]);
+    const enabled = enabledRaw ? enabledRaw.filter((id) => validIds.has(id)) : [BUILTIN_LINUX_OPS_ID];
+    return { enabled, imported };
+  } catch {
+    return { enabled: [BUILTIN_LINUX_OPS_ID], imported: [] };
+  }
+}
+
+function writePacksState(state: SnippetPacksState): void {
+  mkdirSync(path.dirname(snippetPacksFile()), { recursive: true });
+  writeFileSync(snippetPacksFile(), JSON.stringify(state, null, 2), "utf8");
+}
+
+function packInfoList(state: SnippetPacksState = readPacksState()): SnippetPackInfo[] {
+  return [...builtinPacks(), ...state.imported].map((p) => ({
+    id: p.id,
+    name: p.name,
+    version: p.version,
+    builtin: Boolean(p.builtin),
+    ...(p.description ? { description: p.description } : {}),
+    enabled: state.enabled.includes(p.id),
+    count: p.snippets.length,
+  }));
 }
 
 // ---------- 工作区（标签 / 布局，不含口令） ----------

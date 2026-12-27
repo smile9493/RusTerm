@@ -19,6 +19,7 @@
     "src/credential-store.ts",
     "src/vault-backup.ts",
     "src/sftp-edit.ts",
-    "src/workspace-presets.ts"
+    "src/workspace-presets.ts",
+    "src/snippet-packs.ts"
   ]
 }

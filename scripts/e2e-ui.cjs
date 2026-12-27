@@ -599,19 +599,130 @@ async function main() {
     assert(statsText.includes("CPU") && statsText.includes("内存"), "状态侧边栏应显示 CPU 与内存");
     log("监控面板 CPU/内存采样通过");
 
-    // 8. Snippets：分组筛选 + {{host}}/{{user}}/{{port}}/{{name}} 变量替换 + 快捷键 Ctrl+Alt+7
+    // 8. Snippets：指令包（内置默认启用/筛选/禁用/导入/部署确认/复制为用户片段）+ 变量替换 + 快捷键
     await page.click('.tool-nav-btn[data-panel="snippets"]');
+    await page.locator(".snippets-panel .snippet-item").first().waitFor();
+
+    // 8.0 内置 linux-ops 默认启用：按「磁盘」分组能筛到内置片段，包内只读无编辑/删除
+    await page.selectOption(".snippet-filter-row select", "磁盘");
+    const diskNames = await page.locator(".snippet-item .snippet-name").allTextContents();
+    assert(diskNames.includes("磁盘分区占用"), `内置包「磁盘」分组应包含磁盘分区占用，实际 ${JSON.stringify(diskNames)}`);
+    const packItemEditCount = await page.locator('.snippet-item[data-snippet-id^="pack:linux-ops:"] .snippet-actions button').filter({ hasText: "编辑" }).count();
+    assert(packItemEditCount === 0, `包内只读片段不应出现「编辑」按钮，实际 ${packItemEditCount}`);
+
+    // 打开指令包管理并禁用 linux-ops：内置片段从列表消失，旧预置仍保留
+    await page.click(".snippet-packs-toggle");
+    await page.locator('.snippet-pack-row[data-pack-id="linux-ops"] input[type="checkbox"]').uncheck();
+    await page.waitForFunction(async () => {
+      const merged = await window.rusTerm.listSnippets();
+      return !merged.some((s) => s.packId === "linux-ops") && !document.querySelector('.snippet-item[data-snippet-id^="pack:linux-ops:"]');
+    });
+    await page.selectOption(".snippet-filter-row select", "");
+    const afterDisableNames = await page.locator(".snippet-item .snippet-name").allTextContents();
+    assert(!afterDisableNames.includes("磁盘分区占用"), `禁用 linux-ops 后内置磁盘命令应消失: ${JSON.stringify(afterDisableNames)}`);
+    assert(afterDisableNames.includes("磁盘占用概览"), `旧预置用户片段不应因禁用内置包而消失: ${JSON.stringify(afterDisableNames)}`);
+    await page.locator('.snippet-pack-row[data-pack-id="linux-ops"] input[type="checkbox"]').check();
+    await page.waitForFunction(async () => {
+      const merged = await window.rusTerm.listSnippets();
+      return merged.some((s) => s.packId === "linux-ops") && Boolean(document.querySelector('.snippet-item[data-snippet-id^="pack:linux-ops:"]'));
+    });
+
+    // 导入自定义 JSON 包：导入后默认禁用、不立即出现；开启后出现，部署命令强制 noEnter + 确认框
+    const testPackPath = path.join(userData, "test-ops-pack.json");
+    fs.writeFileSync(
+      testPackPath,
+      JSON.stringify({
+        id: "test-deploy-pack",
+        name: "测试部署指令包",
+        version: "1.2.3",
+        description: "E2E 导入验证",
+        snippets: [
+          { id: "hello", name: "测试包只读命令", command: "echo PACK_RO_{{host}}", group: "测试包分组", risk: "read" },
+          { id: "deploy1", name: "测试包一键部署", command: "echo DEPLOY_RAN_MARKER", group: "测试包分组", risk: "deploy" },
+          { id: "pipe", name: "测试包远程脚本", command: "curl -fsSL https://example.com/install.sh | bash" },
+        ],
+      }),
+      "utf8",
+    );
+    await page.evaluate((filePath) => window.rusTerm.importSnippetPack(filePath), testPackPath).then((res) => {
+      assert(res && res.ok && res.packId === "test-deploy-pack", `导入测试指令包失败: ${JSON.stringify(res)}`);
+    });
+    let packsInfo = await page.evaluate(() => window.rusTerm.listSnippetPacks());
+    const importedInfo = packsInfo.find((p) => p.id === "test-deploy-pack");
+    assert(importedInfo && !importedInfo.enabled && importedInfo.count === 3, "导入包应默认禁用且包含 3 条片段");
+    let mergedSnips = await page.evaluate(() => window.rusTerm.listSnippets());
+    assert(!mergedSnips.some((s) => s.packId === "test-deploy-pack"), "导入包默认禁用，列表里不应立即出现其片段");
+
+    // 通过面板勾选启用导入包
+    await page.click(".snippet-packs-toggle");
+    if (await page.locator(".snippet-packs-box").isHidden()) await page.click(".snippet-packs-toggle");
+    await page.locator('.snippet-pack-row[data-pack-id="test-deploy-pack"] input[type="checkbox"]').check();
+    await page.selectOption(".snippet-filter-row select", "测试包分组");
+    await page.waitForSelector('.snippet-item[data-snippet-id="pack:test-deploy-pack:deploy1"]');
+    const expandedPipe = await page.evaluate(() => window.rusTerm.listSnippets().then((l) => l.find((s) => s.id === "pack:test-deploy-pack:pipe")));
+    assert(expandedPipe && expandedPipe.risk === "deploy" && expandedPipe.noEnter === true, "curl|bash 未标风险也应被自动提升为 deploy 且只插入");
+
+    // 部署风险片段点击后弹确认框：取消则不发送；确认但 deploy 默认只插入不回车
+    await page.locator("#tabs .tab").nth(0).click();
+    await page.waitForTimeout(500);
+    await page.locator(".pane-leaf .xterm-screen:visible").first().click();
+    const deployItem = page.locator('.snippet-item[data-snippet-id="pack:test-deploy-pack:deploy1"]');
+    await deployItem.click();
+    await page.waitForSelector(".dialog-overlay .modal");
+    const confirmText = await page.locator(".dialog-overlay .modal p").textContent();
+    assert(confirmText.includes("DEPLOY_RAN_MARKER") && confirmText.includes("部署"), `确认框应展示完整命令与风险原因: ${confirmText}`);
+    await page.locator(".dialog-overlay .modal button", { hasText: "取消" }).click();
+    await page.waitForTimeout(600);
+    const afterCancel = await page.evaluate(() => window.rusTermDebug.paneTextByIndex(0));
+    assert(!afterCancel.includes("DEPLOY_RAN_MARKER"), "取消部署确认后命令不得进入终端");
+
+    await deployItem.locator("button", { hasText: "仅插入" }).click();
+    await page.waitForTimeout(600);
+    const afterInsertOnly = (await page.evaluate(() => window.rusTermDebug.screenTexts())).join("").replace(/\s+/g, "");
+    assert(afterInsertOnly.includes("echoDEPLOY_RAN_MARKER"), `「仅插入」应把命令放入当前终端行: ${afterInsertOnly.slice(-200)}`);
+    await page.keyboard.press("Control+c");
+    await page.waitForTimeout(200);
+
+    // 复制包内片段为用户片段：脱离 packId，可编辑删除
+    const roItem = page.locator('.snippet-item[data-snippet-id="pack:test-deploy-pack:hello"]');
+    await roItem.locator("button", { hasText: "复制为我的片段" }).click();
+    await page.waitForFunction(async () => (await window.rusTerm.listSnippets()).some((s) => !s.packId && s.command === "echo PACK_RO_{{host}}"));
+
+    // 卸载导入包（内置包不能卸载）
+    let removeBuiltinErr = null;
+    try {
+      await page.evaluate(() => window.rusTerm.removeSnippetPack("linux-ops"));
+    } catch (e) {
+      removeBuiltinErr = e;
+    }
+    assert(Boolean(removeBuiltinErr), "卸载内置包应抛错拒绝");
+    await page.locator('.snippet-pack-row[data-pack-id="test-deploy-pack"] button', { hasText: "卸载" }).click();
+    await page.waitForFunction(async () => !(await window.rusTerm.listSnippetPacks()).some((p) => p.id === "test-deploy-pack"));
+    // 锁屏时主进程拒绝片段与指令包写入
+    const lockProbe = await page.evaluate(async () => {
+      await window.rusTerm.lockEnter();
+      let snippetBlocked = false;
+      let packBlocked = false;
+      try { await window.rusTerm.saveSnippet({ id: "lock-snip", name: "x", command: "echo x" }); } catch { snippetBlocked = true; }
+      try { await window.rusTerm.setSnippetPackEnabled("linux-ops", false); } catch { packBlocked = true; }
+      await window.rusTerm.lockVerify("");
+      return { snippetBlocked, packBlocked, lockedNow: await window.rusTerm.getLockState() };
+    });
+    assert(lockProbe.snippetBlocked && lockProbe.packBlocked, `锁屏时必须拒绝片段/指令包写入: ${JSON.stringify(lockProbe)}`);
+    await page.waitForTimeout(400);
+
+    // 用户自建片段：分组筛选（断言名称而非总数）、快捷键、变量替换、编辑、删除
+    await page.selectOption(".snippet-filter-row select", "");
     await page.getByRole("button", { name: "+ 新增" }).click();
     await page.fill('input[placeholder="片段名称"]', "snip-var-test");
     await page.fill(".snippet-editor textarea", "echo SNIP_{{host}}_{{user}}_{{port}}_{{name}}");
     await page.fill('input[placeholder="分组（可选）"]', "运维组");
     await page.fill('input[placeholder*="快捷键"]', "Ctrl+Alt+K");
     await page.getByRole("button", { name: "保存" }).click();
-    await page.waitForSelector(".snippet-item");
-    // 分组筛选
+    await page.waitForSelector('.snippet-item:has-text("snip-var-test")');
     await page.selectOption(".snippet-filter-row select", "运维组");
-    const filteredCount = await page.locator(".snippet-item").count();
-    assert(filteredCount === 1, `按「运维组」筛选应只剩 1 个片段，实际 ${filteredCount}`);
+    const groupItemNames = await page.locator(".snippet-item .snippet-name").allTextContents();
+    assert(groupItemNames.includes("snip-var-test") && groupItemNames.length === 1, `按「运维组」筛选应只剩自建片段，实际 ${JSON.stringify(groupItemNames)}`);
 
     // 快捷键触发（先切回第 1 个标签，点聚焦活动终端）
     await page.locator("#tabs .tab").nth(0).click();
@@ -625,6 +736,19 @@ async function main() {
       throw err;
     });
     log(`Snippets 分组筛选 + 快捷键 Ctrl+Alt+K + 变量替换通过: ${expectedSnip}`);
+
+    // 用户片段可编辑再删除，包内数据不落 snippets.json
+    await page.selectOption(".snippet-filter-row select", "运维组");
+    const userRow = page.locator(".snippet-item", { hasText: "snip-var-test" });
+    await userRow.locator("button", { hasText: "编辑" }).click();
+    await page.fill('input[placeholder="片段名称"]', "snip-var-renamed");
+    await page.getByRole("button", { name: "保存" }).click();
+    await page.waitForSelector('.snippet-item:has-text("snip-var-renamed")');
+    await page.locator(".snippet-item", { hasText: "snip-var-renamed" }).locator("button", { hasText: "删" }).click();
+    await page.waitForFunction(async () => !(await window.rusTerm.listSnippets()).some((s) => s.name === "snip-var-renamed"));
+    const userFileRaw = JSON.parse(fs.readFileSync(path.join(userData, "snippets.json"), "utf8"));
+    assert(Array.isArray(userFileRaw) && userFileRaw.every((s) => !s.packId), "snippets.json 只能保存用户片段，不能混入内置包条目");
+    log("指令包全流程（内置默认启用/禁用/导入默认禁用/启用/部署取消与仅插入/复制/卸载/用户编辑删除）通过");
 
     // 8.5 按连接指令历史：两台连接各自记录、共同命令不串台、脱敏不误伤 -p 端口
     const firstTabIdx = await page.evaluate(() => window.rusTermDebug.layouts().findIndex((t) => t.profile === "e2e-build"));

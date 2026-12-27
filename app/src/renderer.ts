@@ -1,7 +1,7 @@
 import { SessionView } from "./session-view";
 import { collectLeaves, containsSession, removeLeaf, renderLayout, splitLeaf, type LayoutNode } from "./split-layout";
 import { SftpPanel } from "./sftp-panel";
-import { SnippetsPanel } from "./snippets-panel";
+import { SnippetsPanel, expandSnippetVars } from "./snippets-panel";
 import { HistoryPanel } from "./history-panel";
 import { StatsPanel } from "./stats-panel";
 import { TunnelPanel } from "./tunnel-panel";
@@ -28,6 +28,7 @@ import {
   type AuthKind,
   type BridgeApi,
   type ConnectionProfile,
+  type Snippet,
   type StoredProfileSummary,
   type WorkspaceLayout,
   type WorkspaceState,
@@ -147,7 +148,51 @@ const collapsedGroups = new Set<string>((() => {
   }
 })());
 let draggedTabId: string | null = null;
-let snippetShortcuts: Array<{ shortcut?: string; command: string; noEnter?: boolean }> = [];
+let snippetShortcuts: Snippet[] = [];
+let snippetExecInFlight = false;
+
+/** 统一片段执行入口：锁屏拒绝 → 风险/生产确认 → noEnter 或回车发送 */
+async function runSnippetCommand(snippet: Snippet, insertOnly = false): Promise<boolean> {
+  if (lockedUi || !api) return false;
+  const view = activeSessionView();
+  if (!view || view.state !== "open" || view.el.offsetParent === null) {
+    setSessionStatus("请先切换到已连接的终端窗格再执行片段");
+    return false;
+  }
+  if (snippetExecInFlight) return false;
+  const expanded = expandSnippetVars(snippet.command, {
+    host: view.profile.host,
+    user: view.profile.username ?? "",
+    port: String(view.profile.port ?? 22),
+    name: view.profile.name,
+  });
+  const noEnter = insertOnly || Boolean(snippet.noEnter) || snippet.risk === "deploy";
+  const risk = snippet.risk ?? "read";
+  const needsConfirm = !insertOnly && (risk === "mutate" || risk === "deploy" || Boolean(snippet.confirm) || (view.profile.envLevel === "prod" && risk !== "read"));
+  if (needsConfirm) {
+    snippetExecInFlight = true;
+    try {
+      const reason =
+        risk === "deploy" || risk === "mutate"
+          ? `该片段标记为「${risk === "deploy" ? "部署/远程脚本" : "系统变更"}」风险`
+          : view.profile.envLevel === "prod" && risk !== "read"
+            ? "当前会话属于生产环境（prod），非只读片段需确认"
+            : "该片段标记了执行前确认";
+      const ok = await confirmDialog(
+        "执行命令片段确认",
+        `目标主机：${view.profile.name || view.profile.host}（${view.profile.username}@${view.profile.host}:${view.profile.port ?? 22}）\n环境级别：${view.profile.envLevel || "default"}\n${reason}\n\n完整命令：\n${expanded}\n\n确定发送到当前终端吗？`,
+        noEnter ? "仅发送到终端（不回车）" : "执行",
+      );
+      if (!ok) return false;
+    } finally {
+      snippetExecInFlight = false;
+    }
+    if (lockedUi) return false;
+  }
+  view.sendCommand(noEnter ? expanded : `${expanded}\r`);
+  view.focus();
+  return true;
+}
 
 async function refreshSnippetShortcuts(): Promise<void> {
   if (!api) return;
@@ -1994,17 +2039,10 @@ window.addEventListener("keydown", (event) => {
   for (const snip of snippetShortcuts) {
     if (snip.shortcut && matchShortcut(event, snip.shortcut)) {
       const view = activeSessionView();
-      if (view?.state === "open" && view.el.offsetParent !== null) {
+      if (view?.state === "open" && view.el.offsetParent !== null && !lockedUi) {
         event.preventDefault();
         event.stopPropagation();
-        const tab = activeTab();
-        let cmd = snip.command
-          .replace(/\{\{host\}\}/g, tab?.profile.host ?? "")
-          .replace(/\{\{user\}\}/g, tab?.profile.username ?? "")
-          .replace(/\{\{port\}\}/g, String(tab?.profile.port ?? 22))
-          .replace(/\{\{name\}\}/g, tab?.profile.name ?? "");
-        if (!snip.noEnter) cmd += "\r";
-        view.sendCommand(cmd);
+        void runSnippetCommand(snip, false);
       }
       return;
     }
@@ -2220,14 +2258,9 @@ void (async () => {
   snippetsPanel = new SnippetsPanel(
     el("panel-snippets"),
     () => api,
-    (text) => {
-      const view = activeSessionView();
-      if (!view || view.state !== "open") return false;
-      view.sendCommand(text);
-      return true;
-    },
+    (snippet, insertOnly) => runSnippetCommand(snippet, insertOnly),
     () => {
-      const p = activeTab()?.profile;
+      const p = activeSessionView()?.profile ?? activeTab()?.profile;
       return {
         host: p?.host ?? "",
         user: p?.username ?? "",
@@ -2235,9 +2268,13 @@ void (async () => {
         name: p?.name ?? "",
       };
     },
-    () => activeTab()?.profile,
+    () => activeSessionView()?.profile ?? activeTab()?.profile,
     () => void refreshSnippetShortcuts(),
   );
+  api?.onSnippetsChanged(() => {
+    void snippetsPanel.refresh();
+    void refreshSnippetShortcuts();
+  });
   historyPanel = new HistoryPanel(
     el("panel-history"),
     () => api,

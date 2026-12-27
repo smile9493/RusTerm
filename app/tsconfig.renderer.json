@@ -18,6 +18,7 @@
     "src/session-view.ts",
     "src/sftp-panel.ts",
     "src/fleet-panel.ts",
+    "src/snippets-panel.ts",
     "src/history-panel.ts",
     "src/term-tools.ts",
     "src/ui-dialog.ts",

@@ -168,6 +168,8 @@ export const DEFAULT_GUARD_PATTERNS: string[] = [
   "\\biptables\\s+-F\\b",
 ];
 
+export type SnippetRisk = "read" | "mutate" | "deploy";
+
 export type Snippet = {
   id: string;
   name: string;
@@ -177,6 +179,30 @@ export type Snippet = {
   noEnter?: boolean;
   /** 快捷键字符串，如 Ctrl+Alt+1 */
   shortcut?: string;
+  /** 来源指令包 id；无则用户自建片段 */
+  packId?: string;
+  risk?: SnippetRisk;
+  /** 执行前弹确认框 */
+  confirm?: boolean;
+};
+
+export type SnippetPack = {
+  id: string;
+  name: string;
+  version: string;
+  builtin: boolean;
+  description?: string;
+  snippets: Snippet[];
+};
+
+export type SnippetPackInfo = {
+  id: string;
+  name: string;
+  version: string;
+  builtin: boolean;
+  description?: string;
+  enabled: boolean;
+  count: number;
 };
 
 export type UpdateCheckResult = {
@@ -496,6 +522,11 @@ export type BridgeApi = {
   listSnippets: () => Promise<Snippet[]>;
   saveSnippet: (snippet: Snippet) => Promise<Snippet[]>;
   deleteSnippet: (id: string) => Promise<Snippet[]>;
+  listSnippetPacks: () => Promise<SnippetPackInfo[]>;
+  setSnippetPackEnabled: (packId: string, enabled: boolean) => Promise<SnippetPackInfo[]>;
+  importSnippetPack: (filePath?: string) => Promise<{ ok: boolean; packId?: string; error?: string; packs?: SnippetPackInfo[] }>;
+  removeSnippetPack: (packId: string) => Promise<SnippetPackInfo[]>;
+  onSnippetsChanged: (cb: () => void) => void;
   pickLocalFiles: () => Promise<string[]>;
   pickSavePath: (defaultName?: string) => Promise<string | null>;
   pickLocalDirectory: (defaultName?: string) => Promise<string | null>;

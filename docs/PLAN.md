@@ -23,7 +23,7 @@ RusTerm 在 **`0.6.0`（工作区）** 阶段是一个**架构分层清晰、凭
 | 隧道与转发 | **~90%** | `-L` / `-R` / SOCKS5 `-D` / 双向 UDS 转发；`Profile.tunnels` 随连接自动拉起；独立 Profile 隧道（脱离 PTY 存在）；不随工作区盲目重放监听 | 隧道变更通知为事件推送，无流量统计图表 |
 | 服务器监控 | **~80%** | 后台 `exec` 采样 CPU（含差分利用率）/内存/磁盘/网络速率/uptime，挂接 `connectionId`，不随单个 PTY 关闭中断 | 仅适配 Linux（`/proc`） |
 | 分屏、标签与工作区 | **~92%** | 二叉树分屏共享同一底层 Connection（A2）；分隔条拖动调比例并持久化（0.15–0.85）；`Alt+方向键` 几何导航；`Ctrl+Shift+D/E` 分屏、`Ctrl+Shift+T` 恢复最近关闭标签（内存 10 条）；标签拖拽排序与分组；跨标签并行恢复与 `startupCommand` | 恢复的是「重新登录」，不是接回原 PTY 缓冲/现场 |
-| 命令片段 Snippets | **~90%** | 分组筛选、快捷键绑定（焦点在终端即可触发）、`{{host}}/{{user}}/{{port}}/{{name}}` 变量替换、仅插入/回车开关 | — |
+| 命令片段 Snippets | **~92%** | 分组筛选、快捷键绑定（焦点在终端即可触发）、`{{host}}/{{user}}/{{port}}/{{name}}` 变量替换、仅插入/回车开关；内置 Linux 运维指令包（`linux-ops` 默认启用）与本地 JSON 指令包导入/启停/卸载骨架（`snippet-packs.json`），包内片段只读、可复制为我的片段；`risk`/`confirm` 与生产非只读统一确认护栏 | 未做第三方 JS 插件运行时（无新面板 API、无在线包市场） |
 | 凭据与安全边界 | **~90%** | `connection.open` 引用计数模型；`safeStorage`（DPAPI）加密口令与私钥口令；解密只在主进程/引擎侧完成（删除渲染进程 `vault:reveal` 接口）；唯一引擎 WS 收在主进程（D），渲染进程仅持 MessagePort 二进制通道，无 token 与明文口令接口 | CSP 与 sandbox 已开；未做第三方渗透审计 |
 | 稳定性、恢复与生命周期 | **~82%** | 引擎 stdin EOF 退出防孤儿；引擎崩溃自动拉起并跨标签并行重登各窗格；支持 `tmuxMode` auto/create 自动探测并接回远端 tmux 会话（多窗格会话名固化隔离、鼠标透传），重开客户端/自愈后接回远端工作现场 | 仍为 B1 模型：引擎随客户端退出，旧本地 PTY/SSH 缓冲不续接，靠远端 tmux 恢复工作现场 |
 | 打包、测试与分发 | **~86%** | Windows NSIS + portable（0.5.0 CI 构建并从 `resources/rus-term-engine.exe` 冒烟拉起引擎）；Linux AppImage + deb（CI 构建并验证 `resources/rus-term-engine` 与无头拉起）；GitHub Release `v0.5.0` 与 `0.4.0 → 0.5.0` 检查更新实测；自包含临时 sshd UI E2E、mock/real tmux E2E 与 Python E2E（不改 `authorized_keys`）；GitHub Actions CI（Ubuntu + Windows） | 无代码签名（SmartScreen 提示）；无静默自动更新（手动下载安装）；macOS 仅预留配置无产物 |
@@ -409,6 +409,15 @@ RusTerm 目前的真实定位是：**内核协议栈扎实、重型功能齐全�
 - **Snippets**（`app/src/snippets-panel.ts`、`app/src/renderer.ts`、`app/src/shared.ts`）
   - 面板支持按 `group` 分组筛选；片段可绑定快捷键字符串（如 `Ctrl+Alt+K`），终端（包括 xterm helper textarea）聚焦时按快捷键向当前活动窗格发送。
   - 发送前替换变量 `{{host}}`、`{{user}}`、`{{port}}`、`{{name}}`，取值来自当前标签的 `ConnectionProfile`。
+
+### 命令片段指令包骨架（2026-12-27）
+
+- 数据分离：用户片段继续只存 `userData/snippets.json`（首次启动若不存在则写入旧预置 4 条作为用户片段，可编辑删除）；包开关与导入包存 `userData/snippet-packs.json`（`{ enabled, imported }`）。`snippets:list` 运行时合并「已启用包片段（`id` 形如 `pack:<packId>:<itemId>`）+ 用户片段」，包片段绝不写入 `snippets.json`。
+- 内置 `linux-ops` 包（`app/src/snippet-packs.ts`）默认启用，按系统 / 磁盘 / 进程 / 网络 / 日志 / 服务分组；只读命令可直接执行，日志与服务类默认 `noEnter` 只插入。内置包不可卸载，只可禁用。
+- JSON 导入校验：必须有 `id`（仅 `[a-zA-Z0-9._-]` 且不与内置冲突）、`name`、非空 `snippets[]`（≤200 条、每条有非空 `name`/`command`）；导入后默认禁用，用户在「片段 → 指令包」面板手动开启。支持卸载导入包，不支持卸载内置包。
+- 风险护栏：`risk: "read" | "mutate" | "deploy"` 与 `confirm: boolean`。`curl/wget ... | sh/bash` 自动识别为 `deploy`（且强制 `noEnter`）；面板单击和快捷键统一走 `runSnippetCommand`：锁屏拒绝 → `mutate`/`deploy`/`confirm`/生产非只读先弹 `confirmDialog`（展示目标主机与完整命令）→ 按 `noEnter` 或「仅插入」发送。「仅插入」同样跳过自动回车，但仍受锁屏限制。
+- 主进程锁屏期间拒绝 `snippets:save/delete` 与 `snippet-packs:set-enabled/import/remove` 写操作；主进程 `snippets:changed` 广播自动同步片段列表与快捷键表。
+- 本轮不预装第三方一键部署脚本，不做第 3 步第三方 JS 插件运行时。
 
 ### 9.4 模块三：测试、Windows Agent、更新检查与发布
 
