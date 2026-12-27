@@ -1376,8 +1376,8 @@ function registerWorkspaceIpc(): void {
 
 function createWindow(): void {
   mainWindow = new BrowserWindow({
-    width: 1180,
-    height: 760,
+    width: 1360,
+    height: 860,
     minWidth: 860,
     minHeight: 520,
     title: "RusTerm",
