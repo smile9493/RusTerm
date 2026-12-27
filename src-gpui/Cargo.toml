@@ -1,0 +1,36 @@
+[package]
+name = "rus-term-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "RusTerm 原生 GPUI 桌面客户端"
+default-run = "rus-term"
+
+[lib]
+name = "rus_term_desktop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rus-term"
+path = "src/main.rs"
+
+[dependencies]
+rus-term-core = { path = "../crates/rus-term-core" }
+rus-term-vault = { path = "../crates/rus-term-vault" }
+rus-term-view-logic = { path = "../crates/rus-term-view-logic" }
+rus-term-terminal = { path = "../crates/rus-term-terminal" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+gpui-kit = "=1.0.0"
+# gpui-kit 1.0.0 对子 crate 声明的是 >=1.0.0 范围；锁死 1.0.0 避免与 vendor gpui 0.3.0 API 漂移
+gpui-base = "=1.0.0"
+gpui-component = "=1.0.0"
+gpui-kit-assets = "=1.0.0"
+gpui_platform_windows = { package = "gpui_platform_windows", version = "=0.3.0", default-features = false, features = ["d3d11"] }
+
+[build-dependencies]
+embed-resource = "3"

@@ -513,6 +513,13 @@ impl EventListener for EventProxy {
 
 ### M0：本机工具链、Vendor 与最小窗口跑通（预计 1–2 天）
 
+> **状态（2026-12-27）：已完成并通过验收。**
+> - 本机已装 VS 2022 Build Tools（VCTools 14.44 + Win11 SDK 22621，含 `fxc.exe`）与 Rust `1.101.0` MSVC；`scripts/setup-msvc.ps1 -CheckOnly` 自检通过。
+> - `vendor/` 三件套（Argus commit `d0b2cde1e01593b53fc82116d837f223a056379c`）已入库；`gpui-component` / `gpui-base` / `gpui-kit-assets` 在 `src-gpui/Cargo.toml` 锁死 `=1.0.0`（避免范围依赖漂移到 1.1.x 后 `ScrollDelta` 变体不匹配 vendor `gpui`）。
+> - `russh`（rev `44cdd087`，`ring` 后端 + 原默认算法 feature）在本机 MSVC 2m26s 编译通过，构建日志确认**未调用 CMake / NASM / aws-lc-sys**。
+> - 窗口验收注意：Argus 定制平台默认走 DirectComposition，未接 Mica 背景时会黑屏；启动时在 `application()` 前调用 `gpui_kit::request_windows_opaque_window()`（配 `WindowBackgroundAppearance::Opaque`）后实色背景正常绘制。实机已验证 1360×860 窗口、中文渲染、Cascadia Mono 字符串、深浅色切换即时生效、标题栏拖动及最小化/最大化/还原。
+> - 门禁：`cargo build`、`cargo build --profile quick`、`cargo test -p rus-term-view-logic`、`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`node scripts/check-repo-hygiene.mjs` 全部通过。
+
 **任务清单**
 1. 编写 `scripts/setup-msvc.ps1` 下载并安装 VS 2022 Build Tools（VCTools + Win11 SDK）与 Rust `1.101.0-x86_64-pc-windows-msvc`；记录安装日志。
 2. 创建根 `Cargo.toml`、根 `rust-toolchain.toml`（`1.101.0`）、`vendor/` 三目录复制 + `vendor/PROVENANCE.md` + 根 `resources/theme.json` 初稿。

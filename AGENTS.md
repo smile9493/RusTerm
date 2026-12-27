@@ -4,7 +4,7 @@
 
 RusTerm：SSH 桌面终端。
 - **历史架构（并存期保留，M5 退役）**：方案 B，独立 Rust 引擎进程（russh + 本地 WebSocket）+ Electron/TS + xterm.js 外壳（`engine/` + `app/`）。
-- **当前主迁移方向（2026-12-27 起）**：Zed / Argus 式纯原生 Rust + GPUI Windows 桌面程序（单进程、进程内 russh、alacritty_terminal + GPUI 自绘终端网格、D3D11 渲染）。
+- **当前主迁移方向（2026-12-27 起）**：Zed / Argus 式纯原生 Rust + GPUI Windows 桌面程序（单进程、进程内 russh、alacritty_terminal + GPUI 自绘终端网格、D3D11 渲染）。**M0 已完成**：本机 MSVC 1.101.0 工具链、`vendor/` GPUI 三件套与根 workspace、4 个骨架 crate、`src-gpui` 原生窗口（1360×860 自绘标题栏、深浅色切换、`russh` ring 后端编译通过）均已落地并通过 M0 门禁。
 
 ## 目标结构
 

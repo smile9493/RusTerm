@@ -1,0 +1,11 @@
+[package]
+name = "rus-term-view-logic"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "RusTerm 纯逻辑层（不依赖 GPUI）：主题 token、分屏树、标签与守卫逻辑"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
