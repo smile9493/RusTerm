@@ -13,20 +13,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust 1.91.0
+      - name: Install Rust 1.101.0
         run: |
-          rustup toolchain install 1.91.0 --profile minimal
-          rustup default 1.91.0
+          rustup toolchain install 1.101.0 --profile minimal --component rustfmt,clippy
+          rustup default 1.101.0
 
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: engine
 
       - name: Install system & desktop dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake pkg-config clang lld llvm nasm tmux \
+            build-essential pkg-config tmux \
             openssh-server python3 xvfb libgtk-3-0 libnss3 libgbm1 libxss1 libxtst6 libatspi2.0-0 libdrm2 xdg-utils file \
           && (sudo apt-get install -y libasound2t64 || sudo apt-get install -y libasound2)
 
@@ -36,17 +34,18 @@ jobs:
           cache: npm
           cache-dependency-path: app/package-lock.json
 
-      - name: Cargo test & clippy-free build (engine + test sshd)
+      - name: Cargo fmt, clippy, test & release build (root workspace)
         run: |
-          cd engine
-          cargo test --release
-          cargo build --release
-          cargo build --release --features test-server --bin rus-term-test-sshd
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --features rus-term-core/test-server -- -D warnings
+          cargo test --release --workspace --features rus-term-core/test-server
+          cargo build --release -p rus-term-engine
+          cargo build --release -p rus-term-core --features test-server --bin rus-term-test-sshd
 
       - name: Engine E2E with temporary sshd (no authorized_keys edits)
         run: |
           chmod +x scripts/pack-linux.sh
-          bash tests/e2e/run.sh "$PWD/engine/target/release/rus-term-engine"
+          bash tests/e2e/run.sh "$PWD/target/release/rus-term-engine"
 
       - name: Pack Linux AppImage + deb
         env:
@@ -93,28 +92,22 @@ jobs:
           cache: npm
           cache-dependency-path: app/package-lock.json
 
-      - name: Install Rust toolchain (CI runner only; dev workstation stays Rust-free)
+      - name: Install Rust 1.101.0 (MSVC)
         run: |
-          rustup toolchain install 1.91.0 --profile minimal --target x86_64-pc-windows-msvc
-          rustup default 1.91.0
+          rustup toolchain install 1.101.0 --profile minimal --target x86_64-pc-windows-msvc
+          rustup default 1.101.0-x86_64-pc-windows-msvc
 
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: engine
 
-      - name: Install native build tools for aws-lc-sys
-        run: |
-          choco install nasm -y
-
-      - name: Build Windows engine & test sshd on runner
+      - name: Build Windows engine & test sshd on runner (root workspace, ring backend)
         shell: bash
         run: |
-          cd engine
-          cargo build --release --target x86_64-pc-windows-msvc
-          cargo build --release --target x86_64-pc-windows-msvc --features test-server --bin rus-term-test-sshd
-          mkdir -p ../dist
-          cp target/x86_64-pc-windows-msvc/release/rus-term-engine.exe ../dist/
-          cp target/x86_64-pc-windows-msvc/release/rus-term-test-sshd.exe ../dist/
+          cargo test --release --workspace --features rus-term-core/test-server
+          cargo build --release --target x86_64-pc-windows-msvc -p rus-term-engine
+          cargo build --release --target x86_64-pc-windows-msvc -p rus-term-core --features test-server --bin rus-term-test-sshd
+          mkdir -p dist
+          cp target/x86_64-pc-windows-msvc/release/rus-term-engine.exe dist/
+          cp target/x86_64-pc-windows-msvc/release/rus-term-test-sshd.exe dist/
 
       - name: npm ci & build renderer/main
         working-directory: app

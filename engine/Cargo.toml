@@ -29,3 +29,6 @@ russh.workspace = true
 rand = "0.10"
 tempfile = "3"
 
+[target.'cfg(unix)'.dev-dependencies]
+tokio-stream = { version = "0.1", features = ["net"] }
+

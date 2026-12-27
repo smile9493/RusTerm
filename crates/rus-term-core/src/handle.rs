@@ -200,13 +200,24 @@ async fn await_reply<T>(rx: oneshot::Receiver<Result<T, String>>) -> Result<T, S
 
 async fn run_command_loop(ctx: Arc<CoreContext>, mut cmd_rx: mpsc::UnboundedReceiver<CoreCommand>) {
     while let Some(cmd) = cmd_rx.recv().await {
-        if matches!(cmd, CoreCommand::Shutdown) {
-            ctx.shutdown().await;
-            break;
+        match cmd {
+            CoreCommand::Shutdown => {
+                ctx.shutdown().await;
+                break;
+            }
+            // 写入、缩放与交互认证回复必须在循环内顺序执行，避免 spawn 竞争导致 PTY 字节乱序。
+            cmd @ (CoreCommand::PtyWrite { .. }
+            | CoreCommand::PtyResize { .. }
+            | CoreCommand::RespondHostKey { .. }
+            | CoreCommand::RespondAuth { .. }) => {
+                crate::commands::dispatch(&ctx, cmd).await;
+            }
+            other => {
+                let ctx2 = Arc::clone(&ctx);
+                tokio::spawn(async move {
+                    crate::commands::dispatch(&ctx2, other).await;
+                });
+            }
         }
-        let ctx2 = Arc::clone(&ctx);
-        tokio::spawn(async move {
-            crate::commands::dispatch(&ctx2, cmd).await;
-        });
     }
 }

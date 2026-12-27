@@ -25,4 +25,4 @@ echo "== sync tests/e2e =="
 tar -C "$ROOT" --exclude=__pycache__ -czf - tests/e2e | "${SSH[@]}" "mkdir -p '$REMOTE' && tar -xzf - -C '$REMOTE'"
 
 echo "== run e2e on $HOST =="
-"${SSH[@]}" "chmod +x '$REMOTE/tests/e2e/run.sh' && ${SSH_ENV[*]} '$REMOTE/tests/e2e/run.sh' '$REMOTE/engine/target/release/rus-term-engine'"
+"${SSH[@]}" "chmod +x '$REMOTE/tests/e2e/run.sh' && ${SSH_ENV[*]} '$REMOTE/tests/e2e/run.sh' '$REMOTE/target/release/rus-term-engine'"

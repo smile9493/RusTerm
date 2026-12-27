@@ -1,7 +1,7 @@
 /**
  * RusTerm Electron UI 端到端验证（Phase 6 自包含版，默认 127.0.0.1:<ephemeral>）。
  *
- * 用法（Windows 开发机，先完成 npm run build 与 dist/rus-term-engine.exe、dist/rus-term-test-sshd.exe）：
+ * 用法（Windows 开发机，先完成 app 下 npm run build，并在根 workspace 构建 rus-term-engine 与 rus-term-test-sshd）：
  *   node scripts/e2e-ui.cjs
  *
  * 默认使用项目自带的临时测试 SSH 服务器 `rus-term-test-sshd`：
@@ -21,6 +21,16 @@ const repoRoot = path.resolve(__dirname, "..");
 const appDir = path.join(repoRoot, "app");
 const shotsDir = path.join(repoRoot, ".e2e-artifacts");
 fs.mkdirSync(shotsDir, { recursive: true });
+
+function testSshdBinary() {
+  const name = process.platform === "win32" ? "rus-term-test-sshd.exe" : "rus-term-test-sshd";
+  const candidates = [
+    path.join(repoRoot, "target", "debug", name),
+    path.join(repoRoot, "target", "release", name),
+    path.join(repoRoot, "dist", name),
+  ];
+  return candidates.find((p) => fs.existsSync(p)) || candidates[0];
+}
 
 function log(step) {
   console.log(`[e2e-ui] ${step}`);
@@ -83,12 +93,12 @@ function findEnginePids(rootPid) {
 
 /** 启动自包含测试 sshd，返回 { host, port, user, keyPath, rootDir, stop } */
 async function startLocalTestSshd(extraSshdEnv = {}) {
-  const bin = path.join(repoRoot, "dist", process.platform === "win32" ? "rus-term-test-sshd.exe" : "rus-term-test-sshd");
+  const bin = testSshdBinary();
   if (!fs.existsSync(bin)) {
     throw new Error(
       `缺少临时测试 SSH 服务器二进制: ${bin}\n` +
-        `请在构建机执行 cargo build --release --features test-server --bin rus-term-test-sshd 并拉回 dist/，` +
-        `或设置 RUS_TERM_TEST_HOST 使用已授权的局域网主机。`,
+        `请在本机根目录执行 cargo build -p rus-term-core --features test-server --bin rus-term-test-sshd，` +
+        `或设置 RUS_TERM_TEST_HOST 使用已授权的主机。`,
     );
   }
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "rterm-sshd-sandbox-"));
@@ -1017,7 +1027,7 @@ async function main() {
       execFileSync("ssh-keygen", ["-t", "ed25519", "-N", "", "-q", "-f", keyPath2], { stdio: "inherit" });
       const authKeys2 = path.join(sandbox2, "authorized_keys");
       fs.writeFileSync(authKeys2, fs.readFileSync(`${keyPath2}.pub`, "utf8"));
-      const sshdBin = path.join(repoRoot, "dist", process.platform === "win32" ? "rus-term-test-sshd.exe" : "rus-term-test-sshd");
+      const sshdBin = testSshdBinary();
       const tmuxProc = spawn(sshdBin, ["--port", "0", "--allow-pubkey", authKeys2, "--root", path.join(sandbox2, "sftp")], {
         env: { ...process.env, HOME: homeDir2, USERPROFILE: homeDir2, RUST_BACKTRACE: "1", RUS_TERM_TEST_SSHD_TMUX_SEED: "rusterm,extra-1" },
         stdio: ["ignore", "pipe", "pipe"],
@@ -1378,7 +1388,7 @@ async function main() {
       const home2 = path.join(keySandbox, "home");
       fs.mkdirSync(path.join(home2, ".ssh"), { recursive: true });
       fs.writeFileSync(path.join(home2, ".ssh", "config"), "StrictHostKeyChecking no\nUserKnownHostsFile /dev/null\n");
-      const binPath = path.join(repoRoot, "dist", "rus-term-test-sshd.exe");
+      const binPath = testSshdBinary();
       const sshdProc = spawn(
         binPath,
         ["--port", "0", "--allow-pubkey", authFile2, "--root", path.join(keySandbox, "root"), "--password", "kpass"],
@@ -1572,7 +1582,7 @@ async function main() {
       const genHome = path.join(genSandbox, "sshd-home");
       fs.mkdirSync(path.join(genHome, ".ssh"), { recursive: true });
       const genSshd = spawn(
-        path.join(repoRoot, "dist", "rus-term-test-sshd.exe"),
+        testSshdBinary(),
         ["--port", "0", "--root", path.join(genSandbox, "sftp-root"), "--password", "SharedPw-E2E-2026"],
         { env: { ...process.env, HOME: genHome, USERPROFILE: genHome }, stdio: ["ignore", "pipe", "pipe"] },
       );

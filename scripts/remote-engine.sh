@@ -12,7 +12,7 @@ fi
 HOST="$RTERM_BUILD_HOST"
 KEY="${RTERM_SSH_KEY:-$HOME/.ssh/id_ed25519}"
 REMOTE="${RTERM_BUILD_DIR:-~/work/RusTerm}"
-BIN="$REMOTE/engine/target/release/rus-term-engine"
+BIN="$REMOTE/target/release/rus-term-engine"
 SSH_OPTS=(-i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes)
 OUT=/tmp/rus-term-engine.out
 LOG=/tmp/rus-term-engine.log

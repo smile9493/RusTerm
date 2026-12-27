@@ -6,17 +6,17 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WITH_TEST_SSHD="${RUS_TERM_PACK_TEST_SSHD:-0}"
 
-cd "$ROOT/engine"
-cargo build --release
+cd "$ROOT"
+cargo build --release -p rus-term-engine
 if [[ "$WITH_TEST_SSHD" == "1" ]]; then
-  cargo build --release --features test-server --bin rus-term-test-sshd
+  cargo build --release -p rus-term-core --features test-server --bin rus-term-test-sshd
 fi
 
 mkdir -p "$ROOT/dist"
-cp -f "$ROOT/engine/target/release/rus-term-engine" "$ROOT/dist/rus-term-engine"
+cp -f "$ROOT/target/release/rus-term-engine" "$ROOT/dist/rus-term-engine"
 chmod +x "$ROOT/dist/rus-term-engine"
-if [[ -f "$ROOT/engine/target/release/rus-term-test-sshd" ]]; then
-  cp -f "$ROOT/engine/target/release/rus-term-test-sshd" "$ROOT/dist/rus-term-test-sshd"
+if [[ -f "$ROOT/target/release/rus-term-test-sshd" ]]; then
+  cp -f "$ROOT/target/release/rus-term-test-sshd" "$ROOT/dist/rus-term-test-sshd"
   chmod +x "$ROOT/dist/rus-term-test-sshd"
 fi
 

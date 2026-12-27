@@ -8,10 +8,11 @@ description = "RusTerm SSH / SFTP / 隧道核心库（进程内调用）"
 
 [features]
 default = []
-test-server = ["dep:rand", "dep:tokio-stream"]
+test-server = ["dep:rand", "dep:tokio-stream", "dep:serde_json"]
 
 [dependencies.tokio-stream]
 version = "0.1"
+features = ["net"]
 optional = true
 
 [dependencies]
@@ -20,7 +21,7 @@ russh-config.workspace = true
 russh-sftp.workspace = true
 bytes.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, optional = true }
 tokio.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

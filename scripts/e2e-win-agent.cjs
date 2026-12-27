@@ -16,8 +16,19 @@ const crypto = require("node:crypto");
 const { spawn, spawnSync } = require("node:child_process");
 
 const ROOT = path.resolve(__dirname, "..");
-const ENGINE_BIN = process.env.RUS_TERM_ENGINE_BIN || path.join(ROOT, "dist", "rus-term-engine.exe");
-const SSHD_BIN = process.env.RUS_TERM_TEST_SSHD_BIN || path.join(ROOT, "dist", "rus-term-test-sshd.exe");
+
+function resolveLocalBin(envName, fileName) {
+  if (process.env[envName]) return process.env[envName];
+  const candidates = [
+    path.join(ROOT, "target", "debug", fileName),
+    path.join(ROOT, "target", "release", fileName),
+    path.join(ROOT, "dist", fileName),
+  ];
+  return candidates.find((p) => fs.existsSync(p)) || candidates[0];
+}
+
+const ENGINE_BIN = resolveLocalBin("RUS_TERM_ENGINE_BIN", "rus-term-engine.exe");
+const SSHD_BIN = resolveLocalBin("RUS_TERM_TEST_SSHD_BIN", "rus-term-test-sshd.exe");
 const OPENSSH_DIR = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "OpenSSH");
 const SSH_AGENT_EXE = path.join(OPENSSH_DIR, "ssh-agent.exe");
 const SSH_ADD_EXE = path.join(OPENSSH_DIR, "ssh-add.exe");

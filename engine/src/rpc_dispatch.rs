@@ -78,6 +78,7 @@ struct PathParam {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RenameParam {
     id: String,
     old_path: String,
@@ -85,6 +86,7 @@ struct RenameParam {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RemoveParam {
     id: String,
     path: String,
@@ -178,6 +180,17 @@ pub async fn dispatch(
         }
         "session.write" => {
             if let Some(p) = parse::<WriteParam>(&req.params, &id, out_tx) {
+                if !sessions_by_id.lock().unwrap().contains_key(&p.id) {
+                    send_text(
+                        out_tx,
+                        jsonrpc::error_response(
+                            id,
+                            jsonrpc::INVALID_PARAMS,
+                            &format!("unknown session: {}", p.id),
+                        ),
+                    );
+                    return;
+                }
                 match core.pty_write(&p.id, p.data.into_bytes()) {
                     Ok(()) => ok_empty(out_tx, id),
                     Err(e) => send_text(
@@ -189,12 +202,24 @@ pub async fn dispatch(
         }
         "session.resize" => {
             if let Some(p) = parse::<ResizeParam>(&req.params, &id, out_tx) {
+                if !sessions_by_id.lock().unwrap().contains_key(&p.id) {
+                    send_text(
+                        out_tx,
+                        jsonrpc::error_response(
+                            id,
+                            jsonrpc::INVALID_PARAMS,
+                            &format!("unknown session: {}", p.id),
+                        ),
+                    );
+                    return;
+                }
                 core.pty_resize(&p.id, p.cols, p.rows).ok();
                 ok_empty(out_tx, id);
             }
         }
         "session.close" => {
             if let Some(p) = parse::<IdParam>(&req.params, &id, out_tx) {
+                sessions_by_id.lock().unwrap().remove(&p.id);
                 core.pty_close(&p.id).ok();
                 ok_empty(out_tx, id);
             }

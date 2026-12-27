@@ -14,11 +14,13 @@ KEY="${RTERM_SSH_KEY:-$HOME/.ssh/id_ed25519}"
 REMOTE="${RTERM_BUILD_DIR:-~/work/RusTerm}"
 SSH=(ssh -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes "$HOST")
 
-echo "[1/3] sync engine/ -> $HOST:$REMOTE"
-tar -C "$ROOT" --exclude=target -czf - engine | "${SSH[@]}" "mkdir -p '$REMOTE' && tar -xzf - -C '$REMOTE'"
+echo "[1/3] sync workspace manifests + vendor/ + src-gpui/ + engine/ + crates/ -> $HOST:$REMOTE"
+tar -C "$ROOT" --exclude=target -czf - \
+  Cargo.toml Cargo.lock vendor resources src-gpui engine crates |
+  "${SSH[@]}" "mkdir -p '$REMOTE' && tar -xzf - -C '$REMOTE'"
 
-echo "[2/3] cargo build --release $*"
-"${SSH[@]}" "cd '$REMOTE/engine' && cargo build --release $*"
+echo "[2/3] cargo build --release -p rus-term-engine $*"
+"${SSH[@]}" "cd '$REMOTE' && cargo build --release -p rus-term-engine $*"
 
 echo "[3/3] artifact"
-"${SSH[@]}" "ls -la '$REMOTE/engine/target/release/rus-term-engine'"
+"${SSH[@]}" "ls -la '$REMOTE/target/release/rus-term-engine'"

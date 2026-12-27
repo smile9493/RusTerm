@@ -237,8 +237,10 @@ impl Handler for SessionHandler {
         }
 
         let key = server_public_key.public_key();
+        let default_path = hostkeys::known_hosts_path().ok();
+        let target_path = self.known_hosts_path.as_ref().or(default_path.as_ref());
         let (known, changed) = hostkeys::check_at(
-            self.known_hosts_path.as_deref(),
+            target_path.map(|p| p.as_path()),
             &self.host,
             self.port,
             &key,
@@ -255,8 +257,7 @@ impl Handler for SessionHandler {
             .await;
 
         if decision.accept && decision.remember {
-            let default_path = hostkeys::known_hosts_path().ok();
-            let target = self.known_hosts_path.as_ref().or(default_path.as_ref());
+            let target = target_path;
             if let Some(path) = target
                 && let Err(err) = hostkeys::remember_at(path, &self.host, self.port, &key, changed)
             {

@@ -166,9 +166,9 @@ function engineCandidates(): string[] {
   return [
     ...packaged,
     process.env.RUS_TERM_ENGINE ?? "",
-    path.join(root, "engine", "target", "x86_64-pc-windows-msvc", "release", "rus-term-engine.exe"),
-    path.join(root, "engine", "target", "release", "rus-term-engine"),
-    path.join(root, "engine", "target", "release", "rus-term-engine.exe"),
+    path.join(root, "target", "release", exe),
+    path.join(root, "target", "debug", exe),
+    path.join(root, "target", "x86_64-pc-windows-msvc", "release", exe),
     path.join(root, "dist", exe),
   ];
 }
