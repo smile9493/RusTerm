@@ -2,68 +2,78 @@
 
 ## 项目定位
 
-RusTerm：基于 russh（Rust SSH 内核）+ TypeScript 前端的桌面 SSH 终端。
-架构为**方案 B：独立 Rust 引擎进程 + Electron/TS 外壳**。
+RusTerm：SSH 桌面终端。
+- **历史架构（并存期保留，M5 退役）**：方案 B，独立 Rust 引擎进程（russh + 本地 WebSocket）+ Electron/TS + xterm.js 外壳（`engine/` + `app/`）。
+- **当前主迁移方向（2026-12-27 起）**：Zed / Argus 式纯原生 Rust + GPUI Windows 桌面程序（单进程、进程内 russh、alacritty_terminal + GPUI 自绘终端网格、D3D11 渲染）。
 
 ## 目标结构
 
 ```
 RusTerm/
-  engine/        # Rust 引擎：russh 封装，本地 WebSocket 服务（SSH 连接/认证/PTY/转发）
-  app/           # Electron + TypeScript + xterm.js 前端（主进程拉起引擎子进程）
-  docs/          # 规划、协议与界面风格（PLAN.md、PROTOCOL.md、STYLE.md）
+  src-gpui/               # 目标原生 GPUI 桌面端（rus-term.exe 主程序）
+  crates/                 # rus-term-core（SSH/SFTP/隧道核心）、rus-term-vault、rus-term-view-logic、rus-term-terminal
+  vendor/                 # 来自 Argus 的 gpui / gpui_platform_windows / gpui_renderer_d3d11（D3D11 定制补丁版）
+  engine/                 # 并存期保留：薄 WS JSON-RPC 壳（复用 rus-term-core），M5 删除
+  app/                    # 并存期保留：旧 Electron + TS 前端（行为对照基准，冻结新功能），M5 删除
+  docs/                   # GPUI_MIGRATION_PLAN.md（主路线）、PLAN.md、PROTOCOL.md、STYLE.md
 ```
 
 ## 硬性约束
 
-1. **本机（Windows 开发机）不安装 Rust 工具链、不跑 cargo**。所有 Rust 编译在 LAN 构建机完成，`target/` 等中间产物只留在构建机上。
-2. 构建机：`root@192.168.2.227`（Debian 13 trixie，8C/7.8G/206G），SSH 密钥 `~/.ssh/rterm_1panel`，连接参数 `-o IdentitiesOnly=yes -o BatchMode=yes`。
-   - 内核源码：`/root/work/russh`（Eugeny/russh v0.67.1，commit `44cdd087752f990b02e32ed6558c39050d3bc715`）
-   - Rust：rustup，1.91.0（russh `rust-toolchain.toml` 固定）+ stable；crates 镜像 rsproxy.cn（`/root/.cargo/config.toml`）
-   - 系统依赖：build-essential、cmake、pkg-config（aws-lc-rs 编译必需）
-3. 密钥、口令、私钥**不入库、不进日志、不写进文档**；示例配置只写占位符。
-4. 产物二进制通过 scp 拉回本机；不在仓库里提交二进制。
+1. **本机（Windows 开发机）允许并已获准安装 Rust 工具链（1.101.0-x86_64-pc-windows-msvc）与 MSVC Build Tools，允许本机直接运行 cargo 编译与测试**。原生 GPUI 版本一律本机 MSVC 构建。
+2. **本仓库托管在公开 GitHub**：所有提交进仓库的文件（包括 `AGENTS.md`、脚本、测试、文档、commit message）**禁止包含真实内网 IP/主机名、真实私钥文件名、口令/token、个人绝对路径（如 `C:\Users\<真名>`、本机代码盘根目录绝对路径）或本机私有配置**。本机私有的 Argus 路径、旧远程构建机连接信息写在不入库的 `AGENTS.local.md`（已在 `.gitignore` 忽略，若存在则开工前读取）或环境变量 `RTERM_BUILD_HOST` / `RTERM_SSH_KEY`。
+3. 密钥、口令、私钥**不入库、不进日志、不写进文档**；示例 IP 只用 RFC 5737 保留段（`192.0.2.x` / `198.51.100.x` / `203.0.113.x`）或 `example.invalid`；测试一律用自包含临时 `test_sshd`。
+4. 不在仓库里提交编译产物二进制（`target/`、`dist/`、`*.exe` 等不入库）；原生 vendor 纯源码除外。安装包只上传 GitHub Release 附件，绝不提交进 Git。
+5. **代码风格与反冗余硬规则**见 `docs/DEVELOPMENT.md`：普通 Rust 文件 ≤ 400 行（硬上限 800 行）、函数 ≤ 100 行、行宽 ≤ 120 字符；禁止死代码、注释掉的旧实现、散落的魔法色值和提前抽象。
 
-## 远程构建流程
+## Git 提交、合并与推送纪律
 
-1. 本机改代码 → `git push`（`https://github.com/smile9493/RusTerm.git`，`main` 分支）
-2. 构建机同步：`git clone/pull`，或未推送改动用 tar + scp 上传到 `/root/work/`
-3. SSH 触发编译，长任务用 `nohup ... > build.log 2>&1 &` + 轮询日志
-4. `scp` 拉回产物
+- **一个 commit 一件事**：Conventional Commits 英文标题（≤72 字符），格式化/重命名与功能逻辑改动分开提交；严禁 `git add -A` 后不看 diff 直接 commit，必须逐个核对 `git add <路径>` 并检查 `git diff --staged`。
+- **commit 前跑卫生检查**：执行 `node scripts/check-repo-hygiene.mjs --staged`，拦截私钥、token、内网 IP、个人路径与二进制；改了 Rust 时跑 `cargo fmt --all --check` 与 `cargo clippy --workspace --all-targets -- -D warnings`。
+- **该合并工作区就合并，不必频繁 push**：开发过程中在本机正常 commit、整理本地分支、把工作区收干净；**不要求每次改动都 push 到公开远程**。只在阶段里程碑完成、提 PR/合入 `main`、或需要备份时推送。
+- **合入 `main` 前先整理**：把分支上的 `wip`/`fix` 零散提交在本地整理（rebase/squash）成少量清晰的逻辑提交，通过 PR 或本地 `--no-ff` 合并到 `main`；**绝不 force push 改写公开 `main` 历史**。
 
-示例（在本机 Git Bash 执行）：
+### 原生 GPUI 迁移铁律（详见 `docs/GPUI_MIGRATION_PLAN.md`）
 
-```bash
-SSH="ssh -i ~/.ssh/rterm_1panel -o IdentitiesOnly=yes -o BatchMode=yes root@192.168.2.227"
-$SSH 'cd /root/work/RusTerm && git pull && cd engine && cargo build --release'
+- **动手写原生代码前先读 `docs/GPUI_MIGRATION_PLAN.md`**，严格按 M0 → M5 阶段门禁推进，不跳阶段摊大饼。
+- GPUI 依赖使用仓库内 `vendor/` 的 Argus 定制三件套（`gpui` 0.3.0、`gpui_platform_windows` 0.3.0、`gpui_renderer_d3d11` 0.3.0，`[patch.crates-io]` 指向 `vendor/...`）+ `gpui-kit = "=1.0.0"`；**禁止写 `path = "../Argus/..."` 引用兄弟目录**。
+- 原生版只做 Windows x64；终端解析用 `alacritty_terminal`（vendored 源码核对后锁版本），绘制由 GPUI 自绘。
+- 原生版进程内调用 `rus-term-core`（Tokio 后台线程 + async channel 回传 UI），**不再使用 WebSocket / JSON-RPC / token / 子进程守护**；WS 只保留在并存期 `engine/` 薄壳供旧 Electron 使用。
+- 原生代码中**不得新增对 Electron 的依赖或内嵌 WebView 面板**；纯逻辑放 `rus-term-view-logic` / `rus-term-terminal` / `rus-term-vault`（不依赖 GPUI），便于单测。
+- 开发与自动化测试默认使用隔离数据目录（`RUS_TERM_DATA_DIR` 或 `--data-dir`，debug 默认 `%LOCALAPPDATA%\RusTermDev`），不要直接污染真实 `%APPDATA%\RusTerm`；导入旧数据只读不写旧密文。
+
+## 本机开发与可选远程构建流程
+
+原生 GPUI 版本与并存期引擎均支持**本机 MSVC 直接构建**（首选）：
+
+```powershell
+# 引擎与测试（并存期）
+cargo build --manifest-path engine/Cargo.toml
+# 原生 GPUI 桌面端（M0 建立根 workspace 后）
+cargo build --profile quick
+cargo test --workspace
 ```
 
-Windows 目标交叉编译（已配置可用）：
+旧流程需要 Linux 构建机时，连接参数只从环境变量读取（不要把真实 IP/密钥名写进任何入库文件；本机参数见本地 `AGENTS.local.md`）：
 
 ```bash
-# 一次性环境准备（构建机）
-rustup target add x86_64-pc-windows-msvc        # 必须在 engine/ 目录内执行，才会装到 1.91.0
-apt-get install -y clang lld llvm nasm          # cc-rs 需要 llvm-ar，aws-lc-sys 需要 nasm
-cargo install cargo-xwin
-
-# 每次构建（首次会自动下载 MSVC CRT/SDK 到 ~/.cache/xwin）
-cd /root/work/RusTerm/engine && cargo xwin build --release --target x86_64-pc-windows-msvc
-
-# 拉回本机（dist/ 已在 .gitignore 中，主进程按此路径查找）
-scp -i ~/.ssh/rterm_1panel root@192.168.2.227:/root/work/RusTerm/engine/target/x86_64-pc-windows-msvc/release/rus-term-engine.exe dist/
+export RTERM_BUILD_HOST="user@build.example"   # 必填，不设则脚本拒绝执行
+export RTERM_SSH_KEY="$HOME/.ssh/id_ed25519"
+scripts/build-engine.sh                        # 同步 engine 到构建机编译
+scripts/test-engine.sh                         # 编译并在构建机跑 E2E
+scripts/remote-engine.sh                       # 启动远端引擎并通过 SSH 隧道映射到本机
 ```
 
-坑位记录：`rustup target add` 在仓库外执行只会装进默认工具链（stable），而 `engine/rust-toolchain.toml` 固定 1.91.0，缺失 std 会报 `E0463 can't find crate for core`。
+`scripts/build-engine.sh` / `test-engine.sh` / `remote-engine.sh` 支持用 `RTERM_BUILD_DIR` 覆盖远端目录（默认 `~/work/RusTerm`）。
 
 ## 约定
 
-- 提交信息：Conventional Commits，英文，一个提交一件事（如 `feat(engine): open ssh session`、`docs: add plan`）
-- 文档用中文；代码标识符、协议字段用英文
-- Rust：edition 2024，toolchain 1.91.0（与 russh 对齐）；错误处理 `thiserror`/`anyhow`；日志 `tracing`
-- TS：strict；Electron + xterm.js；Node 24 / npm
-- 引擎 ↔ 前端：WebSocket over `127.0.0.1`（随机端口，端口经 stdout 告知主进程），JSON-RPC 控制消息 + 二进制帧承载 PTY 数据
-- 不提前抽象：按 `docs/PLAN.md` 阶段推进，先跑通「连接 → 打字 → resize → 断开」
-- 界面风格跟随 Argus 应用视觉体系，细则见 `docs/STYLE.md`；改 UI 前先读该文档，不另起配色
+- 文档与代码注释用中文；代码标识符、协议字段用英文；commit message 用英文
+- Rust：edition 2024，原生 workspace toolchain 1.101.0（GPUI vendor 要求 ≥1.100.0）；错误处理 `thiserror`/`anyhow`；日志 `tracing`
+- TS（仅并存期旧 `app/` 维护）：strict；Electron + xterm.js；Node 24 / npm
+- 原生 UI ↔ SSH 核心：同进程 Rust 类型化 API + Tokio channel（后台 Tokio Runtime 不阻塞 GPUI 前台）；并存期旧链路才走 WebSocket JSON-RPC
+- 不提前抽象：按 `docs/GPUI_MIGRATION_PLAN.md` 的 M0–M5 阶段推进，先跑通「原生窗口 + 单连接终端垂直切片」
+- 界面风格跟随 Argus 应用视觉体系，细则见 `docs/STYLE.md`；改原生 UI 前先读该文档并落为 `resources/theme.json` token，不另起配色
 
 ## 当前状态（2026-12-26）
 
@@ -82,7 +92,7 @@ scp -i ~/.ssh/rterm_1panel root@192.168.2.227:/root/work/RusTerm/engine/target/x
   - 隧道与转发（`engine/src/tunnels.rs`）：本地 `direct-tcpip`（`-L`）、远端 `tcpip_forward`（`-R`）、动态 SOCKS5（`-D`，RFC 1928 基于 `direct-tcpip`）、双向 Unix socket 转发；右侧「隧道」面板管理
   - 服务器监控（`engine/src/stats.rs`）：后台 `session.exec` 采样 `/proc`（CPU/内存/磁盘/网络速率/uptime），推送 `server.stats`，不影响交互终端
   - 前端：连接口令与私钥口令 `safeStorage` 加密持久化、二叉树分屏（`split-layout.ts`）、Snippets 命令片段、应用内浅/深/跟随系统主题切换 + Argus/One Dark/Solarized 配色、终端搜索（`Ctrl+F`）、右侧四面板工具栏（SFTP / 隧道 / 监控 / 片段）
-  - 测试：`tests/e2e/test_stage3.py`（引擎 WS 层）与 `node scripts/e2e-ui.cjs`（Windows 本机 Playwright 驱动 Electron 全流程，SSH 密钥默认取 `~/.ssh/rterm_1panel`，可用 `RTERM_SSH_KEY` 覆盖）
+  - 测试：`tests/e2e/test_stage3.py`（引擎 WS 层）与 `node scripts/e2e-ui.cjs`（Windows 本机 Playwright 驱动 Electron 全流程，默认自包含 `test_sshd`；仅显式指定 `RUS_TERM_TEST_HOST` 时连外部主机，密钥用 `RTERM_SSH_KEY` 指定）
  - Phase 4 完成（0.2.0）：打包态从 `resources/rus-term-engine.exe` 拉起引擎；引擎崩溃后自动重连并按原配置重新登录各窗格（保留分屏树）；退出后用 `userData/workspace.json` 恢复标签与分屏布局（不含口令、不保留回滚、不重放隧道）；`electron-builder` 产出未签名 NSIS 安装包与便携版（`scripts/pack-win.ps1`）
  - Phase 5 完成（0.2.1，2026-12-26，工作区未提交）：止血基线（`runPackagedSmoke`、逐窗格自愈回显断言、`connections.json` UUID 主键迁移、二进制 `0x01` 键盘帧、ProxyCommand 引号切分）→ A2 Connection 解耦（`connection.open/close`、引用计数、唯一 keepalive、PTY/SFTP/隧道/监控挂 `connectionId`）→ C 隧道/SFTP 一级化（Profile.tunnels 自动隧道、独立 Profile 隧道、SFTP 按 connectionId 缓存）→ D 唯一 WS 收到主进程（`engine-bridge.ts` + `MessageChannelMain` 合批传输，删除 token 与明文口令接口）
 - Phase 6 完成（0.4.0，2026-12-26）：分屏比例拖动/Alt 切窗格/`Ctrl+Shift+T`（分屏改 `Ctrl+Shift+D/E`）、OSC 标题/标签拖拽/分组/并行恢复/`startupCommand`、WebGL 回退与 scrollback/复制粘贴/会话日志、SFTP 拖拽/目录递归/同名冲突/历史、Snippets 分组快捷键变量；测试改自包含临时 sshd（`engine/src/bin/test_sshd.rs` + `tests/e2e/sshd_fixture.py`，不碰 `authorized_keys`），Windows Agent 命名管道实测 `scripts/e2e-win-agent.cjs`；检查更新与 Windows NSIS/portable + Linux AppImage/deb 打包 CI（macOS 仅预留配置）

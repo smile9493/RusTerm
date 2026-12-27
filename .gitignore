@@ -5,32 +5,110 @@ dist-ssr/
 target/
 *.local
 app/release/
+cargo-xwin/
 
-# logs
+# rust / cross-compile caches
+*.rs.bk
+.rust-analyzer/
+
+# logs & coverage
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
 *.log
+*.pdb
+coverage/
 
-# env & secrets
+# env & secrets (never commit real credentials or private keys)
 .env
 .env.*
 !.env.example
 *.pem
 *.key
+*.ppk
+*.p12
+*.pfx
+*.der
+id_rsa*
+id_ed25519*
+id_ecdsa*
+id_dsa*
+*_rsa
+*_ed25519
+!*_rsa.pub
+!*_ed25519.pub
+known_hosts*
+authorized_keys*
+# keep the app's in-repo ssh known_hosts logic unit tests (pure rust source)
+!engine/src/hostkeys.rs
+!crates/**/src/hostkeys.rs
+
+# local runtime / personal data (never commit user profile data)
+connections.json
+credentials.json
+workspace.json
+command-history.json
+settings.json
+Local State
+native-vault.json
+rusterm-backup-*.json
+keys/*.bin
+AGENTS.local.md
+local-overrides.md
+# argus license overrides (any local untracked files ending .local are already ignored)
+
+# personal tool configs / local run scripts
+.local/
+local-scripts/
+
+# native vendor shaders/cache (only when explicitly precompiled for cross builds, off by default)
+shader-cache/
 
 # editor / OS
 .vscode/*
 !.vscode/extensions.json
 .idea/
+.zed/
+.cursor/*.local
+*.sublime-*
 .DS_Store
 Thumbs.db
+desktop.ini
+$RECYCLE.BIN/
 
-# temp
+# temp & archives
 .tmp/
+tmp/
+*.tmp
+*.bak
+*.orig
+*.swp
+*.zip
+*.7z
+*.tar
+*.tar.gz
+*.tgz
+*.exe
+*.dll
+*.lib
+*.exp
+*.msi
+*.AppImage
+*.deb
+# small app icons are allowed in build/resources directories
+!app/build/*.ico
+!resources/icons/*.ico
+
+# test / e2e artifacts
 .e2e-artifacts/
+sftp-edit-cache/
+session-logs/
+run-logs/
 
 # python tests
 __pycache__/
 *.pyc
+.pytest_cache/
+.venv/
+venv/
