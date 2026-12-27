@@ -1,0 +1,12 @@
+[package]
+name = "rus-term-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "RusTerm SSH / SFTP / 隧道核心库（进程内调用）"
+
+[dependencies]
+russh.workspace = true
+tokio.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,52 @@
+{
+  "fonts": {
+    "sans": ["Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI"],
+    "mono": ["Cascadia Mono", "Cascadia Code", "Consolas"]
+  },
+  "fontSize": 13,
+  "lineHeight": 1.4,
+  "window": {
+    "title": "RusTerm",
+    "width": 1360,
+    "height": 860,
+    "minWidth": 960,
+    "minHeight": 640
+  },
+  "titleBarHeight": 48,
+  "light": {
+    "accent": "#0067c0",
+    "onAccent": "#ffffff",
+    "ink": "#1b1c22",
+    "ink2": "#5b5f6d",
+    "ink3": "#8e92a0",
+    "windowBg": "#f3f3f3",
+    "layer": "#ffffff80",
+    "layerStrong": "#ffffffc7",
+    "hover": "#0000000a",
+    "stroke": "#00000013",
+    "strokeStrong": "#00000024",
+    "control": "#ffffffb8",
+    "controlHover": "#fafafa8c",
+    "dialog": "#fafafc",
+    "danger": "#c42b1c",
+    "success": "#1f9d55"
+  },
+  "dark": {
+    "accent": "#4cc2ff",
+    "onAccent": "#00213b",
+    "ink": "#f1f2f6",
+    "ink2": "#a9adbb",
+    "ink3": "#6f7384",
+    "windowBg": "#202020",
+    "layer": "#ffffff09",
+    "layerStrong": "#ffffff0f",
+    "hover": "#ffffff0b",
+    "stroke": "#ffffff12",
+    "strokeStrong": "#ffffff1f",
+    "control": "#ffffff0f",
+    "controlHover": "#ffffff16",
+    "dialog": "#2b2b2b",
+    "danger": "#ff6a5c",
+    "success": "#4fd18b"
+  }
+}

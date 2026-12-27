@@ -1,0 +1,9 @@
+[package]
+name = "rus-term-terminal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "RusTerm 终端模型与渲染辅助（基于 alacritty_terminal）"
+
+[dependencies]

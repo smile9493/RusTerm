@@ -1,0 +1,9 @@
+[package]
+name = "rus-term-vault"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "RusTerm 凭据保管库与 Electron safeStorage 迁移解密"
+
+[dependencies]
