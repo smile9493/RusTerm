@@ -33,7 +33,7 @@ pub enum TermKey {
 pub fn encode_key(key: TermKey, mods: Modifiers, mode: TermMode) -> Option<Vec<u8>> {
     let mut seq = match key {
         TermKey::Char(c) => encode_char(c, mods.ctrl),
-        TermKey::Enter => vec![if mods.alt { 0x1b } else { b'\r' }],
+        TermKey::Enter => vec![b'\r'],
         TermKey::Backspace => {
             let code = if mods.ctrl { 0x08 } else { 0x7f };
             prefixed(vec![code], mods.alt)

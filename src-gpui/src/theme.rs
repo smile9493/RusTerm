@@ -9,7 +9,14 @@ pub fn color(hex: &str) -> Hsla {
     Rgba { r, g, b, a }.into()
 }
 
+/// 将 `#RRGGBB` 转为终端快照使用的 `0xRRGGBB`。
+pub fn rgb_u32(hex: &str) -> u32 {
+    let s = hex.trim_start_matches('#');
+    u32::from_str_radix(&s[..s.len().min(6)], 16).unwrap_or(0)
+}
+
 /// 已解析的浅/深主题调色板与字体配置。
+#[derive(Clone)]
 pub struct AppTheme {
     pub light: Palette,
     pub dark: Palette,

@@ -15,16 +15,14 @@ path = "src/lib.rs"
 name = "rus-term"
 path = "src/main.rs"
 
-[dependencies]
-rus-term-core = { path = "../crates/rus-term-core" }
-rus-term-vault = { path = "../crates/rus-term-vault" }
-rus-term-view-logic = { path = "../crates/rus-term-view-logic" }
-rus-term-terminal = { path = "../crates/rus-term-terminal" }
+[target.'cfg(windows)'.dependencies]
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-
-[target.'cfg(windows)'.dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+rus-term-core = { path = "../crates/rus-term-core" }
+rus-term-view-logic = { path = "../crates/rus-term-view-logic" }
+rus-term-terminal = { path = "../crates/rus-term-terminal" }
 gpui-kit = "=1.0.0"
 # gpui-kit 1.0.0 对子 crate 声明的是 >=1.0.0 范围；锁死 1.0.0 避免与 vendor gpui 0.3.0 API 漂移
 gpui-base = "=1.0.0"
@@ -32,5 +30,5 @@ gpui-component = "=1.0.0"
 gpui-kit-assets = "=1.0.0"
 gpui_platform_windows = { package = "gpui_platform_windows", version = "=0.3.0", default-features = false, features = ["d3d11"] }
 
-[build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"

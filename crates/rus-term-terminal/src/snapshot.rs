@@ -61,6 +61,7 @@ pub struct TermSnapshot {
     pub default_bg: u32,
     pub default_fg: u32,
     pub display_offset: usize,
+    pub history_size: usize,
     pub alt_screen: bool,
 }
 
@@ -162,6 +163,7 @@ pub(crate) fn build_snapshot<T: EventListener>(
         default_bg: palette.background,
         default_fg: palette.foreground,
         display_offset: content.display_offset,
+        history_size: term.grid().history_size(),
         alt_screen: content.mode.contains(TermMode::ALT_SCREEN),
     }
 }

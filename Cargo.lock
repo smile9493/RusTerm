@@ -6505,10 +6505,10 @@ dependencies = [
  "gpui_platform_windows",
  "rus-term-core",
  "rus-term-terminal",
- "rus-term-vault",
  "rus-term-view-logic",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -6526,6 +6526,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-stream",
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",

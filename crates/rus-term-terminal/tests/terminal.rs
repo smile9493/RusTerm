@@ -9,6 +9,8 @@ fn key_combinations_encode_expected_sequences() {
     let mode = Default::default();
     assert_eq!(encode_key(TermKey::Char('a'), none, mode).unwrap(), b"a");
     assert_eq!(encode_key(TermKey::Enter, none, mode).unwrap(), b"\r");
+    let alt = Modifiers { alt: true, ..none };
+    assert_eq!(encode_key(TermKey::Enter, alt, mode).unwrap(), b"\x1b\r");
     assert_eq!(encode_key(TermKey::Backspace, none, mode).unwrap(), b"\x7f");
 
     let ctrl = Modifiers { ctrl: true, ..none };
