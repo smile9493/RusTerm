@@ -71,7 +71,7 @@
 
 ```json
 {
-  "host": "192.168.2.10",
+  "host": "192.0.2.10",
   "port": 22,
   "username": "root",
   "auth": {"type": "password", "password": "..."},
@@ -84,7 +84,7 @@
 字段含义与下方 `session.open` 的同名参数一致（`auth` / ssh config / ProxyJump / ProxyCommand 等）。成功返回：
 
 ```json
-{"connectionId": "0a99...", "id": "0a99...", "target": "root@192.168.2.10:22"}
+{"connectionId": "0a99...", "id": "0a99...", "target": "root@192.0.2.10:22"}
 ```
 
 - 每条 Connection **只运行一个 keepalive 任务**，周期推送 `connection.latency`（同时推送 `connection.disconnected` 表示底层连接断开；兼容旧测试另发 `session.latency`）。
@@ -102,7 +102,7 @@
 {
   "id": "s1",
   "connectionId": "0a99-...",
-  "host": "192.168.2.10",
+  "host": "192.0.2.10",
   "port": 22,
   "username": "root",
   "auth": {"type": "password", "password": "..."},
@@ -133,7 +133,7 @@
 成功结果：
 
 ```json
-{"id": 2, "result": {"id": "s1", "channel": 1, "connectionId": "0a99-...", "target": "root@192.168.2.10:22"}}
+{"id": 2, "result": {"id": "s1", "channel": 1, "connectionId": "0a99-...", "target": "root@192.0.2.10:22"}}
 ```
 
 `channel` 为引擎分配的 u32 通道号（用于二进制帧，从 1 开始递增）。失败返回 `-32000`（`message` 说明 connect / auth / pty 哪一步失败）。
@@ -173,7 +173,7 @@
 
 ```json
 {"event": "hostkey.verify", "data": {
-  "id": "s1:hk:1", "sessionId": "s1", "host": "192.168.2.10", "port": 22,
+  "id": "s1:hk:1", "sessionId": "s1", "host": "192.0.2.10", "port": 22,
   "fingerprint": "SHA256:...", "algorithm": "ssh-ed25519",
   "known": false, "changed": false
 }}

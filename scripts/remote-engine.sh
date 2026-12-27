@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
-# 在 LAN 构建机上启动 engine，并通过 SSH 隧道映射到本机同号端口（Phase 2 前端联调用）
-# 用法: scripts/remote-engine.sh   （Ctrl-C 关闭隧道并停止远端 engine）
-# 然后另开终端: cd app && RUS_TERM_ENGINE_PORT=<端口> npm start
+# 在远程 Linux 构建机上启动 engine 并通过 SSH 隧道映射到本机同号端口（可选旧流程联调用）
+# 用法: RTERM_BUILD_HOST=user@build.example scripts/remote-engine.sh（Ctrl-C 关闭隧道并停止远端 engine）
 # 注意: known_hosts 与 privateKeyPath 均按构建机上的路径解析
 set -euo pipefail
 
-HOST="${RTERM_BUILD_HOST:-root@192.168.2.227}"
-KEY="${RTERM_SSH_KEY:-$HOME/.ssh/rterm_1panel}"
-REMOTE="${RTERM_BUILD_DIR:-/root/work/RusTerm}"
+if [[ -z "${RTERM_BUILD_HOST:-}" ]]; then
+  echo "error: 请先设置环境变量 RTERM_BUILD_HOST（如 user@build.example）" >&2
+  exit 1
+fi
+
+HOST="$RTERM_BUILD_HOST"
+KEY="${RTERM_SSH_KEY:-$HOME/.ssh/id_ed25519}"
+REMOTE="${RTERM_BUILD_DIR:-~/work/RusTerm}"
 BIN="$REMOTE/engine/target/release/rus-term-engine"
 SSH_OPTS=(-i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes)
 OUT=/tmp/rus-term-engine.out

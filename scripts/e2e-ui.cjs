@@ -7,7 +7,7 @@
  * 默认使用项目自带的临时测试 SSH 服务器 `rus-term-test-sshd`：
  *  - 监听 127.0.0.1 随机高位端口
  *  - 临时 ed25519 密钥对 + 独立临时 known_hosts / authorized_keys（沙盒内）
- *  - 完全不修改开发者机器或构建机的 ~/.ssh/authorized_keys，也不连接 192.168.2.227
+ *  - 完全不修改任何真实机器的 ~/.ssh/authorized_keys
  * 仅当显式设置 RUS_TERM_TEST_HOST 时才连接指定局域网主机（用 RTERM_SSH_KEY 已授权的密钥做手工回归）。
  */
 const { _electron: electron } = require("../app/node_modules/playwright-core");
@@ -305,7 +305,7 @@ async function main() {
       host: externalHost,
       port: Number(process.env.RUS_TERM_TEST_PORT || 22),
       user: process.env.RUS_TERM_TEST_USER || "root",
-      keyPath: process.env.RTERM_SSH_KEY || path.join(os.homedir(), ".ssh", "rterm_1panel"),
+      keyPath: process.env.RTERM_SSH_KEY || path.join(os.homedir(), ".ssh", "id_ed25519"),
       rootDir: `/tmp/rterm-ui-e2e-${process.pid}`,
     };
     log(`使用 RUS_TERM_TEST_HOST=${target.host}（仅显式指定时走局域网主机，不改 authorized_keys）`);

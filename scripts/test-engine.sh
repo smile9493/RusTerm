@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
-# 一键：同步 engine 到构建机编译 → 同步 tests/e2e → 在构建机上跑 E2E（本机不装 Rust）
-# 可选环境变量 TEST_SSH_PW 传入口令可额外测口令认证；不传则只测密钥认证。
+# 一键：同步 engine 到远程 Linux 构建机编译并跑 E2E（可选旧流程）
+# 需先设置 RTERM_BUILD_HOST；可选 TEST_SSH_PW 传入口令测试口令认证。
 set -euo pipefail
 
+if [[ -z "${RTERM_BUILD_HOST:-}" ]]; then
+  echo "error: 请先设置环境变量 RTERM_BUILD_HOST（如 user@build.example）" >&2
+  exit 1
+fi
+
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-HOST="${RTERM_BUILD_HOST:-root@192.168.2.227}"
-KEY="${RTERM_SSH_KEY:-$HOME/.ssh/rterm_1panel}"
-REMOTE="${RTERM_BUILD_DIR:-/root/work/RusTerm}"
+HOST="$RTERM_BUILD_HOST"
+KEY="${RTERM_SSH_KEY:-$HOME/.ssh/id_ed25519}"
+REMOTE="${RTERM_BUILD_DIR:-~/work/RusTerm}"
 SSH=(ssh -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes "$HOST")
 SSH_ENV=()
 
