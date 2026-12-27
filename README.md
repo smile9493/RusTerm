@@ -1,82 +1,64 @@
 # RusTerm
 
-基于 [russh](https://github.com/Eugeny/russh)（Rust SSH 内核）+ TypeScript 前端的桌面 SSH 终端。
+基于 [russh](https://github.com/Eugeny/russh)（Rust SSH 内核）的桌面 SSH 终端。
+
+> **正在迁移为纯原生 Rust + GPUI 桌面应用**（Zed / Argus 风格，Windows D3D11 自绘终端）。完整迁移路线见 [`docs/GPUI_MIGRATION_PLAN.md`](docs/GPUI_MIGRATION_PLAN.md)。并存期内现有 Electron + xterm.js 外壳继续可用。
 
 ## 架构
 
 ```
+当前并存期（旧外壳，M5 退役）：
 ┌──────────────────┐   WebSocket 127.0.0.1    ┌──────────────┐   SSH    ┌──────────┐
 │ Electron / TS    │ ◀──────────────────────▶ │  Rust 引擎    │ ◀──────▶ │ 远端主机  │
 │ (xterm.js 渲染)  │  JSON-RPC + 二进制帧      │  (russh)     │          │          │
 └──────────────────┘                          └──────────────┘          └──────────┘
-```
 
-- `engine/`：Rust 引擎，russh 负责 SSH 握手/认证/通道/PTY，以本地 WebSocket 暴露给前端
-- `app/`：Electron + TypeScript + xterm.js，负责终端渲染与交互；主进程拉起引擎子进程
-- 内核：Eugeny/russh v0.67.1（commit `44cdd087752f990b02e32ed6558c39050d3bc715`）
+目标架构（GPUI 原生版）：
+┌────────────────────────────────────────────────────────┐   SSH    ┌──────────┐
+│ rus-term.exe（单进程：GPUI + 自绘终端 + 进程内 russh 核心）│ ◀──────▶ │ 远端主机  │
+└────────────────────────────────────────────────────────┘          └──────────┘
+```
 
 ## 开发环境
 
-本机（Windows）**不安装 Rust**；Rust 编译全部在局域网构建机 `192.168.2.227`（Debian 13）完成，编译中间产物只留在构建机上。
+原生 GPUI 版本与 Rust 引擎均在 **Windows 本机使用 MSVC 工具链构建**：
 
-构建机已就绪：
+- Visual Studio 2022 Build Tools（VCTools + Windows SDK）
+- Rust `1.101.0-x86_64-pc-windows-msvc`（rustup 安装，含 rustfmt / clippy）
 
-| 项 | 值 |
-|---|---|
-| 系统 | Debian 13 (trixie) x86_64，8 核 / 7.8G 内存 / 206G 空闲 |
-| Rust | rustup，1.91.0（russh 固定）+ stable |
-| 系统依赖 | build-essential、cmake、pkg-config |
-| crates 镜像 | rsproxy.cn |
-| 内核源码 | `/root/work/russh` |
-| 访问 | `ssh -i ~/.ssh/rterm_1panel root@192.168.2.227` |
-
-## 构建流程
+## 构建与测试
 
 ```bash
-# 引擎：一条命令同步 + 编译（构建机执行 cargo build --release）
-scripts/build-engine.sh
+# Rust 引擎（并存期 WS 版本，本机 cargo）
+cargo build --release --manifest-path engine/Cargo.toml
 
-# 前端：本地构建（纯 JS/TS，不需要 Rust）
+# 前端（旧 Electron 外壳，并存期）
 cd app && npm install && npm run build && npm start
 
-# UI E2E（Phase 6 起完全自包含：自动拉起本地临时 rus-term-test-sshd，监听 127.0.0.1 随机端口，
-# 不修改任何机器的 ~/.ssh/authorized_keys，也不默认连接 192.168.2.227）
-# 前置：dist/rus-term-engine.exe（或 Linux 的 dist/rus-term-engine）与 dist/rus-term-test-sshd(.exe) 已就位
+# UI E2E（自包含：自动拉起本地临时 rus-term-test-sshd 于 127.0.0.1 随机端口，
+# 不修改任何机器的 ~/.ssh/authorized_keys；需先构建 dist/ 下引擎与 test-sshd 二进制）
 node scripts/e2e-ui.cjs
 
-# 如需对手工指定的局域网主机做回归（旧模式），显式设置：
-#   RUS_TERM_TEST_HOST=192.168.2.227 node scripts/e2e-ui.cjs
-
-# Windows OpenSSH Agent 命名管道端到端认证（Pageant 进程在跑则记录，未安装自动跳过）：
+# Windows OpenSSH Agent 命名管道端到端认证
 node scripts/e2e-win-agent.cjs
 
-# 引擎侧 Python E2E（Linux 本机 / 构建机执行，自动启动临时 sshd 于随机端口，使用临时 host key 与临时 authorized_keys）：
+# 引擎侧 Python E2E（Linux 环境执行）
 tests/e2e/run.sh ./engine/target/release/rus-term-engine
 ```
 
-改前端时可以不依赖本机的 Windows 引擎：`scripts/remote-engine.sh` 会在构建机启动 Linux 引擎并建 SSH 隧道，然后 `cd app && RUS_TERM_ENGINE_PORT=<脚本打印的端口> npm start` 附加上去（注意 known_hosts 与 `privateKeyPath` 按构建机的路径解析）。
-
-手动方式：
+仓库卫生与代码规范检查（commit 前必跑）：
 
 ```bash
-# 1. 本机提交并推送
-git push origin main
-
-# 2. 构建机上拉取并编译（长任务用 nohup）
-ssh -i ~/.ssh/rterm_1panel root@192.168.2.227 \
-  'cd /root/work/RusTerm && git pull && cd engine && cargo build --release'
-
-# 3. 拉回产物
-scp -i ~/.ssh/rterm_1panel root@192.168.2.227:/root/work/RusTerm/engine/target/release/rus-term-engine ./dist/
+node scripts/check-repo-hygiene.mjs --staged
 ```
-
-未推送的改动可直接 tar + scp 上传到 `/root/work/`。
 
 ## 文档
 
-- [AGENTS.md](AGENTS.md)：协作规则、构建机信息、约定
-- [docs/PLAN.md](docs/PLAN.md)：分阶段规划
-- [docs/RELEASE.md](docs/RELEASE.md)：发布检查清单（CI、产物核对、打包冒烟、GitHub Release 与检查更新验收）
+- [AGENTS.md](AGENTS.md)：协作规则、Git 提交与公开仓库禁入约束
+- [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)：代码风格、长度上限、反冗余与运维手册
+- [docs/GPUI_MIGRATION_PLAN.md](docs/GPUI_MIGRATION_PLAN.md)：原生 GPUI 迁移确定规划（M0–M5）
+- [docs/PLAN.md](docs/PLAN.md)：历史分阶段规划与现状实录
+- [docs/RELEASE.md](docs/RELEASE.md)：发布检查清单
 - [docs/STYLE.md](docs/STYLE.md)：界面风格参考（提取自 Argus 应用视觉体系）
 
 ## Phase 8（0.6.0）多机集群协同、终端与 SFTP 深度效率
@@ -106,12 +88,12 @@ scp -i ~/.ssh/rterm_1panel root@192.168.2.227:/root/work/RusTerm/engine/target/r
 
 ### Windows（NSIS 安装包 + 便携版）
 
-Windows 开发机不编译 Rust。先把构建机交叉编译产出的引擎放到 `dist/rus-term-engine.exe`，再打包：
+先把本机 cargo 编译产出的引擎放到 `dist/rus-term-engine.exe`（或 CI Windows runner 编译），再打包：
 
 ```powershell
-# 构建机交叉编译后拉回
-scp -i ~/.ssh/rterm_1panel root@192.168.2.227:/root/work/RusTerm/engine/target/x86_64-pc-windows-msvc/release/rus-term-engine.exe dist/
-
+cargo build --release --manifest-path engine/Cargo.toml --target x86_64-pc-windows-msvc
+New-Item -ItemType Directory -Force dist | Out-Null
+Copy-Item engine/target/x86_64-pc-windows-msvc/release/rus-term-engine.exe dist/
 # 本机打包（需已 cd app && npm install）
 powershell -ExecutionPolicy Bypass -File scripts/pack-win.ps1
 ```

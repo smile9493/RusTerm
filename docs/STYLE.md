@@ -4,13 +4,13 @@
 
 权威出处（只读，不要改 Argus 仓库）：
 
-- `C:\githubprogram\Argus\resources\theme.json`：颜色、字体、字号、布局尺寸
-- `C:\githubprogram\Argus\docs\design\README.md`：设计原则
-- `C:\githubprogram\Argus\docs\design\window.md`：窗口、标题栏、浮层、对话框
-- `C:\githubprogram\Argus\docs\images\screenshot-dark.png`、`screenshot-light.png`：整窗观感
-- `C:\githubprogram\Argus\website\src\styles\tokens.css`：官网如何复述同一套语言
+- Argus 仓库内 `\resources\theme.json`：颜色、字体、字号、布局尺寸
+- `<Argus 仓库路径>\docs\design\README.md`：设计原则
+- `<Argus 仓库路径>\docs\design\window.md`：窗口、标题栏、浮层、对话框
+- `<Argus 仓库路径>\docs\images\screenshot-dark.png`、`screenshot-light.png`：整窗观感
+- `<Argus 仓库路径>\website\src\styles\tokens.css`：官网如何复述同一套语言
 
-后续改 RusTerm 界面时，先读本文，再改 `app/src/styles.css` 与相关结构。不要另起一套配色。
+后续改 RusTerm 界面时，先读本文。原生 GPUI 版（主迁移方向，见 `docs/GPUI_MIGRATION_PLAN.md`）应把本文 token 落到 `resources/theme.json` 与 `src-gpui/src/theme.rs`，用 `gpui-kit` / GPUI 样式 API 实现组件；并存期旧 Electron 前端再改 `app/src/styles.css` 与相关结构。不要另起一套配色。
 
 ## 一句话
 

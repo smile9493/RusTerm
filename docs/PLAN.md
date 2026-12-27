@@ -1,6 +1,8 @@
 # RusTerm 规划与现状实录
 
-> **本文档定位（2026-12-26，0.5.0 Phase 7 校准）**
+> **重大架构迁移通告（2026-12-27）**：项目已确定迁移为 **纯 Rust + GPUI 原生 Windows 桌面程序**（参照 Zed / Argus，进程内 russh + `alacritty_terminal` 自绘终端，D3D11 渲染，退役 Electron/TS 壳）。确定规划、crate 划分、终端自绘设计、数据兼容方案与 M0–M5 路线详见 **[`docs/GPUI_MIGRATION_PLAN.md`](./GPUI_MIGRATION_PLAN.md)**。本文其余部分记录的是**并存期旧 Electron 架构（0.6.0 工作区及以前）**的实现与历史实录，原生版演进以 `GPUI_MIGRATION_PLAN.md` 为准。
+>
+> **原文档定位（2026-12-26，0.5.0 Phase 7 校准）**
 > 本文区分「当前 0.6.0 现状」与「历史阶段实施记录」：
 > - **第 1～5 节与第 12 节**：截至 Phase 8 / `0.6.0`（工作区）的真实架构、多机协同与终端护栏能力、安全边界、平台与测试现状。
 > - **折叠归档区**：Phase 4（`0.2.0`）时期的问题诊断底稿（原第 1～7 节）。其中指出的连接复用、凭据泄露、单实例 SFTP、分屏手感、自包含测试等短板**已在 Phase 5 与 Phase 6 解决**，仅作决策历史留存，**不代表当前状态**。
@@ -231,7 +233,7 @@ RusTerm 目前的真实定位是：**内核协议栈扎实、重型功能齐全�
 - **安装包与签名**：NSIS `oneClick: true, perMachine: false`（按当前用户安装，无需管理员权限），便携版单文件运行。`forceCodeSigning: false`，无证书签名，分发给他人必遇 SmartScreen。无 `electron-updater`。
 - **测试基建现状**：
   - 引擎集成测试：`engine/tests/stage2.rs`（Rust 内嵌 sshd/mock 或本机 sshd）+ `tests/e2e/test_phase1.py`、`test_hostkey.py`、`test_stage3.py`（在构建机跑）。
-  - UI E2E：`scripts/e2e-ui.cjs`（Windows 本机 Playwright 驱动 Electron）。强依赖真实 SSH 服务器（默认 `192.168.2.227`）且测试脚本里包含「临时往 root 的 `authorized_keys` 追加公钥再删除」的管理员操作（`sshAdmin`），**不是纯隔离自包含测试**，换环境或 CI 上跑需要改造。
+  - UI E2E：`scripts/e2e-ui.cjs`（Windows 本机 Playwright 驱动 Electron）。强依赖真实 SSH 服务器（默认 `192.0.2.227`）且测试脚本里包含「临时往 root 的 `authorized_keys` 追加公钥再删除」的管理员操作（`sshAdmin`），**不是纯隔离自包含测试**，换环境或 CI 上跑需要改造。
 
 ---
 
@@ -287,7 +289,7 @@ RusTerm 目前的真实定位是：**内核协议栈扎实、重型功能齐全�
 |---|---|---|
 | SSH 内核 | Eugeny/russh v0.67.1（commit `44cdd087752f990b02e32ed6558c39050d3bc715`） | 2026-12-25 |
 | 进程架构 | 方案 B：独立 Rust 引擎进程 + Electron/TS 前端，WebSocket over 127.0.0.1 通信 | 2026-12-25 |
-| 编译环境 | Windows 开发机不装 Rust、不跑 cargo；Linux LAN 构建机（192.168.2.227，Rust 1.91.0）编译并通过 `cargo xwin` 交叉编译 Windows 引擎 | 2026-12-25 |
+| 编译环境 | Windows 开发机不装 Rust、不跑 cargo；Linux LAN 构建机（192.0.2.227，Rust 1.91.0）编译并通过 `cargo xwin` 交叉编译 Windows 引擎 | 2026-12-25 |
 | 加密后端 | russh 默认 aws-lc-rs（构建机已配 cmake/clang/nasm/cargo-xwin） | 2026-12-25 |
 | 界面风格 | 跟随 Argus 应用视觉体系（`docs/STYLE.md`），支持浅/深/跟随系统与三套配色 | 2026-12-26 |
 | 凭据加密 | Electron `safeStorage`（Windows DPAPI） | 2026-12-26 |
@@ -354,10 +356,10 @@ RusTerm 目前的真实定位是：**内核协议栈扎实、重型功能齐全�
 ### 8.6 验证证据汇总（均在本机或构建机真实执行通过）
 | 验证项 | 执行位置 | 结果 |
 |---|---|---|
-| `cargo test --bin rus-term-engine`（4 项单测，含带空格引号 ProxyCommand） | 构建机 `192.168.2.227` | 4 passed / 0 failed |
+| `cargo test --bin rus-term-engine`（4 项单测，含带空格引号 ProxyCommand） | 构建机 `192.0.2.227` | 4 passed / 0 failed |
 | `tests/e2e/test_stage3.py`（含新增第 8 步：同一 `connectionId` 开 2 PTY + SFTP + 本地隧道，关 1 个 PTY 再关全部 PTY 后 SFTP 与隧道仍可用） | 构建机 Linux 引擎 + 本机 sshd | 全部 OK（`ALL STAGE3 E2E TESTS PASSED`） |
 | `npm run build`（`tsc` 严格检查 main/renderer + esbuild） | Windows 本机 | 0 错误通过 |
-| 完整 `node scripts/e2e-ui.cjs`（开发态 + 打包冒烟）：密钥登录、3 窗格共享同一 `connectionId`、渲染进程无 `getEngineToken`/`revealSecret`、SFTP 上传/下载一致、本地与 SOCKS5 隧道拿 `SSH-2.0` banner、监控卡片、Snippet 回显、主题切换、UUID 持久化、关 1 窗格后 SFTP 与 2 条隧道继续工作、杀引擎后 3 窗格逐个 `state-open` 且键入标记回显正确、退出重启恢复标签与 3 窗格分屏 | Windows 本机 Electron 0.2.1 → `192.168.2.227` | `ALL E2E UI CHECKS PASSED` |
+| 完整 `node scripts/e2e-ui.cjs`（开发态 + 打包冒烟）：密钥登录、3 窗格共享同一 `connectionId`、渲染进程无 `getEngineToken`/`revealSecret`、SFTP 上传/下载一致、本地与 SOCKS5 隧道拿 `SSH-2.0` banner、监控卡片、Snippet 回显、主题切换、UUID 持久化、关 1 窗格后 SFTP 与 2 条隧道继续工作、杀引擎后 3 窗格逐个 `state-open` 且键入标记回显正确、退出重启恢复标签与 3 窗格分屏 | Windows 本机 Electron 0.2.1 → `192.0.2.227` | `ALL E2E UI CHECKS PASSED` |
 | 打包冒烟（0.2.1 最终包）：从 `resources/rus-term-engine.exe` 拉起引擎，状态栏 `引擎就绪 127.0.0.1:<port>` | `app/release/win-unpacked/RusTerm.exe` | `packaged smoke ok`（路径精确匹配 `resources\rus-term-engine.exe`） |
 | 旧 `connections.json` 无 `id` 迁移 + `openConnection({profileId})` 重登 | Windows 本机 Playwright 临时 profile | 补 UUID 落盘成功，重登返回 `connectionId` |
 | Profile.tunnels 自动拉起（含真实 SSH banner 转发校验）、SFTP 切标签缓存保持 | Windows 本机 Playwright 专项脚本 | `C-STAGE VERIFY PASSED` |
@@ -423,7 +425,7 @@ RusTerm 目前的真实定位是：**内核协议栈扎实、重型功能齐全�
 
 - **自包含测试**
   - 新增引擎测试二进制 `engine/src/bin/test_sshd.rs`（`cargo build --features test-server --bin rus-term-test-sshd`）：russh + russh-sftp 实现，监听 `127.0.0.1` 随机端口，内存随机 host key、命令 mock shell（含 OSC title、stty size、PTY resize）、基于临时根目录的沙箱 SFTP、`direct-tcpip` 转发与模拟监控采样；`--agent-pipe <path>` 模式可在 Unix socket 或 Windows 命名管道上提供 SSH Agent 协议。
-  - `scripts/e2e-ui.cjs` 默认启动本地临时 `rus-term-test-sshd.exe`，不再连接 `192.168.2.227`、不再修改任何机器的 `authorized_keys`；仅当显式设置 `RUS_TERM_TEST_HOST` 时才走指定局域网主机。
+  - `scripts/e2e-ui.cjs` 默认启动本地临时 `rus-term-test-sshd.exe`，不再连接 `192.0.2.227`、不再修改任何机器的 `authorized_keys`；仅当显式设置 `RUS_TERM_TEST_HOST` 时才走指定局域网主机。
   - Python 引擎 E2E 新增 `tests/e2e/sshd_fixture.py`：`test_phase1.py`、`test_hostkey.py`、`test_stage3.py` 统一经 `temporary_sshd()` 启动 `/usr/sbin/sshd`（临时端口、临时 HostKey、临时 `AuthorizedKeysFile`、`internal-sftp`、临时 `HOME`/`known_hosts`），测试结束自动停 sshd 并删除临时目录，不读写用户或系统 `~/.ssh/authorized_keys`。仅当本机 sshd 配置检查不通过时才回退 `127.0.0.1:22` 并对 `authorized_keys` 做精确追加与字节级还原。
 - **Windows Agent 实测**（`scripts/e2e-win-agent.cjs`）
   - 引擎 `engine/src/auth.rs` 的 `openssh_pipe_connect` 支持 `RUS_TERM_AGENT_PIPE` 环境变量覆盖命名管道路径（默认仍为 `\\.\pipe\openssh-ssh-agent`）。
@@ -443,11 +445,11 @@ RusTerm 目前的真实定位是：**内核协议栈扎实、重型功能齐全�
 |---|---|---|
 | `node scripts/e2e-ui.cjs`（自包含本地 `rus-term-test-sshd`，不碰 `authorized_keys`） | Windows 本机 Electron 38 | `ALL E2E UI CHECKS PASSED (self-contained local sshd)`：公钥登录 + `startupCommand` 回显、OSC 标题同步、`Ctrl+Shift+D/E` 3 窗格分屏、`Alt+方向键` 几何切窗格、标签拖拽排序（`["t2","t1"]`）、关标签确认 + `Ctrl+Shift+T` 恢复、SFTP 无同名直传 + 目录递归上传 + 同名冲突跳过 + 远端目录递归下载 + 切标签保持 cwd、本地转发与 SOCKS5 拿 SSH banner、监控 CPU/内存采样、Snippets 分组 + `Ctrl+Alt+K` + 变量替换、scrollback/复制粘贴/会话日志落盘、`safeStorage` 保存 `group`/`startupCommand`、杀引擎后并行自愈重登且比例保持、重启恢复分屏比例（实测 `ratio=0.7524569367558458`）、检查更新网络 403 容错不阻断 |
 | `node scripts/e2e-win-agent.cjs` | Windows 本机 | `ALL WINDOWS AGENT CHECKS PASSED`：命名管道 `\\.\pipe\rus-term-agent-e2e-<pid>` 上完成 `authKind:"agent"` 公钥认证 + PTY 回显；管道不可达报错路径返回正常错误（`failedCleanly=true`）；Pageant 未运行记录跳过 |
-| `bash tests/e2e/run.sh <linux-engine>`（`test_hostkey.py` + `test_phase1.py` + `test_stage3.py`） | Linux 构建机 `192.168.2.227`（临时 `sshd` 监听随机端口，临时 HOME/known_hosts） | `ALL HOSTKEY PERSISTENCE TESTS PASSED`、`ALL PHASE1 TESTS PASSED`、`ALL STAGE3 E2E TESTS PASSED`（含 SFTP 6MiB 传输/取消、local/remote/SOCKS5/UDS 隧道、A2 多通道引用计数解耦） |
+| `bash tests/e2e/run.sh <linux-engine>`（`test_hostkey.py` + `test_phase1.py` + `test_stage3.py`） | Linux 构建机 `192.0.2.227`（临时 `sshd` 监听随机端口，临时 HOME/known_hosts） | `ALL HOSTKEY PERSISTENCE TESTS PASSED`、`ALL PHASE1 TESTS PASSED`、`ALL STAGE3 E2E TESTS PASSED`（含 SFTP 6MiB 传输/取消、local/remote/SOCKS5/UDS 隧道、A2 多通道引用计数解耦） |
 | `scripts/pack-win.ps1`（`electron-builder --win nsis portable`） | Windows 本机 | 生成 `RusTerm-Setup-0.4.0.exe`（约 105.5 MB）与 `RusTerm-0.4.0-portable.exe`（约 97.1 MB）；`win-unpacked/resources/rus-term-engine.exe` 存在 |
 | Windows 打包冒烟（`RUS_TERM_E2E_SKIP_DEV=1` 跑 `runPackagedSmoke`） | Windows 本机 `app/release/win-unpacked/RusTerm.exe` | `packaged smoke ok: 引擎就绪 127.0.0.1:58078; engine=...\win-unpacked\resources\rus-term-engine.exe`（精确验证从包内 `resources` 拉起） |
-| Linux 打包（`scripts/pack-linux.sh`：`cargo build --release` + `electron-builder --linux AppImage deb`） | Linux 构建机 `192.168.2.227`（Debian 13） | 生成 `RusTerm-0.4.0-x86_64.AppImage`（约 117 MB）与 `rus-term-app_0.4.0_amd64.deb`（约 91 MB）；`resources/rus-term-engine` 为 x86-64 ELF 可执行文件且直接运行输出 `listening` JSON、stdin EOF 自动退出 |
-| Linux 桌面启动实测（AppImage `--appimage-extract` 后在 `xvfb-run` 下运行 `./squashfs-root/AppRun --no-sandbox`） | Linux 构建机 `192.168.2.227` | `AppImage resources/rus-term-engine OK`；`ps -ef` 确认桌面应用成功拉起 `squashfs-root/resources/rus-term-engine`（PID 36449）；验证后进程已清理 |
+| Linux 打包（`scripts/pack-linux.sh`：`cargo build --release` + `electron-builder --linux AppImage deb`） | Linux 构建机 `192.0.2.227`（Debian 13） | 生成 `RusTerm-0.4.0-x86_64.AppImage`（约 117 MB）与 `rus-term-app_0.4.0_amd64.deb`（约 91 MB）；`resources/rus-term-engine` 为 x86-64 ELF 可执行文件且直接运行输出 `listening` JSON、stdin EOF 自动退出 |
+| Linux 桌面启动实测（AppImage `--appimage-extract` 后在 `xvfb-run` 下运行 `./squashfs-root/AppRun --no-sandbox`） | Linux 构建机 `192.0.2.227` | `AppImage resources/rus-term-engine OK`；`ps -ef` 确认桌面应用成功拉起 `squashfs-root/resources/rus-term-engine`（PID 36449）；验证后进程已清理 |
 
 ### 9.6 未覆盖与限制（诚实记录）
 
@@ -507,7 +509,7 @@ RusTerm 目前的真实定位是：**内核协议栈扎实、重型功能齐全�
 | 测试项 | 环境 | 结果 |
 |---|---|---|
 | TypeScript 编译（`npm run build`：`tsc` main + renderer + esbuild） | Windows 本机 | 通过，0 编译错误 |
-| Linux 真实 tmux 冒烟（`python3 tests/e2e/test_tmux_smoke.py <engine>`） | Linux 构建机 `192.168.2.227`（已安装 `tmux 3.5a`，临时 `sshd` 随机端口 + `TMUX_TMPDIR` 隔离 socket） | `OK session.exec 探测真实 tmux 成功，list-sessions 包含 rterm-e2e-...` → `OK 关闭 PTY 后重新 attach-session 接回 + set-option mouse on 生效` → `ALL REAL TMUX SMOKE PASSED` |
+| Linux 真实 tmux 冒烟（`python3 tests/e2e/test_tmux_smoke.py <engine>`） | Linux 构建机 `192.0.2.227`（已安装 `tmux 3.5a`，临时 `sshd` 随机端口 + `TMUX_TMPDIR` 隔离 socket） | `OK session.exec 探测真实 tmux 成功，list-sessions 包含 rterm-e2e-...` → `OK 关闭 PTY 后重新 attach-session 接回 + set-option mouse on 生效` → `ALL REAL TMUX SMOKE PASSED` |
 | 自包含 UI E2E（`node scripts/e2e-ui.cjs`，未改 `authorized_keys`） | Windows 本机 Electron + 交叉编译 `rus-term-test-sshd.exe` | `ALL E2E UI CHECKS PASSED (self-contained local sshd)`：原有 1–11 项（`startupCommand` 在 `tmuxMode=off` 下执行、OSC、分屏、SFTP、隧道、监控、Snippets、杀引擎自愈、重启恢复比例）全部回归通过；新增断言全部通过：①`auto` 接回预置 `rusterm`（`TMUX_MOCK_ATTACHED:rusterm`）+ `mouse on`；②鼠标点击透传收到 `TMUX_MOUSE_INPUT:` 回显且 `rightClickPaste` 降级；③Shift 点击/拖动；④分屏第二窗格用 `rusterm-2`；⑤目标名不存在弹出会话列表并附着 `extra-1`；⑥杀引擎自愈重接 `rusterm`；⑦关闭重开客户端（已保存连接）工作区恢复自动接回 `rusterm`；⑧`NO_TMUX` 回退普通 shell 并执行 `startupCommand` |
 | 打包态冒烟（`runPackagedSmoke`） | Windows 本机 `app/release/win-unpacked/RusTerm.exe` | `packaged smoke ok: 引擎就绪 ... engine=...\resources\rus-term-engine.exe` |
 
@@ -555,7 +557,7 @@ Phase 8 目标：不改桌面版本号（仍为 `0.5.0`）、不改 `PROTOCOL_VE
 
 - **Windows `resources` 引擎冒烟**（对实际发布的同一套源码树与交叉编译引擎，在重打目录前执行）：
   - 命令：`RUS_TERM_E2E_SKIP_DEV=1 node scripts/e2e-ui.cjs`
-  - 输出：`[e2e-ui] packaged smoke ok: 引擎就绪 127.0.0.1:53564; engine=C:\githubprogram\RusTerm\app\release\win-unpacked\resources\rus-term-engine.exe`（确认非根目录/外部引擎，而是从同目录 `resources/` 拉起）。
+  - 输出：`[e2e-ui] packaged smoke ok: 引擎就绪 127.0.0.1:53564; engine=<本机代码目录>\RusTerm\app\release\win-unpacked\resources\rus-term-engine.exe`（确认非根目录/外部引擎，而是从同目录 `resources/` 拉起）。
 - **Linux 引擎冒烟**（构建机）：`linux-unpacked/resources/rus-term-engine` 可执行，启动输出 `{"event":"listening","port":43771,...}` 且 stdin EOF 后正常退出。
 
 ### 11.3 检查更新链路实测输出
