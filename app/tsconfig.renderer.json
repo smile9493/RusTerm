@@ -10,5 +10,20 @@
     "types": [],
     "lib": ["ES2022", "DOM", "DOM.Iterable"]
   },
-  "include": ["src/renderer.ts", "src/minimal.ts"]
+  "include": [
+    "src/renderer.ts",
+    "src/settings-renderer.ts",
+    "src/vault-panel.ts",
+    "src/minimal.ts",
+    "src/session-view.ts",
+    "src/sftp-panel.ts",
+    "src/fleet-panel.ts",
+    "src/snippets-panel.ts",
+    "src/history-panel.ts",
+    "src/term-tools.ts",
+    "src/ui-dialog.ts",
+    "src/theme.ts",
+    "src/shared.ts",
+    "src/split-layout.ts"
+  ]
 }

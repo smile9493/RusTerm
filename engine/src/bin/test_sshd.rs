@@ -53,6 +53,62 @@ struct MockTmuxState {
     fail_mouse: bool,
 }
 
+
+fn decode_base64_simple(input: &str) -> Option<Vec<u8>> {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::new();
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for &b in input.as_bytes() {
+        if b == b'=' { break; }
+        let val = TABLE.iter().position(|&x| x == b)? as u32;
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/** 仅识别 RusTerm 固定部署脚本：把公钥追加到本测试进程临时 HOME/.ssh/authorized_keys */
+fn try_exec_deploy_script(cmd: &str) -> Option<(String, i32)> {
+    if !cmd.contains("RUS_TERM_DEPLOY_OK") || !cmd.contains("authorized_keys") {
+        return None;
+    }
+    let marker = "| base64 -d";
+    let pos = cmd.find(marker)?;
+    let before = &cmd[..pos];
+    let q2 = before.rfind('\'')?;
+    let rest = &before[..q2];
+    let q1 = rest.rfind('\'')?;
+    let b64 = &rest[q1 + 1..];
+    let decoded = String::from_utf8(decode_base64_simple(b64)?).ok()?;
+    let line = decoded.trim().to_string();
+    if !(line.starts_with("ssh-ed25519 ") || line.starts_with("ssh-rsa ")) {
+        return Some(("invalid pubkey\n".into(), 1));
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
+    let ssh_dir = std::path::Path::new(&home).join(".ssh");
+    if std::fs::create_dir_all(&ssh_dir).is_err() {
+        return Some(("mkdir failed\n".into(), 1));
+    }
+    let ak = ssh_dir.join("authorized_keys");
+    let existing = std::fs::read_to_string(&ak).unwrap_or_default();
+    if !existing.lines().any(|l| l.trim() == line) {
+        let next = if existing.is_empty() || existing.ends_with('\n') {
+            format!("{existing}{line}\n")
+        } else {
+            format!("{existing}\n{line}\n")
+        };
+        if std::fs::write(&ak, next).is_err() {
+            return Some(("write failed\n".into(), 1));
+        }
+    }
+    Some((format!("{line}\nRUS_TERM_DEPLOY_OK\n"), 0))
+}
+
 impl MockTmuxState {
     fn parse_session_arg(rest: &str, flag: &str) -> Option<String> {
         let toks: Vec<&str> = rest.split_whitespace().collect();
@@ -366,6 +422,140 @@ fn run_shell_command(
     if cmd.is_empty() {
         return (String::new(), 0, None, false);
     }
+    if let Some((out, code)) = try_exec_deploy_script(cmd) {
+        return (out, code, None, false);
+    }
+    // Batch Exec / Batch Push 验收辅助：支持多命令串联 (;、;、&&、||) 与退出码（不拆 sha256sum 的 || 回退以外的引号内内容）
+    if cmd.contains(';') || cmd.contains("&&") || cmd.contains("||") {
+        let mut parts: Vec<(String, Option<&str>)> = Vec::new();
+        let bytes = cmd.as_bytes();
+        let mut start = 0usize;
+        let mut i = 0usize;
+        let mut quote: u8 = 0;
+        let mut split_count = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if quote != 0 {
+                if b == quote { quote = 0; }
+                i += 1;
+                continue;
+            }
+            if b == b'\'' || b == b'"' { quote = b; i += 1; continue; }
+            if b == b';' {
+                parts.push((cmd[start..i].to_string(), Some(";")));
+                split_count += 1;
+                i += 1; start = i; continue;
+            }
+            if b == b'&' && i + 1 < bytes.len() && bytes[i + 1] == b'&' {
+                parts.push((cmd[start..i].to_string(), Some("&&")));
+                split_count += 1;
+                i += 2; start = i; continue;
+            }
+            if b == b'|' && i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+                parts.push((cmd[start..i].to_string(), Some("||")));
+                split_count += 1;
+                i += 2; start = i; continue;
+            }
+            i += 1;
+        }
+        if split_count > 0 {
+            parts.push((cmd[start..].to_string(), None));
+            let mut last_out = String::new();
+            let mut last_code = 0;
+            let mut prev_op: Option<&str> = None;
+            for (part, next_op) in &parts {
+                if let Some(op) = prev_op {
+                    if op == "&&" && last_code != 0 {
+                        prev_op = *next_op;
+                        continue;
+                    }
+                    if op == "||" && last_code == 0 {
+                        prev_op = *next_op;
+                        continue;
+                    }
+                }
+                let (o, c, _nc, ex) = run_shell_command(part, root, cwd, size, tmux);
+                last_out.push_str(&o);
+                last_code = c;
+                prev_op = *next_op;
+                if ex {
+                    return (last_out, last_code, None, true);
+                }
+            }
+            return (last_out, last_code, None, false);
+        }
+    }
+    if cmd == "false" {
+        return (String::new(), 1, None, false);
+    }
+    if cmd == "uname -a" || cmd == "uname" {
+        return ("Linux rus-term-test 6.1.0 x86_64 GNU/Linux\n".into(), 0, None, false);
+    }
+    if cmd == "hostname" {
+        return ("rus-term-test\n".into(), 0, None, false);
+    }
+    if cmd.starts_with("exit ") {
+        let code: i32 = cmd[5..].trim().parse().unwrap_or(0);
+        return (String::new(), code, None, true);
+    }
+    if let Some(rest) = cmd.strip_prefix("sha256sum") {
+        let p = rest.trim().trim_start_matches("--").trim().trim_matches('"').trim_matches('\'');
+        let full = virtual_to_local(root, p);
+        return match std::fs::read(&full) {
+            Ok(bytes) => {
+                use sha2::{Digest, Sha256};
+                let mut h = Sha256::new();
+                h.update(&bytes);
+                (format!("{:x}  {}\n", h.finalize(), p), 0, None, false)
+            }
+            Err(e) => (format!("sha256sum: {}: {}\n", p, e), 1, None, false),
+        };
+    }
+    if cmd.starts_with("sh -c ") || cmd.starts_with("bash -c ") {
+        let inner = cmd.split_once("-c").map(|x| x.1).unwrap_or("").trim().trim_matches('\'').trim_matches('"');
+        return run_shell_command(inner, root, cwd, size, tmux);
+    }
+    if let Some(rest) = cmd.strip_prefix("osc52-test") {
+        let b64 = rest.trim();
+        return (format!("\x1b]52;c;{b64}\x07"), 0, None, false);
+    }
+    if cmd == "mkdir" || cmd.starts_with("mkdir ") {
+        let target = cmd.trim_start_matches("mkdir").trim().trim_start_matches("-p").trim();
+        let full = virtual_to_local(root, target);
+        return match std::fs::create_dir_all(&full) {
+            Ok(()) => (String::new(), 0, None, false),
+            Err(e) => (format!("mkdir: {e}\n"), 1, None, false),
+        };
+    }
+    if cmd == "cat" || cmd.starts_with("cat ") {
+        let target = cmd.trim_start_matches("cat").trim();
+        let full = virtual_to_local(root, target);
+        return match std::fs::read_to_string(&full) {
+            Ok(s) => (format!("{}\r\n", s.trim_end()), 0, None, false),
+            Err(e) => (format!("cat: {}: {}\n", target, e), 1, None, false),
+        };
+    }
+    if cmd.starts_with("rm ") {
+        let target = cmd.split_whitespace().filter(|w| !w.starts_with('-')).nth(1).unwrap_or("");
+        let full = virtual_to_local(root, target);
+        let res = if full.is_dir() { std::fs::remove_dir_all(&full) } else { std::fs::remove_file(&full) };
+        return match res {
+            Ok(()) => (String::new(), 0, None, false),
+            Err(e) => (format!("rm: cannot remove '{}': {}\r\n", target, e), 1, None, false),
+        };
+    }
+    if cmd.starts_with("echo ") {
+        if let Some(gt) = cmd.find('>') {
+            let content = cmd[5..gt].trim().trim_matches('"').trim_matches('\'').to_string() + "\n";
+            let target = cmd[gt + 1..].trim().trim_matches('"').trim_matches('\'');
+            let full = virtual_to_local(root, target);
+            if let Some(parent) = full.parent() { let _ = std::fs::create_dir_all(parent); }
+            return match std::fs::write(&full, content.as_bytes()) {
+                Ok(()) => (String::new(), 0, None, false),
+                Err(e) => (format!("echo: {e}\n"), 1, None, false),
+            };
+        }
+    }
     if cmd == "command -v tmux" || cmd.starts_with("tmux ") {
         if let Some(t) = tmux {
             let mut state = t.blocking_lock();
@@ -440,10 +630,17 @@ impl russh::server::Handler for TestSession {
             let ab = allowed.split_whitespace().nth(1).unwrap_or(allowed.as_str());
             !ab.is_empty() && ab == body
         }) {
-            Ok(Auth::Accept)
-        } else {
-            Ok(Auth::reject())
+            return Ok(Auth::Accept);
         }
+        let home = std::env::var("HOME").unwrap_or_default();
+        if !home.is_empty() {
+            if let Ok(ak) = std::fs::read_to_string(std::path::Path::new(&home).join(".ssh").join("authorized_keys")) {
+                if ak.lines().filter_map(|l| l.split_whitespace().nth(1)).any(|b| b == body) {
+                    return Ok(Auth::Accept);
+                }
+            }
+        }
+        Ok(Auth::reject())
     }
 
     async fn auth_password(&mut self, _user: &str, password: &str) -> Result<Auth, Self::Error> {
@@ -659,15 +856,18 @@ impl russh::server::Handler for TestSession {
                             tokio::task::spawn_blocking(move || run_shell_command(&line, &root, &cwd_inner, size, Some(&tmux)))
                                 .await
                                 .unwrap_or_default();
-                        if let Some(nc) = next_cwd {
-                            cwds.lock().await.insert(channel, nc);
+                        if let Some(ref nc) = next_cwd {
+                            cwds.lock().await.insert(channel, nc.clone());
                         }
                         if exit {
                             let _ = sess_handle.exit_status_request(channel, code as u32).await;
                             let _ = sess_handle.eof(channel).await;
                             let _ = sess_handle.close(channel).await;
                         } else {
-                            let prompt = format!("{out}\rtest@localhost:{cwd}$ ");
+                            let osc7 = if next_cwd.is_some() {
+                                format!("\x1b]7;file://localhost{}\x07", next_cwd.as_deref().unwrap_or("/"))
+                            } else { String::new() };
+                            let prompt = format!("{osc7}{out}\rtest@localhost:{next_path}$ ", next_path = next_cwd.as_deref().unwrap_or(&cwd));
                             let _ = sess_handle.data(channel, bytes::Bytes::from(prompt.into_bytes())).await;
                         }
                     });
@@ -676,6 +876,11 @@ impl russh::server::Handler for TestSession {
                 3 => {
                     buf.clear();
                     let _ = session.data(channel, bytes::Bytes::from_static(b"^C\r\n$ "));
+                }
+                21 => {
+                    // Ctrl+U：清空当前行缓冲（与真实 tty 一致）
+                    buf.clear();
+                    let _ = session.data(channel, bytes::Bytes::from_static(b"\r\ntest@localhost:$ "));
                 }
                 127 | 8 => {
                     if !buf.is_empty() {

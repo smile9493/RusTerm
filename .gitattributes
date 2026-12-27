@@ -1,1 +1,29 @@
+# Normalize text files to LF in repo, let Windows checkouts use LF too for cross-tool compatibility.
+* text=auto eol=lf
+
+# Explicit line endings for scripts executed on Linux/bash
 *.sh text eol=lf
+*.py text eol=lf
+*.rs text eol=lf
+*.ts text eol=lf
+*.cjs text eol=lf
+*.mjs text eol=lf
+*.js text eol=lf
+*.css text eol=lf
+*.html text eol=lf
+*.json text eol=lf
+*.toml text eol=lf
+*.md text eol=lf
+
+# PowerShell scripts keep LF (PS 5.1+ and PS7 read LF fine without BOM)
+*.ps1 text eol=lf
+
+# Binary files: never touch line endings or diff them
+*.png binary
+*.ico binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.woff binary
+*.woff2 binary

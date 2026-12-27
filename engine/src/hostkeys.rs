@@ -160,7 +160,7 @@ mod tests {
     fn matches_hashed_entries_like_openssh() {
         // 用真实 HMAC-SHA1 生成 |1| 条目，确认能识别且不误判别的 host/端口
         let salt = b"0123456789abcdefghij";
-        let target = "192.168.2.227";
+        let target = "192.0.2.227";
         let mut h = Hmac::<Sha1>::new_from_slice(salt).unwrap();
         h.update(target.as_bytes());
         let mac = h.finalize().into_bytes();
@@ -170,15 +170,15 @@ mod tests {
             BASE64_MIME.encode(&mac)
         );
 
-        assert!(spec_matches_host(&entry, "192.168.2.227", 22));
-        assert!(!spec_matches_host(&entry, "192.168.2.228", 22));
-        assert!(!spec_matches_host(&entry, "192.168.2.227", 2222));
+        assert!(spec_matches_host(&entry, "192.0.2.227", 22));
+        assert!(!spec_matches_host(&entry, "192.0.2.228", 22));
+        assert!(!spec_matches_host(&entry, "192.0.2.227", 2222));
     }
 
     #[test]
     fn matches_non_default_port_hashed_entry() {
         let salt = b"salty-value-for-test";
-        let target = "[192.168.2.227]:2222";
+        let target = "[192.0.2.227]:2222";
         let mut h = Hmac::<Sha1>::new_from_slice(salt).unwrap();
         h.update(target.as_bytes());
         let mac = h.finalize().into_bytes();
@@ -188,7 +188,7 @@ mod tests {
             BASE64_MIME.encode(&mac)
         );
 
-        assert!(spec_matches_host(&entry, "192.168.2.227", 2222));
-        assert!(!spec_matches_host(&entry, "192.168.2.227", 22));
+        assert!(spec_matches_host(&entry, "192.0.2.227", 2222));
+        assert!(!spec_matches_host(&entry, "192.0.2.227", 22));
     }
 }

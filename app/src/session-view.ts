@@ -4,7 +4,10 @@ import { SearchAddon } from "@xterm/addon-search";
 import { WebglAddon } from "@xterm/addon-webgl";
 import "@xterm/xterm/css/xterm.css";
 import type { BridgeApi, AppSettings, ConnectionProfile } from "./shared";
+import { connKeyForProfile } from "./shared";
 import { termPalette, resolveThemeMode } from "./theme";
+import { KeywordHighlighter, compileGuardPatterns, matchGuardPattern } from "./term-tools";
+import { confirmDialog } from "./ui-dialog";
 
 export type SessionState = "connecting" | "open" | "closed";
 
@@ -22,6 +25,12 @@ export class SessionView {
   private searchCount!: HTMLSpanElement;
   private settings: AppSettings;
   private webgl: WebglAddon | null = null;
+  private highlighter: KeywordHighlighter | null = null;
+  private inputLineBuf = "";
+  private guardPending = false;
+  /** 广播开启且本窗格属于广播目标组时回调（参数为本窗格与原始输入），由外层负责分发到其它目标 */
+  onBroadcastInput: ((sourceView: SessionView, data: string) => void) | null = null;
+  onCwdChange: ((path: string) => void) | null = null;
   private oscTitle = "";
   private logging = false;
   private mask: HTMLDivElement;
@@ -36,6 +45,7 @@ export class SessionView {
   onActivate: (() => void) | null = null;
   /** 自定义关闭文案 */
   customCloseNotice = true;
+  historyLocked = false;
 
   constructor(
     readonly id: string,
@@ -56,7 +66,7 @@ export class SessionView {
       fontFamily: settings.fontFamily,
       theme: termPalette(resolveThemeMode(settings.themeMode), settings.themeName),
       scrollback: Math.min(50000, Math.max(500, settings.scrollback || 5000)),
-      allowProposedApi: false,
+      allowProposedApi: true,
     });
     this.term.loadAddon(this.fit);
     this.search = new SearchAddon();
@@ -116,9 +126,29 @@ export class SessionView {
 
     this.el.hidden = true;
 
-    this.term.onData((data) => {
-      if (this.state === "open") this.sendInput(data);
+    this.highlighter = new KeywordHighlighter(this.term);
+    this.highlighter.configure(settings.highlightEnabled, settings.highlightRules);
+
+    this.term.parser.registerOscHandler(7, (data) => {
+      // file://host/path
+      const m = data.match(/^file:\/\/[^/]*(\/.*)$/);
+      if (m && this.settings.osc7FollowEnabled) this.onCwdChange?.(decodeURIComponent(m[1]));
+      return true;
     });
+    this.term.parser.registerOscHandler(52, (data) => {
+      if (this.settings.osc52Enabled === false) return true;
+      const semi = data.indexOf(";");
+      if (semi < 0) return true;
+      const payload = data.slice(semi + 1);
+      if (!payload || payload === "?") return true; // 禁止远端读取本机剪贴板
+      try {
+        const text = new TextDecoder().decode(Uint8Array.from(atob(payload), (c) => c.charCodeAt(0)));
+        void navigator.clipboard.writeText(text).catch(() => undefined);
+      } catch {}
+      return true;
+    });
+
+    this.term.onData((data) => this.handleUserData(data));
     this.term.onResize(({ cols, rows }) => {
       if (this.state === "open") void this.client.ptyResize(this.id, cols, rows).catch(() => undefined);
     });
@@ -268,6 +298,7 @@ export class SessionView {
     this.term.options.fontFamily = settings.fontFamily;
     this.term.options.fontSize = settings.fontSize;
     this.term.options.scrollback = Math.min(50000, Math.max(500, settings.scrollback || 5000));
+    this.highlighter?.configure(settings.highlightEnabled, settings.highlightRules);
     this.fitNow();
   }
 
@@ -282,6 +313,94 @@ export class SessionView {
 
   get size(): { cols: number; rows: number } {
     return { cols: this.term.cols, rows: this.term.rows };
+  }
+
+  private dispatchGuarded(data: string): void {
+    if (this.onBroadcastInput) {
+      this.onBroadcastInput(this, data);
+      return;
+    }
+    this.sendInput(data);
+  }
+
+  handleUserData(data: string): void {
+    if (this.state !== "open" || this.historyLocked) return;
+    const lines = this.consumeInputLine(data);
+    for (const line of lines) this.recordHistory(line, "user");
+    if (this.profile.envLevel === "prod" && !this.guardPending && lines.length > 0) {
+      const cmd = lines[lines.length - 1];
+      const hit = matchGuardPattern(cmd, compileGuardPatterns(this.settings.commandGuardPatterns));
+      if (hit) {
+        this.guardPending = true;
+        this.inputLineBuf = "";
+        this.dispatchRaw("\x15");
+        void confirmDialog("生产环境高危命令确认", `当前为生产（prod）会话，命令命中安全护栏：\n\n${cmd}\n\n确定仍要执行吗？`, "仍要执行")
+          .then((ok) => {
+            this.guardPending = false;
+            if (ok) {
+              this.dispatchGuarded(cmd);
+              this.dispatchGuarded("\r");
+            }
+            this.focus();
+          })
+          .catch(() => { this.guardPending = false; });
+        return;
+      }
+    }
+    this.dispatchGuarded(data);
+  }
+
+  private consumeInputLine(data: string): string[] {
+    const submitted: string[] = [];
+    for (const ch of data) {
+      if (ch === "\r" || ch === "\n") {
+        const cmd = this.inputLineBuf.trim();
+        this.inputLineBuf = "";
+        if (cmd) submitted.push(cmd);
+      } else if (ch === "\x03" || ch === "\x15") {
+        this.inputLineBuf = "";
+      } else if (ch === "\x7f" || ch === "\b") {
+        this.inputLineBuf = this.inputLineBuf.slice(0, -1);
+      } else if (ch >= " " && ch.charCodeAt(0) !== 0x1b) {
+        this.inputLineBuf = (this.inputLineBuf + ch).slice(-500);
+      }
+    }
+    return submitted;
+  }
+
+  private recordHistory(command: string, source: "user" | "startup"): void {
+    if (this.historyLocked || this.state !== "open") return;
+    void this.client.addHistoryCommand({
+      ...(this.profile.id ? { profileId: this.profile.id } : {}),
+      connKey: connKeyForProfile(this.profile),
+      host: this.profile.host,
+      name: this.profile.name || this.profile.host,
+      ...(this.profile.group ? { group: this.profile.group } : {}),
+      command,
+      source,
+    }).catch(() => undefined);
+  }
+
+  /** 程序注入命令（startupCommand 等）并记为 startup 来源 */
+  sendStartupCommand(command: string): void {
+    if (this.state !== "open" || !command) return;
+    for (const line of this.consumeInputLine(`${command}\r`)) this.recordHistory(line, "startup");
+    this.client.ptyWrite(this.id, `${command}\r`);
+  }
+
+  /** 直接写入本窗格（不触发广播回调，避免循环分发） */
+  dispatchRaw(data: string): void {
+    if (this.state !== "open" || !data) return;
+    for (const line of this.consumeInputLine(data)) this.recordHistory(line, "user");
+    this.client.ptyWrite(this.id, data);
+  }
+
+  setBroadcastHighlight(active: boolean): void {
+    this.el.classList.toggle("broadcast-active", active);
+  }
+
+  appendHistoryText(text: string): void {
+    this.sendInput(text);
   }
 
   sendInput(data: string): void {
@@ -421,6 +540,8 @@ export class SessionView {
 
   dispose(): void {
     this.cancelTmuxSetup();
+    this.highlighter?.dispose();
+    this.highlighter = null;
     this.detachBinary?.();
     if (this.logging) {
       this.logging = false;

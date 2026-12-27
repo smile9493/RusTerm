@@ -13,6 +13,32 @@ export type TunnelSpec = {
   localSocket?: string;
 };
 
+export type CommandHistoryItem = {
+  command: string;
+  ts: number;
+  connKey?: string;
+  profileId?: string;
+  host?: string;
+  name?: string;
+  group?: string;
+  source?: "user" | "startup";
+};
+
+export type AddHistoryInput = {
+  profileId?: string;
+  group?: string;
+  command: string;
+  connKey?: string;
+  host?: string;
+  name?: string;
+  source?: "user" | "startup";
+};
+
+export function connKeyForProfile(profile: Pick<ConnectionProfile, "id" | "host" | "port" | "username">): string {
+  if (profile.id) return `id:${profile.id}`;
+  return `${profile.host}:${profile.port ?? 22}:${profile.username ?? ""}`;
+}
+
 export type ConnectionProfile = {
   /** 稳定唯一键（UUID），重名不覆盖、改名不丢口令 */
   id?: string;
@@ -21,7 +47,13 @@ export type ConnectionProfile = {
   port?: number;
   username?: string;
   authKind: AuthKind;
+  /** 私钥库条目 UUID（密钥正文加密存于 userData/keys/<id>.bin） */
+  privateKeyId?: string;
   privateKeyPath?: string;
+  /** 共享凭据 ID（userData/credentials.json），优先于按连接保存的 secretEnc */
+  secretId?: string;
+  /** 共享私钥口令凭据 ID */
+  passphraseId?: string;
   proxyJump?: string;
   /** 连接建立时自动启动的隧道 */
   tunnels?: TunnelSpec[];
@@ -35,6 +67,12 @@ export type ConnectionProfile = {
   tmuxSession?: string;
   /** 接回后开启 tmux mouse on 并透传鼠标事件（tmux 模式下默认 true） */
   tmuxMouse?: boolean;
+  /** 国家/地区代码（ISO-3166 两位大写，如 CN/US/HK），手动维护 */
+  countryCode?: string;
+  /** 自定义标签（最多 8 个） */
+  tags?: string[];
+  /** 环境级别：prod 会话启用高危命令拦截 */
+  envLevel?: "prod" | "staging" | "dev";
 };
 
 export const DEFAULT_TMUX_SESSION = "rusterm";
@@ -55,6 +93,25 @@ export function sanitizeTmuxMode(raw: unknown): "off" | "auto" | "create" {
 export type StoredProfileSummary = ConnectionProfile & {
   hasSecret?: boolean;
   hasPassphrase?: boolean;
+  keyMissing?: boolean;
+};
+
+export type SharedCredentialSummary = {
+  id: string;
+  name: string;
+  kind: "password" | "passphrase";
+  usedBy: string[];
+};
+
+export type KeyEntrySummary = {
+  id: string;
+  name: string;
+  algorithm: string;
+  fingerprint: string;
+  encrypted: boolean;
+  sourceFileName: string;
+  importedAt: string;
+  usedBy: string[];
 };
 
 export type ThemeMode = "system" | "light" | "dark";
@@ -76,7 +133,42 @@ export type AppSettings = {
   rightClickPaste: boolean;
   /** PTY 原始输出落盘到 userData/session-logs/（默认关） */
   sessionLogEnabled: boolean;
+  /** OSC 52 远端写本机剪贴板（默认开，禁止远端读取） */
+  osc52Enabled: boolean;
+  /** 终端 cd 时经 OSC 7 同步 SFTP 目录（默认关） */
+  osc7FollowEnabled: boolean;
+  /** 关键字正则高亮 */
+  highlightEnabled: boolean;
+  highlightRules: HighlightRule[];
+  /** 生产高危命令拦截正则列表 */
+  commandGuardPatterns: string[];
+  /** 锁屏 PIN 的 scrypt 哈希（salt$hash），无则空 */
+  lockPinHash?: string;
+  /** 锁屏 PIN 是否已启用 */
+  lockPinEnabled?: boolean;
 };
+
+export type HighlightRule = { id: string; pattern: string; color: string; bg?: string; enabled: boolean };
+
+export const DEFAULT_HIGHLIGHT_RULES: HighlightRule[] = [
+  { id: "err", pattern: "\\b(ERROR|FATAL|CRITICAL|panic)\\b", color: "#f85149", enabled: true },
+  { id: "warn", pattern: "\\b(WARN|WARNING)\\b", color: "#d29922", enabled: true },
+  { id: "ok", pattern: "\\b(OK|SUCCESS|DONE)\\b", color: "#3fb950", enabled: true },
+  { id: "ip", pattern: "\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b", color: "#58a6ff", enabled: true },
+  { id: "http5", pattern: "\\b5\\d{2}\\b", color: "#f85149", enabled: true },
+  { id: "http2", pattern: "\\b200\\b", color: "#3fb950", enabled: true },
+];
+
+export const DEFAULT_GUARD_PATTERNS: string[] = [
+  "\\brm\\s+-[^\\s]*r[^\\s]*f|\\brm\\s+-[^\\s]*f[^\\s]*r",
+  "\\bmkfs(?:\\.[a-z0-9]+)?\\b",
+  "\\bdd\\s+[^\\n]*of=/dev/"
+  , ":\\(\\)\\s*\\{.*\\};:",
+  "\\b(reboot|poweroff|shutdown)\\b",
+  "\\biptables\\s+-F\\b",
+];
+
+export type SnippetRisk = "read" | "mutate" | "deploy";
 
 export type Snippet = {
   id: string;
@@ -87,6 +179,30 @@ export type Snippet = {
   noEnter?: boolean;
   /** 快捷键字符串，如 Ctrl+Alt+1 */
   shortcut?: string;
+  /** 来源指令包 id；无则用户自建片段 */
+  packId?: string;
+  risk?: SnippetRisk;
+  /** 执行前弹确认框 */
+  confirm?: boolean;
+};
+
+export type SnippetPack = {
+  id: string;
+  name: string;
+  version: string;
+  builtin: boolean;
+  description?: string;
+  snippets: Snippet[];
+};
+
+export type SnippetPackInfo = {
+  id: string;
+  name: string;
+  version: string;
+  builtin: boolean;
+  description?: string;
+  enabled: boolean;
+  count: number;
 };
 
 export type UpdateCheckResult = {
@@ -183,11 +299,22 @@ export function sanitizeProfile(raw: unknown): ConnectionProfile | null {
     profile.port = item.port;
   }
   if (typeof item.username === "string" && item.username.trim()) profile.username = item.username.trim();
+  if (typeof item.privateKeyId === "string" && item.privateKeyId.trim()) {
+    profile.privateKeyId = item.privateKeyId.trim();
+  }
   if (typeof item.privateKeyPath === "string" && item.privateKeyPath.trim()) {
     profile.privateKeyPath = item.privateKeyPath.trim();
   }
+  if (typeof item.secretId === "string" && item.secretId.trim()) profile.secretId = item.secretId.trim();
+  if (typeof item.passphraseId === "string" && item.passphraseId.trim()) profile.passphraseId = item.passphraseId.trim();
   if (typeof item.proxyJump === "string" && item.proxyJump.trim()) profile.proxyJump = item.proxyJump.trim();
   if (typeof item.group === "string" && item.group.trim()) profile.group = item.group.trim();
+  if (typeof item.countryCode === "string" && /^[A-Za-z]{2}$/.test(item.countryCode.trim())) profile.countryCode = item.countryCode.trim().toUpperCase();
+  if (Array.isArray(item.tags)) {
+    const tags = [...new Set(item.tags.filter((t): t is string => typeof t === "string").map((t) => t.trim()).filter(Boolean))].slice(0, 8);
+    if (tags.length) profile.tags = tags;
+  }
+  if (item.envLevel === "prod" || item.envLevel === "staging" || item.envLevel === "dev") profile.envLevel = item.envLevel;
   if (typeof item.startupCommand === "string" && item.startupCommand.trim()) {
     profile.startupCommand = item.startupCommand.trim();
   }
@@ -323,6 +450,11 @@ export type KbdPrompt = {
 
 export type PassphrasePrompt = { id: string; keyPath?: string; attempt?: number };
 
+
+export type BatchExecRow = { profileId?: string; name: string; countryCode?: string; code: number | null; durationMs: number; stdout: string; stderr: string; error?: string };
+export type BatchPushRow = { profileId?: string; name: string; countryCode?: string; ok: boolean; bytes: number; sha256Ok?: boolean; error?: string };
+export type WorkspacePreset = { id: string; name: string; createdAt: string; workspace: WorkspaceState };
+
 export type BridgeApi = {
   getEngineState: () => Promise<EngineStateInfo>;
   onEngineState: (cb: (state: EngineStateInfo) => void) => void;
@@ -362,11 +494,39 @@ export type BridgeApi = {
   ) => Promise<{ ok: boolean; id?: string; error?: string; storedSecret?: boolean }>;
   deleteConnection: (key: string) => Promise<{ ok: boolean }>;
   savePassphrase: (key: string, passphrase: string | null) => Promise<{ ok: boolean }>;
+  updateVaultSecret: (key: string, secret: string) => Promise<{ ok: boolean; error?: string }>;
+  clearVaultSecret: (key: string) => Promise<{ ok: boolean }>;
+  clearVaultPassphrase: (key: string) => Promise<{ ok: boolean }>;
+  listKeys: () => Promise<KeyEntrySummary[]>;
+  syncKnownKeys: () => Promise<KeyEntrySummary[]>;
+  importKeyFile: (filePath?: string, name?: string, passphrase?: string | null) => Promise<{ ok: boolean; key?: KeyEntrySummary; error?: string; duplicate?: boolean }>;
+  renameKey: (id: string, name: string) => Promise<{ ok: boolean; error?: string }>;
+  deleteKey: (id: string) => Promise<{ ok: boolean; error?: string; usedBy?: string[] }>;
+  generateKey: (opts: { type: "ed25519" | "rsa"; bits?: number; name: string; passphrase?: string | null }) => Promise<{ ok: boolean; key?: KeyEntrySummary; error?: string }>;
+  getPublicKey: (id: string) => Promise<{ ok: boolean; publicKey?: string; error?: string }>;
+  deployPublicKey: (keyId: string, profileId: string) => Promise<{ ok: boolean; message?: string; error?: string }>;
+  listSharedCredentials: () => Promise<SharedCredentialSummary[]>;
+  saveSharedCredential: (input: { id?: string; name: string; kind: "password" | "passphrase"; secret?: string }) => Promise<{ ok: boolean; id?: string; error?: string }>;
+  deleteSharedCredential: (id: string) => Promise<{ ok: boolean; error?: string; usedBy?: string[] }>;
+  bindCredential: (profileId: string, kind: "password" | "passphrase", credId: string | null) => Promise<{ ok: boolean }>;
+  generatePassword: (length?: number) => Promise<string>;
+  exportVaultBackup: (password: string) => Promise<{ ok: boolean; filePath?: string; error?: string }>;
+  importVaultBackup: (args: { filePath?: string; password: string } | string) => Promise<{ ok: boolean; summary?: { keysAdded: number; credsAdded: number; profilesAdded: number }; error?: string }>;
   getSettings: () => Promise<AppSettings>;
   saveSettings: (settings: AppSettings) => Promise<AppSettings>;
+  openSettingsWindow: (section?: string) => Promise<{ ok: boolean }>;
+  onSettingsChanged: (cb: (settings: AppSettings) => void) => void;
+  onVaultChanged: (cb: () => void) => void;
+  onLockChanged: (cb: (locked: boolean) => void) => void;
+  onSettingsOpenSection: (cb: (section: string) => void) => void;
   listSnippets: () => Promise<Snippet[]>;
   saveSnippet: (snippet: Snippet) => Promise<Snippet[]>;
   deleteSnippet: (id: string) => Promise<Snippet[]>;
+  listSnippetPacks: () => Promise<SnippetPackInfo[]>;
+  setSnippetPackEnabled: (packId: string, enabled: boolean) => Promise<SnippetPackInfo[]>;
+  importSnippetPack: (filePath?: string) => Promise<{ ok: boolean; packId?: string; error?: string; packs?: SnippetPackInfo[] }>;
+  removeSnippetPack: (packId: string) => Promise<SnippetPackInfo[]>;
+  onSnippetsChanged: (cb: () => void) => void;
   pickLocalFiles: () => Promise<string[]>;
   pickSavePath: (defaultName?: string) => Promise<string | null>;
   pickLocalDirectory: (defaultName?: string) => Promise<string | null>;
@@ -386,6 +546,28 @@ export type BridgeApi = {
   localListDir: (dir: string) => Promise<Array<{ name: string; path: string; isDir: boolean; size: number }>>;
   localMkdirp: (dir: string) => Promise<void>;
   localStat: (p: string) => Promise<{ exists: boolean; isDir: boolean; size: number }>;
+  // Phase 8
+  broadcastInput: (sessionIds: string[], text: string) => Promise<{ ok: boolean; count: number }>;
+  batchExec: (targets: Array<{ profileId?: string; connectionId?: string; label: string; countryCode?: string }>, command: string, timeoutSecs?: number) => Promise<BatchExecRow[]>;
+  batchPush: (targets: Array<{ profileId?: string; connectionId?: string; label: string; countryCode?: string }>, localPath: string, remoteDir: string) => Promise<BatchPushRow[]>;
+  exportTextReport: (defaultName: string, content: string) => Promise<{ ok: boolean; filePath?: string }>;
+  statsNow: (connectionId: string) => Promise<ServerStats>;
+  sftpTransfer: (params: { id: string; sftpId: string; remotePath: string; dstConnectionId: string; dstRemotePath: string; overwrite: boolean }) => Promise<unknown>;
+  listConnectedTargets: () => Promise<Array<{ connectionId: string; profileId?: string; label: string }>>;
+  pickFile: (title?: string) => Promise<string | null>;
+  sftpEditOpen: (params: { sftpId: string; remotePath: string; fileName: string }) => Promise<{ ok: boolean; localPath?: string; error?: string }>;
+  sftpEditClose: (localPath: string) => Promise<void>;
+  listWorkspacePresets: () => Promise<WorkspacePreset[]>;
+  saveWorkspacePreset: (preset: { id?: string; name: string; workspace: WorkspaceState }) => Promise<{ ok: boolean; presets: WorkspacePreset[] }>;
+  deleteWorkspacePreset: (id: string) => Promise<{ ok: boolean; presets: WorkspacePreset[] }>;
+  addHistoryCommand: (input: AddHistoryInput) => Promise<{ ok: boolean; skipped?: boolean }>;
+  listHistoryCommands: (args: { profileId?: string; connKey?: string; query?: string; limit?: number }) => Promise<CommandHistoryItem[]>;
+  searchHistoryCommands: (query: string, limit?: number) => Promise<CommandHistoryItem[]>;
+  onHistoryChanged: (cb: () => void) => void;
+  setLockPin: (pin: string | null) => Promise<{ ok: boolean; error?: string }>;
+  lockEnter: () => Promise<void>;
+  lockVerify: (pin: string) => Promise<boolean>;
+  getLockState: () => Promise<{ locked: boolean; hasPin: boolean }>;
   /** 供旧脚本/兼容检查保留（不返回敏感数据） */
   getEnginePort?: () => Promise<number | null>;
 };

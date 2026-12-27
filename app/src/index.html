@@ -21,7 +21,7 @@
       <button type="button" class="icon-btn" id="btn-split-row" title="左右分屏复制当前会话 (Ctrl+Shift+D)" disabled>◫</button>
       <button type="button" class="icon-btn" id="btn-split-col" title="上下分屏复制当前会话 (Ctrl+Shift+E)" disabled>⬒</button>
       <button type="button" class="icon-btn" id="btn-search" title="终端查找 (Ctrl+F)" disabled>⌕</button>
-      <button type="button" class="icon-btn" id="btn-settings" title="主题与偏好设置">⚙</button>
+      <button type="button" class="icon-btn" id="btn-settings" title="打开设置窗口">⚙</button>
       <button type="button" class="icon-btn" id="btn-right-sidebar" title="显示/隐藏右侧工具栏" aria-pressed="true">▤</button>
     </header>
 
@@ -35,7 +35,7 @@
         <div id="conn-list"></div>
         <div class="sidebar-foot">
           <span id="theme-badge" class="theme-badge">跟随系统</span>
-          <button type="button" class="text-btn" id="foot-settings">主题 / 配色</button>
+          <button type="button" class="text-btn" id="foot-settings">设置</button>
         </div>
       </aside>
 
@@ -58,12 +58,16 @@
           <button type="button" class="tool-nav-btn" data-panel="tunnels">隧道</button>
           <button type="button" class="tool-nav-btn" data-panel="stats">监控</button>
           <button type="button" class="tool-nav-btn" data-panel="snippets">片段</button>
+          <button type="button" class="tool-nav-btn" data-panel="history" data-testid="tool-nav-history">历史</button>
+          <button type="button" class="tool-nav-btn" data-panel="fleet">协同</button>
         </nav>
         <div class="tool-bodies">
           <div class="tool-body" id="panel-sftp"></div>
           <div class="tool-body" id="panel-tunnels" hidden></div>
           <div class="tool-body" id="panel-stats" hidden></div>
           <div class="tool-body" id="panel-snippets" hidden></div>
+          <div class="tool-body" id="panel-history" hidden></div>
+          <div class="tool-body" id="panel-fleet" hidden></div>
         </div>
       </aside>
     </div>
@@ -94,7 +98,7 @@
 
         <div class="field">
           <label for="f-host">主机</label>
-          <input id="f-host" placeholder="192.168.2.10 或 ~/.ssh/config 别名" autocomplete="off" />
+          <input id="f-host" placeholder="192.0.2.10 或 ~/.ssh/config 别名" autocomplete="off" />
         </div>
 
         <div class="field">
@@ -115,20 +119,36 @@
 
         <div class="field" id="auth-password">
           <label for="f-secret">密码</label>
-          <input id="f-secret" type="password" autocomplete="off" />
+          <div class="input-with-btn">
+            <input id="f-secret" type="password" autocomplete="off" />
+            <button type="button" id="f-gen-secret" class="small-btn" title="生成强随机密码">生成</button>
+          </div>
+          <div class="input-with-btn" style="margin-top:6px">
+            <select id="f-secret-cred">
+              <option value="">— 绑定共享凭据（可选，替代手填密码）—</option>
+            </select>
+          </div>
         </div>
 
         <div id="auth-key" hidden>
           <div class="field">
-            <label for="f-key-path">私钥路径</label>
+            <label for="f-key-select">密钥库私钥</label>
             <div class="input-with-btn">
-              <input id="f-key-path" placeholder="C:\Users\me\.ssh\id_ed25519" autocomplete="off" />
-              <button type="button" id="f-pick-key" class="small-btn">浏览…</button>
+              <select id="f-key-select">
+                <option value="">— 请选择密钥库中的私钥 —</option>
+              </select>
+              <button type="button" id="f-pick-key" class="small-btn">导入…</button>
             </div>
+            <span class="field-hint">私钥加密存于密钥库，导入不删除源文件。</span>
           </div>
           <div class="field">
             <label for="f-passphrase">私钥口令（可选，随连接加密保存）</label>
             <input id="f-passphrase" type="password" autocomplete="off" />
+            <div class="input-with-btn" style="margin-top:6px">
+              <select id="f-pp-cred">
+                <option value="">— 绑定共享私钥口令凭据（可选）—</option>
+              </select>
+            </div>
           </div>
         </div>
 
@@ -167,6 +187,39 @@
           <span>接回 tmux 后开启鼠标（Shift+拖动可选中复制）</span>
         </label>
 
+        <div class="row">
+          <div class="field">
+            <label for="f-country">国家/地区（可选）</label>
+            <select id="f-country">
+              <option value="">未指定</option>
+              <option value="CN">🇨🇳 CN 中国</option>
+              <option value="HK">🇭🇰 HK 香港</option>
+              <option value="US">🇺🇸 US 美国</option>
+              <option value="SG">🇸🇬 SG 新加坡</option>
+              <option value="JP">🇯🇵 JP 日本</option>
+              <option value="KR">🇰🇷 KR 韩国</option>
+              <option value="DE">🇩🇪 DE 德国</option>
+              <option value="GB">🇬🇧 GB 英国</option>
+              <option value="RU">🇷🇺 RU 俄罗斯</option>
+              <option value="IN">🇮🇳 IN 印度</option>
+              <option value="AU">🇦🇺 AU 澳大利亚</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="f-env-level">环境级别</label>
+            <select id="f-env-level">
+              <option value="">普通（非生产）</option>
+              <option value="prod">生产 prod（启用命令护栏）</option>
+              <option value="staging">预发 staging</option>
+              <option value="dev">开发 dev</option>
+            </select>
+          </div>
+        </div>
+        <div class="field">
+          <label for="f-tags">标签（逗号分隔，最多 8 个）</label>
+          <input id="f-tags" placeholder="如 web, nginx, k8s" autocomplete="off" />
+        </div>
+
         <label class="checkbox">
           <input id="f-save" type="checkbox" />
           <span>保存连接（凭据用系统加密存储）</span>
@@ -179,71 +232,6 @@
           <button type="submit" class="primary" id="f-submit">连接</button>
         </div>
       </form>
-    </dialog>
-
-    <dialog id="settings-dialog">
-      <div class="dialog-head">
-        <h3>主题与偏好设置</h3>
-        <p>界面遵循 Argus Fluent 视觉令牌；终端配色可独立选择。</p>
-      </div>
-      <div class="field">
-        <span class="field-label">外观模式</span>
-        <div class="seg seg-3" id="set-theme-mode" role="radiogroup">
-          <button type="button" data-value="system">跟随系统</button>
-          <button type="button" data-value="light">浅色</button>
-          <button type="button" data-value="dark">深色</button>
-        </div>
-      </div>
-      <div class="field">
-        <label for="set-theme-name">终端配色方案</label>
-        <select id="set-theme-name">
-          <option value="argus">Argus 默认（浅色/深色自适应）</option>
-          <option value="onedark">One Dark（深色）</option>
-          <option value="solarized">Solarized Dark（深色）</option>
-        </select>
-      </div>
-      <div class="row">
-        <div class="field">
-          <label for="set-font-family">等宽字体</label>
-          <input id="set-font-family" />
-        </div>
-        <div class="field field-port">
-          <label for="set-font-size">字号</label>
-          <input id="set-font-size" type="number" min="10" max="24" />
-        </div>
-      </div>
-      <label class="checkbox">
-        <input id="set-stats-enabled" type="checkbox" />
-        <span>显示右侧「服务器状态」实时采样（后台 exec）</span>
-      </label>
-      <div class="field">
-        <label for="set-stats-interval">状态采样间隔（秒，2–60）</label>
-        <input id="set-stats-interval" type="number" min="2" max="60" />
-      </div>
-      <div class="field">
-        <label for="set-scrollback">终端回滚行数（500–50000）</label>
-        <input id="set-scrollback" type="number" min="500" max="50000" />
-      </div>
-      <label class="checkbox">
-        <input id="set-copy-on-select" type="checkbox" />
-        <span>选中即复制到剪贴板</span>
-      </label>
-      <label class="checkbox">
-        <input id="set-right-click-paste" type="checkbox" />
-        <span>右键直接粘贴（关闭时显示右键菜单）</span>
-      </label>
-      <label class="checkbox">
-        <input id="set-session-log" type="checkbox" />
-        <span>记录会话原始输出到日志目录（不含口令，保存后新会话生效）</span>
-      </label>
-      <div class="update-row">
-        <button type="button" class="secondary-btn" id="btn-check-update">检查更新</button>
-        <span class="update-hint" id="update-hint">仅检查 GitHub Release，不自动下载</span>
-      </div>
-      <div class="dialog-actions">
-        <button type="button" id="set-cancel">取消</button>
-        <button type="button" class="primary" id="set-save">保存</button>
-      </div>
     </dialog>
 
     <dialog id="hostkey-dialog">
@@ -292,6 +280,12 @@
         <label for="pass-input">口令（留空取消）</label>
         <input id="pass-input" type="password" autocomplete="off" />
       </div>
+      <div class="field" id="pass-remember-row">
+        <label class="checkbox-label">
+          <input type="checkbox" id="pass-remember" checked />
+          记住口令（DPAPI 加密保存，重连免输入）
+        </label>
+      </div>
       <div class="dialog-actions">
         <button type="button" id="pass-cancel">取消</button>
         <button type="button" class="primary" id="pass-ok">确定</button>
@@ -307,5 +301,14 @@
     </div>
 
     <script src="../dist/renderer.js"></script>
-  </body>
+    <div id="lock-overlay" class="lock-overlay" hidden>
+    <div class="lock-box">
+      <h2>终端已锁定</h2>
+      <p id="lock-hint">终端内容已模糊保护，内存口令缓存已清理。</p>
+      <input id="lock-pin-input" type="password" placeholder="输入解锁 PIN（未设 PIN 可直接点击解锁）" style="display:none" />
+      <button type="button" id="lock-unlock-btn" class="primary-btn">解锁</button>
+      <div id="lock-err" class="hint"></div>
+    </div>
+  </div>
+</body>
 </html>

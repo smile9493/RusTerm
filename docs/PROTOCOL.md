@@ -71,7 +71,7 @@
 
 ```json
 {
-  "host": "192.168.2.10",
+  "host": "192.0.2.10",
   "port": 22,
   "username": "root",
   "auth": {"type": "password", "password": "..."},
@@ -84,7 +84,7 @@
 字段含义与下方 `session.open` 的同名参数一致（`auth` / ssh config / ProxyJump / ProxyCommand 等）。成功返回：
 
 ```json
-{"connectionId": "0a99...", "id": "0a99...", "target": "root@192.168.2.10:22"}
+{"connectionId": "0a99...", "id": "0a99...", "target": "root@192.0.2.10:22"}
 ```
 
 - 每条 Connection **只运行一个 keepalive 任务**，周期推送 `connection.latency`（同时推送 `connection.disconnected` 表示底层连接断开；兼容旧测试另发 `session.latency`）。
@@ -102,7 +102,7 @@
 {
   "id": "s1",
   "connectionId": "0a99-...",
-  "host": "192.168.2.10",
+  "host": "192.0.2.10",
   "port": 22,
   "username": "root",
   "auth": {"type": "password", "password": "..."},
@@ -123,6 +123,7 @@
 - `auth`（省略或 `{"type":"auto"}` 时按 Agent → IdentityFile / 默认私钥 → 键盘交互自动尝试）：
   - `{"type":"password","password":"..."}`
   - `{"type":"key","privateKeyPath":"..."}`（或 `"privateKey":"..."` PEM 文本），`passphrase?` 可选；加密私钥没给或口令错误时引擎发 **`auth.passphrase`** 事件弹窗要口令，最多 4 次
+    - **密钥库私钥（`privateKeyId`）**：RusTerm 桌面端（Phase 5 后主进程收口 WebSocket）的连接只保存 `privateKeyId`。主进程在 `connection.open` 前从 `userData/keys/<keyId>.bin` 用 `safeStorage` 解密 PEM，通过上述内联 `privateKey` 字段发给引擎（不传库内路径）；`passphrase` 来自连接上加密保存的 `passphraseEnc` 或用户本次弹窗输入。协议与 `PROTOCOL_VERSION` 不变。
   - `{"type":"agent","fingerprint"?: "SHA256:..."}`：读取 SSH Agent 密钥签名认证。Windows 先试 OpenSSH Agent 命名管道（`\\.\pipe\openssh-ssh-agent`），再试 **Pageant**；Linux 用 `SSH_AUTH_SOCK`
   - `{"type":"keyboard-interactive"}`：键盘交互 / 2FA，走 **`auth.kbdinteractive`** 事件（多轮）
 - `proxyJump`：显式指定跳板（`user@host:22`，多跳逗号分隔如 `hop1,hop2`）；优先级高于 ssh config。空字符串 `""` 表示不使用跳板（即使 config 里写了）。
@@ -132,7 +133,7 @@
 成功结果：
 
 ```json
-{"id": 2, "result": {"id": "s1", "channel": 1, "connectionId": "0a99-...", "target": "root@192.168.2.10:22"}}
+{"id": 2, "result": {"id": "s1", "channel": 1, "connectionId": "0a99-...", "target": "root@192.0.2.10:22"}}
 ```
 
 `channel` 为引擎分配的 u32 通道号（用于二进制帧，从 1 开始递增）。失败返回 `-32000`（`message` 说明 connect / auth / pty 哪一步失败）。
@@ -172,7 +173,7 @@
 
 ```json
 {"event": "hostkey.verify", "data": {
-  "id": "s1:hk:1", "sessionId": "s1", "host": "192.168.2.10", "port": 22,
+  "id": "s1:hk:1", "sessionId": "s1", "host": "192.0.2.10", "port": 22,
   "fingerprint": "SHA256:...", "algorithm": "ssh-ed25519",
   "known": false, "changed": false
 }}
@@ -363,3 +364,11 @@ Phase 7 同样**未新增、未修改**任何引擎 JSON-RPC 方法、事件或�
 
 - `PROTOCOL_VERSION = 1`（`engine.ping` 返回 `protocol: 1`）。
 - 不兼容变更时递增并更新本文档。
+
+## Phase 8（0.6.0）协议说明：仅新增向后兼容方法，PROTOCOL_VERSION 仍为 1
+
+| 方法 | 参数 | 结果 |
+|---|---|---|
+| `sftp.transfer` | `{id, sftpId, remotePath, dstConnectionId, dstRemotePath, overwrite?}` | `{id, total}`（异步服务器到服务器流式对拷，128 KiB 分块、边传边算 SHA256，不落本地磁盘；进度与完成复用 `sftp.progress` / `sftp.done`，done 额外携带 `sha256` 与 `direction: "transfer"`，支持 `sftp.cancel`） |
+
+- 广播输入、Batch Exec / Batch Push、Follow CWD（OSC 7）、OSC 52 写剪贴板、关键字正则高亮、生产命令护栏、工作区模板与 PIN 模糊锁屏全部在 Electron 主进程 / 渲染进程内编排，复用现有 `session.exec`、`sftp.upload`、`stats.now` 与二进制 `0x01` 帧，引擎 `PROTOCOL_VERSION` 保持 `1` 不变。

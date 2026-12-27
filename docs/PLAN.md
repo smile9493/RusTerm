@@ -1,16 +1,18 @@
 # RusTerm 规划与现状实录
 
-> **本文档定位（2026-12-26，0.5.0 Phase 7 校准）**
-> 本文区分「当前 0.5.0 现状」与「历史阶段实施记录」：
-> - **第 1～5 节**：截至 Phase 7 / `0.5.0` 的真实架构、安全边界、平台与测试现状。
+> **重大架构迁移通告（2026-12-27）**：项目已确定迁移为 **纯 Rust + GPUI 原生 Windows 桌面程序**（参照 Zed / Argus，进程内 russh + `alacritty_terminal` 自绘终端，D3D11 渲染，退役 Electron/TS 壳）。确定规划、crate 划分、终端自绘设计、数据兼容方案与 M0–M5 路线详见 **[`docs/GPUI_MIGRATION_PLAN.md`](./GPUI_MIGRATION_PLAN.md)**。本文其余部分记录的是**并存期旧 Electron 架构（0.6.0 工作区及以前）**的实现与历史实录，原生版演进以 `GPUI_MIGRATION_PLAN.md` 为准。
+>
+> **原文档定位（2026-12-26，0.5.0 Phase 7 校准）**
+> 本文区分「当前 0.6.0 现状」与「历史阶段实施记录」：
+> - **第 1～5 节与第 12 节**：截至 Phase 8 / `0.6.0`（工作区）的真实架构、多机协同与终端护栏能力、安全边界、平台与测试现状。
 > - **折叠归档区**：Phase 4（`0.2.0`）时期的问题诊断底稿（原第 1～7 节）。其中指出的连接复用、凭据泄露、单实例 SFTP、分屏手感、自包含测试等短板**已在 Phase 5 与 Phase 6 解决**，仅作决策历史留存，**不代表当前状态**。
 > - **文末第 8～11 节**（编号保留便于追溯）：Phase 5（`0.2.1`）、Phase 6（`0.4.0`）与 Phase 7（`0.5.0` tmux 探测/接回/鼠标透传）的完整实施与验证证据，以及第 11 节 Phase 8 `v0.5.0` 正式发布与检查更新验收记录。
 
 ---
 
-## 1. 一句话结论与当前完成度（0.5.0）
+## 1. 一句话结论与当前完成度（0.6.0 工作区）
 
-RusTerm 在 **`0.5.0`** 阶段是一个**架构分层清晰、凭据边界收口、支持远端 tmux 自动探测/会话接回与鼠标透传、支持 Windows 与 Linux 安装包、并有自包含自动化测试与 CI 保障的桌面 SSH 终端**。
+RusTerm 在 **`0.6.0`（工作区）** 阶段是一个**架构分层清晰、凭据边界收口、支持远端 tmux 自动探测/会话接回与鼠标透传、支持多机命令广播/批量执行与分发/集群状态总览/SFTP 跨机直传与生产护栏、支持 Windows 与 Linux 安装包、并有自包含自动化测试与 CI 保障的桌面 SSH 终端**。已发布正式版仍为 `0.5.0`。
 
 - **窄口径（各 Phase 计划项）**：Phase 0–7 计划项全部完成并附验证记录。
 - **宽口径（日常主力使用体验）**：已具备连接复用分屏、按连接隔离的 SFTP 缓存与目录递归、可配置自动隧道、分组/OSC 标题/标签排序、启动命令（如 `tmux new -As rusterm`）与工作区/引擎自愈恢复。与商业级终端的主要差距收敛在**代码签名、静默自动更新、真·断线会话续接（B2/daemon）和 macOS 平台分发**。
@@ -23,7 +25,7 @@ RusTerm 在 **`0.5.0`** 阶段是一个**架构分层清晰、凭据边界收口
 | 隧道与转发 | **~90%** | `-L` / `-R` / SOCKS5 `-D` / 双向 UDS 转发；`Profile.tunnels` 随连接自动拉起；独立 Profile 隧道（脱离 PTY 存在）；不随工作区盲目重放监听 | 隧道变更通知为事件推送，无流量统计图表 |
 | 服务器监控 | **~80%** | 后台 `exec` 采样 CPU（含差分利用率）/内存/磁盘/网络速率/uptime，挂接 `connectionId`，不随单个 PTY 关闭中断 | 仅适配 Linux（`/proc`） |
 | 分屏、标签与工作区 | **~92%** | 二叉树分屏共享同一底层 Connection（A2）；分隔条拖动调比例并持久化（0.15–0.85）；`Alt+方向键` 几何导航；`Ctrl+Shift+D/E` 分屏、`Ctrl+Shift+T` 恢复最近关闭标签（内存 10 条）；标签拖拽排序与分组；跨标签并行恢复与 `startupCommand` | 恢复的是「重新登录」，不是接回原 PTY 缓冲/现场 |
-| 命令片段 Snippets | **~90%** | 分组筛选、快捷键绑定（焦点在终端即可触发）、`{{host}}/{{user}}/{{port}}/{{name}}` 变量替换、仅插入/回车开关 | — |
+| 命令片段 Snippets | **~92%** | 分组筛选、快捷键绑定（焦点在终端即可触发）、`{{host}}/{{user}}/{{port}}/{{name}}` 变量替换、仅插入/回车开关；内置 Linux 运维指令包（`linux-ops` 默认启用）与本地 JSON 指令包导入/启停/卸载骨架（`snippet-packs.json`），包内片段只读、可复制为我的片段；`risk`/`confirm` 与生产非只读统一确认护栏 | 未做第三方 JS 插件运行时（无新面板 API、无在线包市场） |
 | 凭据与安全边界 | **~90%** | `connection.open` 引用计数模型；`safeStorage`（DPAPI）加密口令与私钥口令；解密只在主进程/引擎侧完成（删除渲染进程 `vault:reveal` 接口）；唯一引擎 WS 收在主进程（D），渲染进程仅持 MessagePort 二进制通道，无 token 与明文口令接口 | CSP 与 sandbox 已开；未做第三方渗透审计 |
 | 稳定性、恢复与生命周期 | **~82%** | 引擎 stdin EOF 退出防孤儿；引擎崩溃自动拉起并跨标签并行重登各窗格；支持 `tmuxMode` auto/create 自动探测并接回远端 tmux 会话（多窗格会话名固化隔离、鼠标透传），重开客户端/自愈后接回远端工作现场 | 仍为 B1 模型：引擎随客户端退出，旧本地 PTY/SSH 缓冲不续接，靠远端 tmux 恢复工作现场 |
 | 打包、测试与分发 | **~86%** | Windows NSIS + portable（0.5.0 CI 构建并从 `resources/rus-term-engine.exe` 冒烟拉起引擎）；Linux AppImage + deb（CI 构建并验证 `resources/rus-term-engine` 与无头拉起）；GitHub Release `v0.5.0` 与 `0.4.0 → 0.5.0` 检查更新实测；自包含临时 sshd UI E2E、mock/real tmux E2E 与 Python E2E（不改 `authorized_keys`）；GitHub Actions CI（Ubuntu + Windows） | 无代码签名（SmartScreen 提示）；无静默自动更新（手动下载安装）；macOS 仅预留配置无产物 |
@@ -94,6 +96,7 @@ RusTerm 在 **`0.5.0`** 阶段是一个**架构分层清晰、凭据边界收口
 | Phase 5（A2 Connection 解耦、C 隧道/SFTP 一级化、D 唯一 WS 主进程收口、0.2.1 止血基线） | `0.2.1` | 已完成并推送提交 `43bdb5d`；记录见第 8 节 |
 | Phase 6（分屏比例/导航、OSC 标题/标签排序/分组/并行恢复/startupCommand、WebGL 与会话日志、SFTP 拖拽与递归、Snippets 增强、自包含 E2E、Windows Agent 实测、检查更新、Win+Linux 打包与 CI） | `0.4.0` | 已完成并发布 GitHub Release `v0.4.0`，CI 全绿；记录见第 9 节 |
 | Phase 7（远端 tmux `session.exec` 探测与 `list-sessions`、auto/create 接回与会话选择弹窗、多窗格会话名隔离、`tmux mouse on` 与 xterm 鼠标透传/Shift 选择、恢复与自愈同路、评审修复加固） | `0.5.0` | 已完成并发布 GitHub Release `v0.5.0`；实施与验证记录见第 10 节，发布记录见第 11 节 |
+| Phase 8（多机命令广播/批量执行/批量分发+SHA256、Fleet Matrix 与工作区模板、SFTP Follow CWD/直编自动回传/跨机流直传、关键字高亮/OSC52/生产命令护栏/跨机历史/模糊锁屏） | `0.6.0` | 功能完成（工作区未提交）；实施与验收见第 12 节 |
 
 ---
 
@@ -230,7 +233,7 @@ RusTerm 目前的真实定位是：**内核协议栈扎实、重型功能齐全�
 - **安装包与签名**：NSIS `oneClick: true, perMachine: false`（按当前用户安装，无需管理员权限），便携版单文件运行。`forceCodeSigning: false`，无证书签名，分发给他人必遇 SmartScreen。无 `electron-updater`。
 - **测试基建现状**：
   - 引擎集成测试：`engine/tests/stage2.rs`（Rust 内嵌 sshd/mock 或本机 sshd）+ `tests/e2e/test_phase1.py`、`test_hostkey.py`、`test_stage3.py`（在构建机跑）。
-  - UI E2E：`scripts/e2e-ui.cjs`（Windows 本机 Playwright 驱动 Electron）。强依赖真实 SSH 服务器（默认 `192.168.2.227`）且测试脚本里包含「临时往 root 的 `authorized_keys` 追加公钥再删除」的管理员操作（`sshAdmin`），**不是纯隔离自包含测试**，换环境或 CI 上跑需要改造。
+  - UI E2E：`scripts/e2e-ui.cjs`（Windows 本机 Playwright 驱动 Electron）。强依赖真实 SSH 服务器（默认 `192.0.2.227`）且测试脚本里包含「临时往 root 的 `authorized_keys` 追加公钥再删除」的管理员操作（`sshAdmin`），**不是纯隔离自包含测试**，换环境或 CI 上跑需要改造。
 
 ---
 
@@ -286,7 +289,7 @@ RusTerm 目前的真实定位是：**内核协议栈扎实、重型功能齐全�
 |---|---|---|
 | SSH 内核 | Eugeny/russh v0.67.1（commit `44cdd087752f990b02e32ed6558c39050d3bc715`） | 2026-12-25 |
 | 进程架构 | 方案 B：独立 Rust 引擎进程 + Electron/TS 前端，WebSocket over 127.0.0.1 通信 | 2026-12-25 |
-| 编译环境 | Windows 开发机不装 Rust、不跑 cargo；Linux LAN 构建机（192.168.2.227，Rust 1.91.0）编译并通过 `cargo xwin` 交叉编译 Windows 引擎 | 2026-12-25 |
+| 编译环境 | Windows 开发机不装 Rust、不跑 cargo；Linux LAN 构建机（192.0.2.227，Rust 1.91.0）编译并通过 `cargo xwin` 交叉编译 Windows 引擎 | 2026-12-25 |
 | 加密后端 | russh 默认 aws-lc-rs（构建机已配 cmake/clang/nasm/cargo-xwin） | 2026-12-25 |
 | 界面风格 | 跟随 Argus 应用视觉体系（`docs/STYLE.md`），支持浅/深/跟随系统与三套配色 | 2026-12-26 |
 | 凭据加密 | Electron `safeStorage`（Windows DPAPI） | 2026-12-26 |
@@ -353,10 +356,10 @@ RusTerm 目前的真实定位是：**内核协议栈扎实、重型功能齐全�
 ### 8.6 验证证据汇总（均在本机或构建机真实执行通过）
 | 验证项 | 执行位置 | 结果 |
 |---|---|---|
-| `cargo test --bin rus-term-engine`（4 项单测，含带空格引号 ProxyCommand） | 构建机 `192.168.2.227` | 4 passed / 0 failed |
+| `cargo test --bin rus-term-engine`（4 项单测，含带空格引号 ProxyCommand） | 构建机 `192.0.2.227` | 4 passed / 0 failed |
 | `tests/e2e/test_stage3.py`（含新增第 8 步：同一 `connectionId` 开 2 PTY + SFTP + 本地隧道，关 1 个 PTY 再关全部 PTY 后 SFTP 与隧道仍可用） | 构建机 Linux 引擎 + 本机 sshd | 全部 OK（`ALL STAGE3 E2E TESTS PASSED`） |
 | `npm run build`（`tsc` 严格检查 main/renderer + esbuild） | Windows 本机 | 0 错误通过 |
-| 完整 `node scripts/e2e-ui.cjs`（开发态 + 打包冒烟）：密钥登录、3 窗格共享同一 `connectionId`、渲染进程无 `getEngineToken`/`revealSecret`、SFTP 上传/下载一致、本地与 SOCKS5 隧道拿 `SSH-2.0` banner、监控卡片、Snippet 回显、主题切换、UUID 持久化、关 1 窗格后 SFTP 与 2 条隧道继续工作、杀引擎后 3 窗格逐个 `state-open` 且键入标记回显正确、退出重启恢复标签与 3 窗格分屏 | Windows 本机 Electron 0.2.1 → `192.168.2.227` | `ALL E2E UI CHECKS PASSED` |
+| 完整 `node scripts/e2e-ui.cjs`（开发态 + 打包冒烟）：密钥登录、3 窗格共享同一 `connectionId`、渲染进程无 `getEngineToken`/`revealSecret`、SFTP 上传/下载一致、本地与 SOCKS5 隧道拿 `SSH-2.0` banner、监控卡片、Snippet 回显、主题切换、UUID 持久化、关 1 窗格后 SFTP 与 2 条隧道继续工作、杀引擎后 3 窗格逐个 `state-open` 且键入标记回显正确、退出重启恢复标签与 3 窗格分屏 | Windows 本机 Electron 0.2.1 → `192.0.2.227` | `ALL E2E UI CHECKS PASSED` |
 | 打包冒烟（0.2.1 最终包）：从 `resources/rus-term-engine.exe` 拉起引擎，状态栏 `引擎就绪 127.0.0.1:<port>` | `app/release/win-unpacked/RusTerm.exe` | `packaged smoke ok`（路径精确匹配 `resources\rus-term-engine.exe`） |
 | 旧 `connections.json` 无 `id` 迁移 + `openConnection({profileId})` 重登 | Windows 本机 Playwright 临时 profile | 补 UUID 落盘成功，重登返回 `connectionId` |
 | Profile.tunnels 自动拉起（含真实 SSH banner 转发校验）、SFTP 切标签缓存保持 | Windows 本机 Playwright 专项脚本 | `C-STAGE VERIFY PASSED` |
@@ -409,11 +412,20 @@ RusTerm 目前的真实定位是：**内核协议栈扎实、重型功能齐全�
   - 面板支持按 `group` 分组筛选；片段可绑定快捷键字符串（如 `Ctrl+Alt+K`），终端（包括 xterm helper textarea）聚焦时按快捷键向当前活动窗格发送。
   - 发送前替换变量 `{{host}}`、`{{user}}`、`{{port}}`、`{{name}}`，取值来自当前标签的 `ConnectionProfile`。
 
+### 命令片段指令包骨架（2026-12-27）
+
+- 数据分离：用户片段继续只存 `userData/snippets.json`（首次启动若不存在则写入旧预置 4 条作为用户片段，可编辑删除）；包开关与导入包存 `userData/snippet-packs.json`（`{ enabled, imported }`）。`snippets:list` 运行时合并「已启用包片段（`id` 形如 `pack:<packId>:<itemId>`）+ 用户片段」，包片段绝不写入 `snippets.json`。
+- 内置 `linux-ops` 包（`app/src/snippet-packs.ts`）默认启用，按系统 / 磁盘 / 进程 / 网络 / 日志 / 服务分组；只读命令可直接执行，日志与服务类默认 `noEnter` 只插入。内置包不可卸载，只可禁用。
+- JSON 导入校验：必须有 `id`（仅 `[a-zA-Z0-9._-]` 且不与内置冲突）、`name`、非空 `snippets[]`（≤200 条、每条有非空 `name`/`command`）；导入后默认禁用，用户在「片段 → 指令包」面板手动开启。支持卸载导入包，不支持卸载内置包。
+- 风险护栏：`risk: "read" | "mutate" | "deploy"` 与 `confirm: boolean`。`curl/wget ... | sh/bash` 自动识别为 `deploy`（且强制 `noEnter`）；面板单击和快捷键统一走 `runSnippetCommand`：锁屏拒绝 → `mutate`/`deploy`/`confirm`/生产非只读先弹 `confirmDialog`（展示目标主机与完整命令）→ 按 `noEnter` 或「仅插入」发送。「仅插入」同样跳过自动回车，但仍受锁屏限制。
+- 主进程锁屏期间拒绝 `snippets:save/delete` 与 `snippet-packs:set-enabled/import/remove` 写操作；主进程 `snippets:changed` 广播自动同步片段列表与快捷键表。
+- 本轮不预装第三方一键部署脚本，不做第 3 步第三方 JS 插件运行时。
+
 ### 9.4 模块三：测试、Windows Agent、更新检查与发布
 
 - **自包含测试**
   - 新增引擎测试二进制 `engine/src/bin/test_sshd.rs`（`cargo build --features test-server --bin rus-term-test-sshd`）：russh + russh-sftp 实现，监听 `127.0.0.1` 随机端口，内存随机 host key、命令 mock shell（含 OSC title、stty size、PTY resize）、基于临时根目录的沙箱 SFTP、`direct-tcpip` 转发与模拟监控采样；`--agent-pipe <path>` 模式可在 Unix socket 或 Windows 命名管道上提供 SSH Agent 协议。
-  - `scripts/e2e-ui.cjs` 默认启动本地临时 `rus-term-test-sshd.exe`，不再连接 `192.168.2.227`、不再修改任何机器的 `authorized_keys`；仅当显式设置 `RUS_TERM_TEST_HOST` 时才走指定局域网主机。
+  - `scripts/e2e-ui.cjs` 默认启动本地临时 `rus-term-test-sshd.exe`，不再连接 `192.0.2.227`、不再修改任何机器的 `authorized_keys`；仅当显式设置 `RUS_TERM_TEST_HOST` 时才走指定局域网主机。
   - Python 引擎 E2E 新增 `tests/e2e/sshd_fixture.py`：`test_phase1.py`、`test_hostkey.py`、`test_stage3.py` 统一经 `temporary_sshd()` 启动 `/usr/sbin/sshd`（临时端口、临时 HostKey、临时 `AuthorizedKeysFile`、`internal-sftp`、临时 `HOME`/`known_hosts`），测试结束自动停 sshd 并删除临时目录，不读写用户或系统 `~/.ssh/authorized_keys`。仅当本机 sshd 配置检查不通过时才回退 `127.0.0.1:22` 并对 `authorized_keys` 做精确追加与字节级还原。
 - **Windows Agent 实测**（`scripts/e2e-win-agent.cjs`）
   - 引擎 `engine/src/auth.rs` 的 `openssh_pipe_connect` 支持 `RUS_TERM_AGENT_PIPE` 环境变量覆盖命名管道路径（默认仍为 `\\.\pipe\openssh-ssh-agent`）。
@@ -433,11 +445,11 @@ RusTerm 目前的真实定位是：**内核协议栈扎实、重型功能齐全�
 |---|---|---|
 | `node scripts/e2e-ui.cjs`（自包含本地 `rus-term-test-sshd`，不碰 `authorized_keys`） | Windows 本机 Electron 38 | `ALL E2E UI CHECKS PASSED (self-contained local sshd)`：公钥登录 + `startupCommand` 回显、OSC 标题同步、`Ctrl+Shift+D/E` 3 窗格分屏、`Alt+方向键` 几何切窗格、标签拖拽排序（`["t2","t1"]`）、关标签确认 + `Ctrl+Shift+T` 恢复、SFTP 无同名直传 + 目录递归上传 + 同名冲突跳过 + 远端目录递归下载 + 切标签保持 cwd、本地转发与 SOCKS5 拿 SSH banner、监控 CPU/内存采样、Snippets 分组 + `Ctrl+Alt+K` + 变量替换、scrollback/复制粘贴/会话日志落盘、`safeStorage` 保存 `group`/`startupCommand`、杀引擎后并行自愈重登且比例保持、重启恢复分屏比例（实测 `ratio=0.7524569367558458`）、检查更新网络 403 容错不阻断 |
 | `node scripts/e2e-win-agent.cjs` | Windows 本机 | `ALL WINDOWS AGENT CHECKS PASSED`：命名管道 `\\.\pipe\rus-term-agent-e2e-<pid>` 上完成 `authKind:"agent"` 公钥认证 + PTY 回显；管道不可达报错路径返回正常错误（`failedCleanly=true`）；Pageant 未运行记录跳过 |
-| `bash tests/e2e/run.sh <linux-engine>`（`test_hostkey.py` + `test_phase1.py` + `test_stage3.py`） | Linux 构建机 `192.168.2.227`（临时 `sshd` 监听随机端口，临时 HOME/known_hosts） | `ALL HOSTKEY PERSISTENCE TESTS PASSED`、`ALL PHASE1 TESTS PASSED`、`ALL STAGE3 E2E TESTS PASSED`（含 SFTP 6MiB 传输/取消、local/remote/SOCKS5/UDS 隧道、A2 多通道引用计数解耦） |
+| `bash tests/e2e/run.sh <linux-engine>`（`test_hostkey.py` + `test_phase1.py` + `test_stage3.py`） | Linux 构建机 `192.0.2.227`（临时 `sshd` 监听随机端口，临时 HOME/known_hosts） | `ALL HOSTKEY PERSISTENCE TESTS PASSED`、`ALL PHASE1 TESTS PASSED`、`ALL STAGE3 E2E TESTS PASSED`（含 SFTP 6MiB 传输/取消、local/remote/SOCKS5/UDS 隧道、A2 多通道引用计数解耦） |
 | `scripts/pack-win.ps1`（`electron-builder --win nsis portable`） | Windows 本机 | 生成 `RusTerm-Setup-0.4.0.exe`（约 105.5 MB）与 `RusTerm-0.4.0-portable.exe`（约 97.1 MB）；`win-unpacked/resources/rus-term-engine.exe` 存在 |
 | Windows 打包冒烟（`RUS_TERM_E2E_SKIP_DEV=1` 跑 `runPackagedSmoke`） | Windows 本机 `app/release/win-unpacked/RusTerm.exe` | `packaged smoke ok: 引擎就绪 127.0.0.1:58078; engine=...\win-unpacked\resources\rus-term-engine.exe`（精确验证从包内 `resources` 拉起） |
-| Linux 打包（`scripts/pack-linux.sh`：`cargo build --release` + `electron-builder --linux AppImage deb`） | Linux 构建机 `192.168.2.227`（Debian 13） | 生成 `RusTerm-0.4.0-x86_64.AppImage`（约 117 MB）与 `rus-term-app_0.4.0_amd64.deb`（约 91 MB）；`resources/rus-term-engine` 为 x86-64 ELF 可执行文件且直接运行输出 `listening` JSON、stdin EOF 自动退出 |
-| Linux 桌面启动实测（AppImage `--appimage-extract` 后在 `xvfb-run` 下运行 `./squashfs-root/AppRun --no-sandbox`） | Linux 构建机 `192.168.2.227` | `AppImage resources/rus-term-engine OK`；`ps -ef` 确认桌面应用成功拉起 `squashfs-root/resources/rus-term-engine`（PID 36449）；验证后进程已清理 |
+| Linux 打包（`scripts/pack-linux.sh`：`cargo build --release` + `electron-builder --linux AppImage deb`） | Linux 构建机 `192.0.2.227`（Debian 13） | 生成 `RusTerm-0.4.0-x86_64.AppImage`（约 117 MB）与 `rus-term-app_0.4.0_amd64.deb`（约 91 MB）；`resources/rus-term-engine` 为 x86-64 ELF 可执行文件且直接运行输出 `listening` JSON、stdin EOF 自动退出 |
+| Linux 桌面启动实测（AppImage `--appimage-extract` 后在 `xvfb-run` 下运行 `./squashfs-root/AppRun --no-sandbox`） | Linux 构建机 `192.0.2.227` | `AppImage resources/rus-term-engine OK`；`ps -ef` 确认桌面应用成功拉起 `squashfs-root/resources/rus-term-engine`（PID 36449）；验证后进程已清理 |
 
 ### 9.6 未覆盖与限制（诚实记录）
 
@@ -497,7 +509,7 @@ RusTerm 目前的真实定位是：**内核协议栈扎实、重型功能齐全�
 | 测试项 | 环境 | 结果 |
 |---|---|---|
 | TypeScript 编译（`npm run build`：`tsc` main + renderer + esbuild） | Windows 本机 | 通过，0 编译错误 |
-| Linux 真实 tmux 冒烟（`python3 tests/e2e/test_tmux_smoke.py <engine>`） | Linux 构建机 `192.168.2.227`（已安装 `tmux 3.5a`，临时 `sshd` 随机端口 + `TMUX_TMPDIR` 隔离 socket） | `OK session.exec 探测真实 tmux 成功，list-sessions 包含 rterm-e2e-...` → `OK 关闭 PTY 后重新 attach-session 接回 + set-option mouse on 生效` → `ALL REAL TMUX SMOKE PASSED` |
+| Linux 真实 tmux 冒烟（`python3 tests/e2e/test_tmux_smoke.py <engine>`） | Linux 构建机 `192.0.2.227`（已安装 `tmux 3.5a`，临时 `sshd` 随机端口 + `TMUX_TMPDIR` 隔离 socket） | `OK session.exec 探测真实 tmux 成功，list-sessions 包含 rterm-e2e-...` → `OK 关闭 PTY 后重新 attach-session 接回 + set-option mouse on 生效` → `ALL REAL TMUX SMOKE PASSED` |
 | 自包含 UI E2E（`node scripts/e2e-ui.cjs`，未改 `authorized_keys`） | Windows 本机 Electron + 交叉编译 `rus-term-test-sshd.exe` | `ALL E2E UI CHECKS PASSED (self-contained local sshd)`：原有 1–11 项（`startupCommand` 在 `tmuxMode=off` 下执行、OSC、分屏、SFTP、隧道、监控、Snippets、杀引擎自愈、重启恢复比例）全部回归通过；新增断言全部通过：①`auto` 接回预置 `rusterm`（`TMUX_MOCK_ATTACHED:rusterm`）+ `mouse on`；②鼠标点击透传收到 `TMUX_MOUSE_INPUT:` 回显且 `rightClickPaste` 降级；③Shift 点击/拖动；④分屏第二窗格用 `rusterm-2`；⑤目标名不存在弹出会话列表并附着 `extra-1`；⑥杀引擎自愈重接 `rusterm`；⑦关闭重开客户端（已保存连接）工作区恢复自动接回 `rusterm`；⑧`NO_TMUX` 回退普通 shell 并执行 `startupCommand` |
 | 打包态冒烟（`runPackagedSmoke`） | Windows 本机 `app/release/win-unpacked/RusTerm.exe` | `packaged smoke ok: 引擎就绪 ... engine=...\resources\rus-term-engine.exe` |
 
@@ -545,7 +557,7 @@ Phase 8 目标：不改桌面版本号（仍为 `0.5.0`）、不改 `PROTOCOL_VE
 
 - **Windows `resources` 引擎冒烟**（对实际发布的同一套源码树与交叉编译引擎，在重打目录前执行）：
   - 命令：`RUS_TERM_E2E_SKIP_DEV=1 node scripts/e2e-ui.cjs`
-  - 输出：`[e2e-ui] packaged smoke ok: 引擎就绪 127.0.0.1:53564; engine=C:\githubprogram\RusTerm\app\release\win-unpacked\resources\rus-term-engine.exe`（确认非根目录/外部引擎，而是从同目录 `resources/` 拉起）。
+  - 输出：`[e2e-ui] packaged smoke ok: 引擎就绪 127.0.0.1:53564; engine=<本机代码目录>\RusTerm\app\release\win-unpacked\resources\rus-term-engine.exe`（确认非根目录/外部引擎，而是从同目录 `resources/` 拉起）。
 - **Linux 引擎冒烟**（构建机）：`linux-unpacked/resources/rus-term-engine` 可执行，启动输出 `{"event":"listening","port":43771,...}` 且 stdin EOF 后正常退出。
 
 ### 11.3 检查更新链路实测输出
@@ -565,3 +577,69 @@ Phase 8 目标：不改桌面版本号（仍为 `0.5.0`）、不改 `PROTOCOL_VE
 
 - 安装包仍未做代码签名（Windows SmartScreen 需手动允许）；更新仅提示并跳转 Release 页，需用户手动下载安装，不做 `electron-updater` 静默替换。
 - 会话生命周期仍为 **B1**（引擎随 Electron 退出），跨重启/自愈恢复远端现场依靠远端 tmux 接回（`tmuxMode: auto/create`），不做 B2 守护进程会话续接，也不做 `tmux -CC`。
+
+---
+
+## 12. 密钥库与密码凭据管理（0.5.x 增量，未改协议版本）
+
+### 12.1 目标与数据模型
+
+- 将原先散落在桌面、Downloads、`DesktopWorkbench` 的私钥收口进应用私有密钥库：`app.getPath("userData")/keys/`（打包态 `%APPDATA%\RusTerm\keys\`）。
+  - `<keyId>.bin`：用 Electron `safeStorage`（Windows DPAPI）加密的私钥 PEM 文本。
+  - `index.json`：只存元数据 `id`、`name`、`algorithm`、`fingerprint`（`SHA256:...`）、`encrypted`、`importedAt`、`sourceFileName`，绝不写 PEM 与口令。
+- `ConnectionProfile` 增加 `privateKeyId?: string`，`privateKeyPath` 仅保留作迁移输入。启动时若旧连接的 `privateKeyPath` 文件仍存在，自动导入密钥库、改写为 `privateKeyId` 并清除 `privateKeyPath`；`authKind: auto` 改绑后切为 `key` 以固定走库内密钥。
+- 源文件不删除、不修改 `~/.ssh/config`。删除库内密钥前检查 `usedBy`，有连接引用则拒绝删除并列出连接名称。
+
+### 12.2 认证与凭据链路
+
+- 新建主进程模块 `app/src/key-store.ts`：私钥头校验（OpenSSH/PEM）、`ssh-keygen -y` 推导 SHA256 公钥指纹（临时 0600 文件读后即删）、DPAPI 加解密、正文去重、重命名/删除、解析 `~/.ssh/config` 的 `IdentityFile`。加密私钥未提供口令时先记占位指纹，用户在表单或口令弹窗提供正确口令后自动补全精确指纹与算法。
+- `app/src/engine-bridge.ts` `buildAuth` 在存在 `privateKeyId` 时，由主进程 `getPrivateKeyPem` 解密后经 `{"type":"key","privateKey":"<PEM>","passphrase":"..."}` 发给本机引擎（`engine/src/auth.rs` 原生支持，引擎代码与协议版本均未改动）。
+- 渲染进程只能通过 IPC 拿到摘要（名称、指纹、是否加密、引用方、是否存在已保存密码/口令），不存在返回 PEM 明文的接口。口令输入弹窗增加「记住口令」复选框，登录成功后主进程以 `passphraseEnc` 加密入库并回填密钥指纹。
+
+### 12.3 界面（独立设置窗口「密钥与凭据」页，已取代原右侧「凭据」面板）
+
+- 设置已从主窗口 modal `<dialog>` 升级为独立 `BrowserWindow`（`src/settings.html` + `src/settings-renderer.ts`），左侧分类：外观 / 终端 / 安全护栏 / 密钥与凭据 / 备份与恢复；右侧工具栏去掉「凭据」，保留 SFTP / 隧道 / 监控 / 片段 / 历史 / 协同。
+- 右侧「历史」面板（`src/history-panel.ts`）：`command-history.json` 条目扩展为 `{ command, ts, connKey, profileId?, host, name, group?, source? }`，按 `connKey`（`id:<profileId>` 或 `host:port:user`）隔离去重，新增 `history:list` 与 `history:changed` 广播；兼容旧记录，锁屏期间主进程拒绝写入；`Ctrl+Alt+H` 跨机检索同步显示主机与时间。
+- 凭证面板 `app/src/vault-panel.ts` 挂载到设置窗 `#settings-vault-host`，沿用 Argus 视觉令牌。主窗口监听 `vault:changed` 自动刷新连接列表与密钥下拉；设置保存通过 `settings:changed` 即时同步主窗口；锁屏广播 `lock:changed` 同步模糊设置窗，锁定期主进程拒绝凭证写操作。
+- 密钥区：展示名称、算法、指纹、是否带口令、来源文件名、引用连接名；支持导入（带口令询问）、重命名、删除（被引用时拒绝并提示引用方）。
+- 凭据区：按连接展示 `已保存密码` / `已保存私钥口令` / `未保存口令`；支持内联掩码框更新密码/私钥口令，清除密码（`vault:clear-secret`）与清除口令（`vault:clear-passphrase` / `vault:save-passphrase` 传空），清除后下次连接重新询问。
+- 首次打开面板自动同步：扫描已保存连接的 `privateKeyPath` 与 `~/.ssh/config` 中 `IdentityFile`（只对 `key`/`auto` 认证连接改绑，避免影响密码登录连接）。
+- 连接表单私钥区从路径输入框改为密钥库下拉选择 `#f-key-select` + 「导入…」按钮；`connections.json` 有 `privateKeyId` 时不再落盘 `privateKeyPath`。
+
+### 12.4 验证
+
+- `cd app && npm run build` 通过（同时修正 `tsconfig.json` `include` 补入 `src/key-store.ts`，避免增量 tsc 漏发新文件编译产物）。
+- 本机实机验证（`%APPDATA%\RusTerm`）：
+  - 自动导入 `id_ed25519_1panel`（`ssh-ed25519` `SHA256:...`）和 `~/.ssh/id_ed25519` 两把密钥；`.bin` 与 `index.json` 均无明文 `PRIVATE KEY-----`。
+  - `ssh-config: v4` 自动改绑为 `authKind: "key"` + `privateKeyId`（无 `privateKeyPath`），双击连接 `v4` 登录成功并回显 `VAULT_KEY_OK_12`。
+  - 删除被 `v4` 引用的密钥被拒绝并返回引用连接名；密码的保存/更新/清除状态与面板显示一致；`nas` 的原有已保存密码保持不变。
+- 自包含 UI E2E（`node scripts/e2e-ui.cjs` 第 13 段，使用 `rus-term-test-sshd` 与临时生成的两把 ed25519 密钥，不动任何系统 `authorized_keys`）全量通过：
+  - 旧 `privateKeyPath` 启动自动导入并改绑；源私钥文件移走后库内密钥仍可登录（内联 PEM 生效）；
+  - 加密私钥登录弹口令框、勾选记住口令登录成功后持久化 `hasPassphrase`；重启客户端密钥库保留、加密私钥免口令登录；清除口令后重连再次弹窗。
+  - 原有 `connectProfileViaUi` 辅助函数同步改为密钥库导入 + 下拉选择，Phase 6 / Phase 7 及打包 smoke 全部回归通过。
+
+## 13. 密钥生成与部署、口令加密备份、共享凭据（0.5.x 增量）
+
+- **边界**：不升 `PROTOCOL_VERSION`、不改 Rust 引擎登录协议、不升桌面版本号；不做 SSH 证书、FIDO2/U2F、GSSAPI 与 Pageant 实机测试。
+- **应用内生成与公钥部署**：
+  - `app/src/key-store.ts` 增加 `generateKeyPair`（本机 `ssh-keygen`，临时目录 `userData/keys/.tmp`，读入后立即清理临时文件，不写 `~/.ssh`）和 `getPublicKeyLine`（只返回 `ssh-keygen -y` 推导的公钥行）。
+  - `keys:generate` / `keys:public` / `keys:deploy` 三个 IPC：部署由主进程用已保存凭据 `connection.open` 临时连接，经 `session.exec` 执行固定脚本（`umask 077`、建 `~/.ssh`、按行去重追加公钥、`chmod 600`），完成后关闭临时连接；不改连接的认证方式。
+- **口令加密备份（`app/src/vault-backup.ts`）**：
+  - 用户口令 `scrypt`（N=16384, r=8, p=1）派生 256 位密钥，`AES-256-GCM` 加密 JSON 信封（`format: "rusterm-vault-backup"`, `version: 1`, `salt`/`N`/`r`/`p`/`iv`/`tag`/`data`）。口令不落盘、不进日志。
+  - 导入先整体解密并校验格式，口令错误或包损坏直接拒绝、零写入；正确后密钥按正文/指纹去重映射旧 id，凭据按明文内容复用或新建，连接按 id 合并（本地已有不覆盖主机信息，只补缺引用），全部用本机 `safeStorage` 重新 DPAPI 加密。
+- **共享凭据与密码生成器**：
+  - `app/src/credential-store.ts` 维护 `userData/credentials.json`（`id`/`name`/`kind`/`secretEnc`），`ConnectionProfile` 新增 `secretId`/`passphraseId`；启动自动把旧 `secretEnc`/`passphraseEnc` 迁为共享凭据引用，`engine-bridge.ts` 登录优先按引用解密、回退旧字段。
+  - 删除凭据前检查连接引用并拒绝（列出连接名）；清除某连接密码只解除该连接的 `secretId`。密码生成器使用 `crypto.randomBytes` 生成 20 位去易混字符随机串，仅在生成 IPC 中当次返回。
+- **测试服务器与 E2E**：
+  - `engine/src/bin/test_sshd.rs` 新增 `try_exec_deploy_script` 仅识别 RusTerm 固定部署脚本（含 `RUS_TERM_DEPLOY_OK`），把公钥追加到该测试进程 `HOME/.ssh/authorized_keys`，并在 `auth_publickey` 校验该沙盒文件；通过构建机交叉编译拉回 `dist/`。
+  - `scripts/e2e-ui.cjs` 第 14 段自包含验证：生成 ed25519/RSA 入库且无明文残留、`.tmp` 清空、共享凭据引用/删除保护/密码生成器、部署公钥后新密钥登录成功、备份文件不含明文、错误口令导入零写入拒绝、正确口令导入新 `userData` 后指纹与密码状态完整恢复。
+
+## 12. Phase 8 实施记录（多机集群协同、终端与 SFTP 深度效率，0.6.0，2026-12-27）
+
+- **数据与通道**：`ConnectionProfile` 新增 `countryCode`（ISO 两位大写，国旗 emoji + 国家代码，零联网 GeoIP）、`tags`（去重 ≤8）、`envLevel`（prod/staging/dev）。`AppSettings` 增加 `osc52Enabled`（默认开）、`osc7FollowEnabled`（默认关）、`highlightEnabled`/`highlightRules`、`commandGuardPatterns` 与 PIN 哈希字段。
+- **8.1 多机协同（`fleet-panel.ts`）**：命令广播支持「当前标签全部分屏」或勾选会话，目标窗格 `.broadcast-active` 黄色描边与角标，经 `0x01` 输入分发且排除重复发送；Batch Exec 复用活跃 `connectionId`（主进程维护 profileId→connectionId 集合）或临时建连（finally 关闭临时连接），并发池上限 16，表格展示主机/国家/退出码/耗时/展开输出并导出 Markdown 报告；Batch Push 并行 SFTP 上传后经远端 `sha256sum`（兜底 `shasum -a 256`）核对本地 SHA256。
+- **8.2 Fleet Matrix 与模板**：复用 `stats.now` 按 2/5/10/30s 轮询 CPU/内存/磁盘/网络速率/RTT，磁盘 >90%、连续 2 次 CPU>90% 或断连自动标红置顶，点击行跳对应终端标签；模板存 `userData/workspace-presets.json`（仅存布局/profileId，不存口令与回滚），`Ctrl+K` 选择器一键重建标签分屏。
+- **8.3 SFTP 深度联动**：OSC 7 `file://host/path` 开启时同步当前 connectionId 的 SFTP 目录；远程文件双击/「直编」下载到 `userData/sftp-edit-cache/<hash>/` 并用 `shell.openPath` 打开，主进程 `fs.watch`（300ms 防抖 + SHA256 比对）自动经 `sftp.upload(overwrite:true)` 静默回传并重试 2 次（E2E 模式跳过外部编辑器返回缓存路径）；「直传」通过引擎新增 `sftp.transfer` 在两端 SFTP 流之间直接 128 KiB 管道对拷并累计 SHA256（引擎内 sha2 计算），不落本机磁盘。
+- **8.4 终端效率与安全护栏**：可视行 80ms 节流正则高亮（默认 ERROR/WARN/OK/IPv4/状态码）；OSC 52 仅允许远端写本机剪贴板，查询 `?` 一律忽略；`envLevel === "prod"` 会话本地行缓冲匹配高危正则时拦截 `\r`，弹「仍要执行 / 取消」，取消不回车不执行；跨机历史写 `command-history.json`（≤2000 条，脱敏跳过密码赋值/sshpass/-p/PRIVATE KEY/过短行），`Ctrl+Alt+H` 模糊检索插入当前终端不回车；`Ctrl+Shift+L` 进入模糊锁屏遮罩并调主进程 `lock:enter` 清空 `healCredentials` 内存口令文本、锁定期间拒绝新连接/批量 IPC；设置 PIN（4–16 位）后需 scrypt 校验解锁。
+- **边界与说明**：国家/标签为手动维护元数据；锁屏 PIN 仅保护客户端 UI 与内存口令缓存（不改动 DPAPI/safeStorage 落盘格式），主进程原始引擎句柄对已通过其它进程直连的底层通道不做强制拆除；Batch Push 要求远端支持 `sha256sum` 或 `shasum`；跨机直传前显式确认目标路径覆盖。
+- **2026-12-27 验收实测**：构建机 `cargo check --tests` 零错误，交叉编译 `rus-term-engine.exe` 与 `rus-term-test-sshd.exe` 拉回 `dist/`；构建机 Linux 引擎 `tests/e2e/run.sh`（含 Stage 3 与真实 tmux 冒烟）全绿；本机 `cd app && npm run build` 零 TS 错误，`node scripts/e2e-ui.cjs` 第 1–15 段（含三窗格广播、2 节点 Batch Exec `exit 3` 采集与报告导出、Batch Push SHA256 核对、Fleet Matrix 采样与跳标签、SFTP 直编 5s 内自动回传、prod `rm -rf` 拦截取消/放行、OSC 52 写剪贴板与模糊锁屏）全部通过（`ALL E2E UI CHECKS PASSED`）。

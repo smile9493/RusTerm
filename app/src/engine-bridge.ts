@@ -1,4 +1,8 @@
-import { MessageChannelMain, app, ipcMain, safeStorage } from "electron";
+import { MessageChannelMain, app, dialog, ipcMain, safeStorage } from "electron";
+import { createHash } from "node:crypto";
+import { readFileSync, statSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { getPublicKeyLine, isValidOpenSshPublicKeyLine } from "./key-store";
 import type { BrowserWindow, IpcMainInvokeEvent } from "electron";
 import { randomUUID } from "node:crypto";
 import {
@@ -8,6 +12,8 @@ import {
   type HostKeyPrompt,
   type KbdPrompt,
   type OpenConnectionInput,
+  type BatchExecRow,
+  type BatchPushRow,
   type OpenConnectionResult,
   type PassphrasePrompt,
   type TunnelInfo,
@@ -19,6 +25,8 @@ export type VaultAccess = {
   list: () => StoredProfile[];
   find: (key: string) => StoredProfile | undefined;
   decrypt: (b64: string | undefined) => string | null;
+  getPrivateKey: (keyId: string) => string | null;
+  getSharedCredential: (id: string) => string | null;
 };
 
 type PendingRpc = { resolve: (v: unknown) => void; reject: (e: Error) => void };
@@ -56,6 +64,7 @@ export class EngineBridge {
   private dedicatedTunnels = new Map<string, string>();
   /** 引擎重启自愈用：主进程内按 healKey 保留本运行期的连接凭据（明文只在内存，不进渲染进程缓存） */
   private healCredentials = new Map<string, { profile: ConnectionProfile; secret: string; passphrase: string }>();
+  private activeInlineKeyLabel: string | null = null;
   private state: EngineStateInfo = { running: false, port: null };
 
   constructor(
@@ -66,6 +75,61 @@ export class EngineBridge {
   /** 会话日志旁路：null data 表示该窗格 PTY 已结束/关闭 */
   sessionLogSink: ((id: string, data: Uint8Array | null) => void) | null = null;
   sessionLogAutoStart: ((id: string, profileName: string) => void) | null = null;
+  /** 额外事件旁路（如 SFTP 直编回传、批量分发并发监听 sftp.done），支持多订阅者 */
+  private extraEventListeners = new Set<(evt: EngineEventPayload) => void>();
+
+  addEventListener(fn: (evt: EngineEventPayload) => void): () => void {
+    this.extraEventListeners.add(fn);
+    return () => this.extraEventListeners.delete(fn);
+  }
+
+  private emitExtraEvent(evt: EngineEventPayload): void {
+    for (const fn of [...this.extraEventListeners]) {
+      try { fn(evt); } catch { /* ignore */ }
+    }
+  }
+  /** profileId -> 活跃 connectionId 集合（供批量 exec / 跨机直传复用已连接会话） */
+  private profileConnections = new Map<string, Set<string>>();
+  /** 锁屏期间拒绝新连接与批量任务 */
+  locked = false;
+  private lockChanged: (() => void) | null = null;
+
+  setLockState(locked: boolean): void {
+    this.locked = locked;
+    if (locked) {
+      for (const cred of this.healCredentials.values()) {
+        cred.secret = "";
+        cred.passphrase = "";
+      }
+    }
+  }
+
+  private ensureUnlocked(): void {
+    if (this.locked) throw new Error("应用已锁屏，请先解锁再执行操作");
+  }
+
+  /** 向指定 PTY 会话发送键盘输入（0x01 帧），供命令广播分发 */
+  sendInputToSession(sessionId: string, text: string): boolean {
+    const ch = this.sessionToChannel.get(sessionId);
+    if (ch === undefined) return false;
+    this.sendStdin(ch, text);
+    return true;
+  }
+
+  activeConnectionIds(): Array<{ connectionId: string; label: string }> {
+    const out: Array<{ connectionId: string; label: string }> = [];
+    for (const [cid, set] of this.connSessions) {
+      if (!set.size) continue;
+      let label = cid;
+      for (const cred of this.healCredentials.values()) {
+        if (!cred.profile) continue;
+        label = cred.profile.name || cred.profile.host;
+        break;
+      }
+      out.push({ connectionId: cid, label });
+    }
+    return out;
+  }
 
   private sendToRenderer(channel: string, ...args: unknown[]): void {
     const win = this.getWindow();
@@ -192,8 +256,14 @@ export class EngineBridge {
       } else if (evt.event === "auth.kbdinteractive") {
         this.sendToRenderer("engine:auth-kbd", evt.data as unknown as KbdPrompt);
       } else if (evt.event === "auth.passphrase") {
-        this.sendToRenderer("engine:auth-passphrase", evt.data as unknown as PassphrasePrompt);
-      } else if (evt.event === "session.exit") {
+        const data = { ...(evt.data as Record<string, unknown>) } as unknown as PassphrasePrompt & { prompt?: string };
+        if (this.activeInlineKeyLabel && typeof data.prompt === "string" && data.prompt.includes("内联私钥")) {
+          data.prompt = data.prompt.replace("内联私钥", this.activeInlineKeyLabel);
+        }
+        this.sendToRenderer("engine:auth-passphrase", data);
+      }
+      this.emitExtraEvent(evt);
+      if (evt.event === "session.exit") {
         const sid = String(evt.data.id);
         this.sessionLogSink?.(sid, null);
         const ch = this.sessionToChannel.get(sid);
@@ -295,12 +365,21 @@ export class EngineBridge {
     switch (profile.authKind) {
       case "password":
         return { type: "password", password: secret };
-      case "key":
+      case "key": {
+        // 密钥库模式：只在主进程解密 PEM，以 inline privateKey 发给引擎，不暴露路径或明文给渲染进程
+        if (profile.privateKeyId) {
+          const pem = this.vault.getPrivateKey(profile.privateKeyId);
+          if (pem) {
+            this.activeInlineKeyLabel = `${profile.name || profile.host} 的私钥`;
+            return { type: "key", privateKey: pem, ...(passphrase ? { passphrase } : {}) };
+          }
+        }
         return {
           type: "key",
           ...(profile.privateKeyPath ? { privateKeyPath: profile.privateKeyPath } : {}),
           ...(passphrase ? { passphrase } : {}),
         };
+      }
       case "agent":
         return { type: "agent" };
       case "keyboard-interactive":
@@ -311,6 +390,7 @@ export class EngineBridge {
   }
 
   async openConnection(input: OpenConnectionInput): Promise<OpenConnectionResult> {
+    this.ensureUnlocked();
     await this.ensureConnected();
     let profile: ConnectionProfile;
     let secret = input.secret ?? "";
@@ -320,10 +400,19 @@ export class EngineBridge {
       if (!stored) throw new Error(`未找到已保存连接: ${input.profileId}`);
       const { secretEnc, passphraseEnc, ...clean } = stored;
       profile = clean;
-      secret = this.vault.decrypt(secretEnc) ?? "";
-      passphrase = this.vault.decrypt(passphraseEnc) ?? "";
+      secret = (stored.secretId ? this.vault.getSharedCredential(stored.secretId) : null)
+        ?? this.vault.decrypt(secretEnc)
+        ?? (input.secret ?? "");
+      passphrase = (stored.passphraseId ? this.vault.getSharedCredential(stored.passphraseId) : null)
+        ?? this.vault.decrypt(passphraseEnc)
+        ?? (input.passphrase ?? "");
+      // 若 profile 携带本次表单传入的新密码/口令，优先采用
+      if (input.secret) secret = input.secret;
+      if (input.passphrase) passphrase = input.passphrase;
     } else if (input.profile) {
       profile = input.profile;
+      if (profile.secretId) secret = secret || this.vault.getSharedCredential(profile.secretId) || "";
+      if (profile.passphraseId) passphrase = passphrase || this.vault.getSharedCredential(profile.passphraseId) || "";
     } else {
       throw new Error("openConnection 需要 profileId 或 profile");
     }
@@ -337,6 +426,11 @@ export class EngineBridge {
       keepaliveSecs: 30,
     });
     this.healCredentials.set(result.connectionId, { profile, secret, passphrase });
+    if (profile.id) {
+      let s = this.profileConnections.get(profile.id);
+      if (!s) { s = new Set(); this.profileConnections.set(profile.id, s); }
+      s.add(result.connectionId);
+    }
     if (input.healKey) this.healCredentials.set(`heal:${input.healKey}`, { profile, secret, passphrase });
     return result;
   }
@@ -411,6 +505,7 @@ export class EngineBridge {
   }
 
   async closeConnection(connectionId: string): Promise<void> {
+    for (const set of this.profileConnections.values()) set.delete(connectionId);
     const sids = [...(this.connSessions.get(connectionId) ?? [])];
     this.connSessions.delete(connectionId);
     for (const [k, v] of this.healCredentials) {
@@ -528,6 +623,221 @@ export class EngineBridge {
     ipcMain.handle("session:exec", (_e, args: { id: string; command: string }) =>
       this.request("session.exec", { id: args.id, command: args.command, timeoutSecs: 20 }),
     );
+
+    // ---- Phase 8：广播、批量执行、批量分发、跨机直传、状态矩阵 ----
+    ipcMain.handle("broadcast:input", (_e, args: { sessionIds: string[]; text: string }) => {
+      let count = 0;
+      for (const sid of args.sessionIds) {
+        if (this.sendInputToSession(sid, args.text)) count++;
+      }
+      return { ok: true, count };
+    });
+
+    ipcMain.handle("batch:exec", async (_e, args: { targets: Array<{ profileId?: string; connectionId?: string; label: string; countryCode?: string }>; command: string; timeoutSecs?: number }) => {
+      this.ensureUnlocked();
+      await this.ensureConnected();
+      const targets = (args.targets ?? []).slice(0, 100);
+      const results = new Array<BatchExecRow>(targets.length);
+      let nextIdx = 0;
+      const runOne = async (idx: number) => {
+        const t = targets[idx];
+        const t0 = Date.now();
+        let cid = t.connectionId;
+        if (!cid && t.profileId) cid = [...(this.profileConnections.get(t.profileId) ?? [])][0];
+        let temporary = false;
+        try {
+          if (!cid) {
+            if (!t.profileId) throw new Error("未指定 connectionId 或 profileId");
+            const opened = await this.openConnection({ profileId: t.profileId, healKey: `batch:${t.profileId}:${idx}` });
+            cid = opened.connectionId;
+            temporary = true;
+          }
+          const r = await this.request<{ code: number | null; stdout?: string; stderr?: string }>("session.exec", {
+            id: cid,
+            command: args.command,
+            timeoutSecs: args.timeoutSecs ?? 20,
+          });
+          results[idx] = {
+            ...(t.profileId ? { profileId: t.profileId } : {}),
+            name: t.label,
+            ...(t.countryCode ? { countryCode: t.countryCode } : {}),
+            code: r.code ?? 0,
+            durationMs: Date.now() - t0,
+            stdout: String(r.stdout ?? ""),
+            stderr: String(r.stderr ?? ""),
+          };
+        } catch (err) {
+          results[idx] = {
+            ...(t.profileId ? { profileId: t.profileId } : {}),
+            name: t.label,
+            ...(t.countryCode ? { countryCode: t.countryCode } : {}),
+            code: -1,
+            durationMs: Date.now() - t0,
+            stdout: "",
+            stderr: "",
+            error: err instanceof Error ? err.message : String(err),
+          };
+        } finally {
+          if (temporary && cid) await this.closeConnection(cid).catch(() => undefined);
+        }
+      };
+      const poolSize = Math.min(16, Math.max(1, targets.length));
+      await Promise.all(Array.from({ length: poolSize }, async () => {
+        while (nextIdx < targets.length) {
+          const i = nextIdx++;
+          await runOne(i);
+        }
+      }));
+      return results;
+    });
+
+    ipcMain.handle("batch:push", async (_e, args: { targets: Array<{ profileId?: string; connectionId?: string; label: string; countryCode?: string }>; localPath: string; remoteDir: string }) => {
+      this.ensureUnlocked();
+      await this.ensureConnected();
+      if (!args.localPath || !statSync(args.localPath, { throwIfNoEntry: false })?.isFile()) {
+        throw new Error(`本地文件不存在：${args.localPath}`);
+      }
+      const localSha = createHash("sha256").update(readFileSync(args.localPath)).digest("hex");
+      const baseName = path.basename(args.localPath);
+      const remoteDir = (args.remoteDir || "/tmp").replace(/\/+$/, "");
+      const remotePath = `${remoteDir}/${baseName}`;
+      const results = new Array<BatchPushRow>(args.targets.length);
+      let nextIdx = 0;
+      const runOne = async (idx: number) => {
+        const t = args.targets[idx];
+        const t0 = Date.now();
+        let cid = t.connectionId;
+        if (!cid && t.profileId) cid = [...(this.profileConnections.get(t.profileId) ?? [])][0];
+        let temporary = false;
+        const sftpId = `batch-sftp-${idx}-${Date.now()}`;
+        let sftpOpen = false;
+        try {
+          if (!cid) {
+            const opened = await this.openConnection({ profileId: t.profileId!, healKey: `push:${t.profileId}:${idx}` });
+            cid = opened.connectionId;
+            temporary = true;
+          }
+          await this.request("sftp.connect", { id: sftpId, connectionId: cid });
+          sftpOpen = true;
+          const transferId = `batch-up-${idx}-${Date.now()}`;
+          const doneP = new Promise<void>((resolve, reject) => {
+            let dispose: (() => void) | null = null;
+            const timer = setTimeout(() => { dispose?.(); reject(new Error("上传超时")); }, 120_000);
+            const fn = (evt: EngineEventPayload) => {
+              if (evt.event !== "sftp.done" || String(evt.data.id) !== transferId) return;
+              clearTimeout(timer);
+              dispose?.();
+              if (evt.data.ok) resolve();
+              else reject(new Error(String(evt.data.error || "上传失败")));
+            };
+            dispose = this.addEventListener(fn);
+          });
+          await this.request("sftp.upload", { id: transferId, sftpId, localPath: args.localPath, remotePath, overwrite: true });
+          await doneP;
+          const r = await this.request<{ code: number | null; stdout?: string }>("session.exec", {
+            id: cid,
+            command: `sha256sum -- "${remotePath}" || shasum -a 256 -- "${remotePath}"`,
+            timeoutSecs: 30,
+          });
+          const remoteSha = String(r.stdout ?? "").trim().split(/\s+/)[0]?.toLowerCase() ?? "";
+          const shaOk = remoteSha.length === 64 && remoteSha === localSha;
+          results[idx] = {
+            ...(t.profileId ? { profileId: t.profileId } : {}),
+            name: t.label,
+            ...(t.countryCode ? { countryCode: t.countryCode } : {}),
+            ok: shaOk,
+            bytes: statSync(args.localPath).size,
+            sha256Ok: shaOk,
+            ...(shaOk ? {} : { error: `SHA256 不一致或远端不支持 sha256sum（远端=${remoteSha || "无"}）` }),
+          };
+        } catch (err) {
+          results[idx] = {
+            ...(t.profileId ? { profileId: t.profileId } : {}),
+            name: t.label,
+            ...(t.countryCode ? { countryCode: t.countryCode } : {}),
+            ok: false,
+            bytes: 0,
+            sha256Ok: false,
+            error: `${err instanceof Error ? err.message : String(err)}（耗时 ${Date.now() - t0}ms）`,
+          };
+        } finally {
+          if (sftpOpen) await this.request("sftp.disconnect", { id: sftpId }).catch(() => undefined);
+          if (temporary && cid) await this.closeConnection(cid).catch(() => undefined);
+        }
+      };
+      await Promise.all(args.targets.map((_, i) => runOne(i).catch(() => undefined)));
+      return results;
+    });
+
+    ipcMain.handle("sftp:transfer", (_e, params: Record<string, unknown>) => this.request("sftp.transfer", params));
+    ipcMain.handle("sftp-edit:pass-event", (_e, evt: EngineEventPayload) => this.emitExtraEvent(evt));
+    ipcMain.handle("report:export", async (_e, args: { defaultName: string; content: string }) => {
+      if (process.env.RUS_TERM_E2E_SAVE_DIR) {
+        const fp = path.join(process.env.RUS_TERM_E2E_SAVE_DIR, args.defaultName || "report.md");
+        writeFileSync(fp, args.content, "utf8");
+        return { ok: true, filePath: fp };
+      }
+      const win = this.getWindow();
+      if (!win) return { ok: false };
+      const res = await dialog.showSaveDialog(win, { defaultPath: args.defaultName || "batch-report.md" });
+      if (res.canceled || !res.filePath) return { ok: false };
+      writeFileSync(res.filePath, args.content, "utf8");
+      return { ok: true, filePath: res.filePath };
+    });
+    ipcMain.handle("stats:now", (_e, connectionId: string) => this.request("stats.now", { id: connectionId }));
+    ipcMain.handle("conn:active-targets", () => {
+      const out: Array<{ connectionId: string; profileId?: string; label: string }> = [];
+      const seen = new Set<string>();
+      for (const [pid, set] of this.profileConnections) {
+        for (const cid of set) {
+          if (!this.connSessions.has(cid) && !seen.has(cid)) { seen.add(cid); out.push({ connectionId: cid, profileId: pid, label: pid }); }
+          else if (!seen.has(cid)) { seen.add(cid); const p = this.vault.find(pid); out.push({ connectionId: cid, profileId: pid, label: p?.name || pid }); }
+        }
+      }
+      return out;
+    });
+
+    ipcMain.handle("keys:deploy", async (_e, args: { keyId: string; profileId: string }) => {
+      try {
+        const pubRes = getPublicKeyLine(args.keyId);
+        if (!pubRes.ok || !pubRes.publicKey) {
+          return { ok: false, error: pubRes.error || "无法读取该密钥公钥（加密私钥需先在凭据中保存口令）" };
+        }
+        const pubLine = pubRes.publicKey.trim();
+        if (!isValidOpenSshPublicKeyLine(pubLine)) {
+          return { ok: false, error: "公钥格式校验失败" };
+        }
+        // 1) 用已保存凭据打开临时 Connection（独立于标签页，用完即关）
+        const opened = await this.openConnection({ profileId: args.profileId, healKey: `deploy:${args.keyId}:${Date.now()}` });
+        try {
+          // 2) 固定脚本：umask 077 建 ~/.ssh，按 base64 去重追加公钥，收紧权限
+          const b64 = Buffer.from(pubLine, "utf8").toString("base64");
+          const cmd = [
+            "set -e",
+            "umask 077",
+            "mkdir -p \"$HOME/.ssh\"",
+            `PUB=$(printf '%s' '${b64}' | base64 -d)`,
+            "touch \"$HOME/.ssh/authorized_keys\"",
+            "chmod 600 \"$HOME/.ssh/authorized_keys\"",
+            "grep -qxF \"$PUB\" \"$HOME/.ssh/authorized_keys\" 2>/dev/null || printf '%s\\n' \"$PUB\" >> \"$HOME/.ssh/authorized_keys\"",
+            "echo RUS_TERM_DEPLOY_OK",
+          ].join("; ");
+          const res = await this.request<{ stdout?: string; stderr?: string; code?: number }>("session.exec", {
+            id: opened.connectionId,
+            command: cmd,
+            timeoutSecs: 25,
+          });
+          if (res.code === 0 || String(res.stdout || "").includes("RUS_TERM_DEPLOY_OK")) {
+            return { ok: true, message: "公钥已写入目标 ~/.ssh/authorized_keys" };
+          }
+          return { ok: false, error: (res.stderr || res.stdout || `退出码 ${res.code}`).toString().slice(0, 300) };
+        } finally {
+          await this.closeConnection(opened.connectionId).catch(() => undefined);
+        }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    });
 
     void safeStorage; // vault 加解密由 main.ts 持有，这里仅类型层保持
   }

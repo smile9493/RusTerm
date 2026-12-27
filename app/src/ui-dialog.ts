@@ -10,7 +10,7 @@ function mountTopLayer(overlay: HTMLDivElement): () => void {
   };
 }
 
-export function inputDialog(title: string, initialValue = "", okLabel = "确定"): Promise<string | null> {
+export function inputDialog(title: string, initialValue = "", okLabel = "确定", isPassword = false): Promise<string | null> {
   return new Promise((resolve) => {
     const overlay = document.createElement("div");
     overlay.className = "dialog-overlay";
@@ -22,7 +22,8 @@ export function inputDialog(title: string, initialValue = "", okLabel = "确定"
     modal.appendChild(h);
 
     const input = document.createElement("input");
-    input.type = "text";
+    input.type = isPassword ? "password" : "text";
+    input.autocomplete = "off";
     input.value = initialValue;
     input.style.cssText = "width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid var(--stroke-strong);border-radius:4px;background:var(--control);color:var(--ink);font-size:13px;margin-bottom:16px;";
     modal.appendChild(input);
@@ -47,14 +48,15 @@ export function inputDialog(title: string, initialValue = "", okLabel = "确定"
       resolve(value);
     };
     cancel.onclick = () => finish(null);
-    ok.onclick = () => finish(input.value.trim() ? input.value.trim() : null);
+    const readVal = () => (isPassword ? input.value : input.value.trim());
+    ok.onclick = () => finish(readVal() || (isPassword && input.value ? input.value : null));
     overlay.onmousedown = (e) => {
       if (e.target === overlay) finish(null);
     };
     input.onkeydown = (e) => {
       if (e.key === "Enter") {
         e.preventDefault();
-        finish(input.value.trim() ? input.value.trim() : null);
+        finish(readVal() || (isPassword && input.value ? input.value : null));
       } else if (e.key === "Escape") {
         e.preventDefault();
         finish(null);

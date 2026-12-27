@@ -1,96 +1,99 @@
 # RusTerm
 
-基于 [russh](https://github.com/Eugeny/russh)（Rust SSH 内核）+ TypeScript 前端的桌面 SSH 终端。
+基于 [russh](https://github.com/Eugeny/russh)（Rust SSH 内核）的桌面 SSH 终端。
+
+> **正在迁移为纯原生 Rust + GPUI 桌面应用**（Zed / Argus 风格，Windows D3D11 自绘终端）。完整迁移路线见 [`docs/GPUI_MIGRATION_PLAN.md`](docs/GPUI_MIGRATION_PLAN.md)。并存期内现有 Electron + xterm.js 外壳继续可用。
 
 ## 架构
 
 ```
+当前并存期（旧外壳，M5 退役）：
 ┌──────────────────┐   WebSocket 127.0.0.1    ┌──────────────┐   SSH    ┌──────────┐
 │ Electron / TS    │ ◀──────────────────────▶ │  Rust 引擎    │ ◀──────▶ │ 远端主机  │
 │ (xterm.js 渲染)  │  JSON-RPC + 二进制帧      │  (russh)     │          │          │
 └──────────────────┘                          └──────────────┘          └──────────┘
-```
 
-- `engine/`：Rust 引擎，russh 负责 SSH 握手/认证/通道/PTY，以本地 WebSocket 暴露给前端
-- `app/`：Electron + TypeScript + xterm.js，负责终端渲染与交互；主进程拉起引擎子进程
-- 内核：Eugeny/russh v0.67.1（commit `44cdd087752f990b02e32ed6558c39050d3bc715`）
+目标架构（GPUI 原生版）：
+┌────────────────────────────────────────────────────────┐   SSH    ┌──────────┐
+│ rus-term.exe（单进程：GPUI + 自绘终端 + 进程内 russh 核心）│ ◀──────▶ │ 远端主机  │
+└────────────────────────────────────────────────────────┘          └──────────┘
+```
 
 ## 开发环境
 
-本机（Windows）**不安装 Rust**；Rust 编译全部在局域网构建机 `192.168.2.227`（Debian 13）完成，编译中间产物只留在构建机上。
+原生 GPUI 版本与 Rust 引擎均在 **Windows 本机使用 MSVC 工具链构建**：
 
-构建机已就绪：
+- Visual Studio 2022 Build Tools（VCTools + Windows SDK）
+- Rust `1.101.0-x86_64-pc-windows-msvc`（rustup 安装，含 rustfmt / clippy）
 
-| 项 | 值 |
-|---|---|
-| 系统 | Debian 13 (trixie) x86_64，8 核 / 7.8G 内存 / 206G 空闲 |
-| Rust | rustup，1.91.0（russh 固定）+ stable |
-| 系统依赖 | build-essential、cmake、pkg-config |
-| crates 镜像 | rsproxy.cn |
-| 内核源码 | `/root/work/russh` |
-| 访问 | `ssh -i ~/.ssh/rterm_1panel root@192.168.2.227` |
-
-## 构建流程
+## 构建与测试
 
 ```bash
-# 引擎：一条命令同步 + 编译（构建机执行 cargo build --release）
-scripts/build-engine.sh
+# Rust 引擎（并存期 WS 版本，本机 cargo）
+cargo build --release --manifest-path engine/Cargo.toml
 
-# 前端：本地构建（纯 JS/TS，不需要 Rust）
+# 前端（旧 Electron 外壳，并存期）
 cd app && npm install && npm run build && npm start
 
-# UI E2E（Phase 6 起完全自包含：自动拉起本地临时 rus-term-test-sshd，监听 127.0.0.1 随机端口，
-# 不修改任何机器的 ~/.ssh/authorized_keys，也不默认连接 192.168.2.227）
-# 前置：dist/rus-term-engine.exe（或 Linux 的 dist/rus-term-engine）与 dist/rus-term-test-sshd(.exe) 已就位
+# UI E2E（自包含：自动拉起本地临时 rus-term-test-sshd 于 127.0.0.1 随机端口，
+# 不修改任何机器的 ~/.ssh/authorized_keys；需先构建 dist/ 下引擎与 test-sshd 二进制）
 node scripts/e2e-ui.cjs
 
-# 如需对手工指定的局域网主机做回归（旧模式），显式设置：
-#   RUS_TERM_TEST_HOST=192.168.2.227 node scripts/e2e-ui.cjs
-
-# Windows OpenSSH Agent 命名管道端到端认证（Pageant 进程在跑则记录，未安装自动跳过）：
+# Windows OpenSSH Agent 命名管道端到端认证
 node scripts/e2e-win-agent.cjs
 
-# 引擎侧 Python E2E（Linux 本机 / 构建机执行，自动启动临时 sshd 于随机端口，使用临时 host key 与临时 authorized_keys）：
+# 引擎侧 Python E2E（Linux 环境执行）
 tests/e2e/run.sh ./engine/target/release/rus-term-engine
 ```
 
-改前端时可以不依赖本机的 Windows 引擎：`scripts/remote-engine.sh` 会在构建机启动 Linux 引擎并建 SSH 隧道，然后 `cd app && RUS_TERM_ENGINE_PORT=<脚本打印的端口> npm start` 附加上去（注意 known_hosts 与 `privateKeyPath` 按构建机的路径解析）。
-
-手动方式：
+仓库卫生与代码规范检查（commit 前必跑）：
 
 ```bash
-# 1. 本机提交并推送
-git push origin main
-
-# 2. 构建机上拉取并编译（长任务用 nohup）
-ssh -i ~/.ssh/rterm_1panel root@192.168.2.227 \
-  'cd /root/work/RusTerm && git pull && cd engine && cargo build --release'
-
-# 3. 拉回产物
-scp -i ~/.ssh/rterm_1panel root@192.168.2.227:/root/work/RusTerm/engine/target/release/rus-term-engine ./dist/
+node scripts/check-repo-hygiene.mjs --staged
 ```
-
-未推送的改动可直接 tar + scp 上传到 `/root/work/`。
 
 ## 文档
 
-- [AGENTS.md](AGENTS.md)：协作规则、构建机信息、约定
-- [docs/PLAN.md](docs/PLAN.md)：分阶段规划
-- [docs/RELEASE.md](docs/RELEASE.md)：发布检查清单（CI、产物核对、打包冒烟、GitHub Release 与检查更新验收）
+- [AGENTS.md](AGENTS.md)：协作规则、Git 提交与公开仓库禁入约束
+- [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)：代码风格、长度上限、反冗余与运维手册
+- [docs/GPUI_MIGRATION_PLAN.md](docs/GPUI_MIGRATION_PLAN.md)：原生 GPUI 迁移确定规划（M0–M5）
+- [docs/PLAN.md](docs/PLAN.md)：历史分阶段规划与现状实录
+- [docs/RELEASE.md](docs/RELEASE.md)：发布检查清单
 - [docs/STYLE.md](docs/STYLE.md)：界面风格参考（提取自 Argus 应用视觉体系）
 
-## 安装与打包（0.5.0，支持 Windows + Linux；macOS 仅预留配置）
+## Phase 8（0.6.0）多机集群协同、终端与 SFTP 深度效率
 
-当前版本：`0.5.0`（桌面端版本号，见 `app/package.json`）。安装包**未代码签名**，Windows SmartScreen 可能提示「Windows 已保护你的电脑」，选「更多信息」→「仍要运行」即可。
+- **多机协同面板（右侧工具栏「协同」）**：
+  - 命令广播：支持「当前标签全部分屏」或勾选会话广播，目标窗格黄色高亮 + 角标提示，键盘输入同步分发。
+  - 批量执行（Batch Exec）：按国家/分组/标签筛选多选主机，并发执行脚本（优先复用已连会话，未连按需临时建连后关闭），展示主机/国家/退出码/耗时与可展开输出，支持导出 Markdown 报告。
+  - 批量分发（Batch Push）：选择本地脚本/配置/证书并行 SFTP 推送到多台主机指定目录，自动用远端 `sha256sum`（或 `shasum -a 256`）核对本地文件 SHA256。
+- **集群总览（Fleet Matrix）与工作区模板**：
+  - Fleet Matrix 实时展示各主机 CPU、内存、根分区磁盘、网络速率与 RTT；磁盘 >90%、持续高 CPU 或断连节点自动标红置顶，点击行直接跳转对应终端标签。
+  - 工作区模板支持将当前标签与分屏布局保存为命名模板（存 `userData/workspace-presets.json`，不含口令与回滚），按 `Ctrl+K` 快速切换。
+- **SFTP 深度联动**：开启「设置 → OSC 7 同步 SFTP 目录」后终端 `cd` 自动同步 SFTP 路径；双击远端文件（或点「直编」）下载到本地缓存并用默认编辑器打开，保存后 300ms 防抖 + SHA256 比对自动静默回传远端（保留行内「下载」按钮普通下载）；点「直传」可将文件直接流式推送到另一台已连接主机（引擎内 SFTP 管道对拷并计算 SHA256，不占用本机磁盘 IO）。
+- **终端效率与安全护栏**：
+  - 连接支持手动维护国家/地区代码（显示国旗 emoji + 国家代码）、标签与环境级别（prod/staging/dev）。
+  - 关键字正则高亮（内置 ERROR/FATAL 红、WARN 黄、OK 绿、IPv4 与状态码高亮，可在设置开关）。
+  - OSC 52 支持远端 tmux/vim 直接写本机剪贴板（严格禁止远端读取剪贴板）。
+  - `envLevel = prod` 生产会话开启高危命令护栏：输入 `rm -rf`、`mkfs`、`dd of=/dev`、`reboot`、`iptables -F` 等命令按回车会弹二次确认，取消则不会发送回车执行。
+  - **侧栏单击复用标签页**：单击已保存连接时，如果该连接已有打开的标签页，直接切换并聚焦到该标签（若已断开则在原标签内重连），不再每次新开标签；同一服务器确实需要多开时，可右键连接选「在新标签页打开」、`Ctrl+点击` 侧栏项、或从 `Ctrl+T` 连接对话框新建。点侧栏「⇅」按钮在复用标签的同时打开 SFTP 面板。
+  - **按连接指令历史（右侧工具栏「历史」）**：每个 SSH 连接各自记录已提交指令（回车命令、多行粘贴、`startupCommand` 带「启动」标记），持久化在 `userData/command-history.json`（上限 2000 条），重启或断开后仍可回看；面板跟随当前窗格连接，支持筛选、复制、插入当前终端（不自动回车）。`PASSWORD=xxx`、`sshpass -p xxx`、`mysql -pSECRET` 等口令形态会掩码成 `***` 再落盘（不误伤 `docker -p 8080:80`），私钥内容不记录，锁屏期间不记新指令。`Ctrl+Alt+H` 打开跨机历史检索，显示连接名、主机与时间后插入当前终端。
+  - `Ctrl+Shift+L` 一键高斯模糊锁屏；主进程同步清空内存口令缓存并拒绝新连接/批量操作。可在 `settings.json` 或界面中配置 4–16 位 PIN（scrypt 哈希存储）解锁。
+
+## 安装与打包（0.6.0 工作区，支持 Windows + Linux；macOS 仅预留配置）
+
+当前工作区版本：`0.6.0`（桌面端版本号，见 `app/package.json`；`v0.5.0` 为已发布正式版）。
+
+历史发布版本 `0.5.0` 说明：安装包**未代码签名**，Windows SmartScreen 可能提示「Windows 已保护你的电脑」，选「更多信息」→「仍要运行」即可。
 
 ### Windows（NSIS 安装包 + 便携版）
 
-Windows 开发机不编译 Rust。先把构建机交叉编译产出的引擎放到 `dist/rus-term-engine.exe`，再打包：
+先把本机 cargo 编译产出的引擎放到 `dist/rus-term-engine.exe`（或 CI Windows runner 编译），再打包：
 
 ```powershell
-# 构建机交叉编译后拉回
-scp -i ~/.ssh/rterm_1panel root@192.168.2.227:/root/work/RusTerm/engine/target/x86_64-pc-windows-msvc/release/rus-term-engine.exe dist/
-
+cargo build --release --manifest-path engine/Cargo.toml --target x86_64-pc-windows-msvc
+New-Item -ItemType Directory -Force dist | Out-Null
+Copy-Item engine/target/x86_64-pc-windows-msvc/release/rus-term-engine.exe dist/
 # 本机打包（需已 cd app && npm install）
 powershell -ExecutionPolicy Bypass -File scripts/pack-win.ps1
 ```
@@ -146,6 +149,22 @@ bash scripts/pack-linux.sh
 - 工作区恢复会保留：上次的标签、分屏布局、活动标签。已保存连接会用保管库凭据重新登录。
 - 工作区恢复不会保留：终端回滚内容、未保存密码连接的口令（恢复为断开，需点「重新连接」）、端口转发 / 隧道。
 
+## 密钥库与密码管理
+
+- **私钥收口到密钥库**：导入私钥后，主进程用 Electron `safeStorage`（Windows DPAPI）加密为 `userData/keys/<keyId>.bin`，元数据（名称、算法、SHA256 指纹、是否带口令、来源文件名、导入时间）写入 `userData/keys/index.json`。打包态目录为 `%APPDATA%\RusTerm\keys\`。
+- **连接只存 `privateKeyId`**：`connections.json` 仅保存库内密钥 UUID，不再依赖桌面、Downloads、`DesktopWorkbench` 等散落路径；源文件移走或删除后仍可用库内密钥登录。旧连接若填了仍存在的 `privateKeyPath`，启动时自动导入并改写为 `privateKeyId`。
+- **导入不删除源文件，不擅改 `~/.ssh/config`**：系统 `ssh` 仍按原 `IdentityFile` 工作。删除库内密钥时若有连接引用会被拒绝并列出引用连接名，解除引用后才能删除。
+- **明文只在主进程解密**：连接时主进程从密钥库解密 PEM，经引擎已有的 `{"type":"key","privateKey":"..."}` 内联私钥字段发给本机引擎；渲染进程只拿到摘要（名称、指纹、是否已保存），拿不到 PEM 明文。加密私钥未保存口令时会弹口令框，勾选「记住口令」登录成功后以 `passphraseEnc` 加密入库，重连免输入。
+- **设置窗口内「密钥与凭据」页**：点右上角齿轮（或左下角「设置」）打开独立设置子窗口，不再挤在主窗口右侧工具栏。集中查看密钥（导入/生成/重命名/删除、使用方连接），以及已保存连接的密码与私钥口令状态（`已保存密码` / `已保存私钥口令` / `未保存`）。支持更新或清除，口令输入均用掩码框，界面永不回显明文。打开面板时会同步现有连接的 `privateKeyPath` 与 `~/.ssh/config` 中 `IdentityFile`（仅对 `key` / `auto` 认证连接改绑，密码登录连接不受影响）。导入时输入正确口令即可计算加密私钥的精确公钥指纹，未提供口令时暂记占位指纹并在保存正确口令后自动补全。设置窗左侧分为「外观 / 终端 / 安全护栏 / 密钥与凭据 / 备份与恢复」；锁屏会同步模糊设置窗，并在解锁前拒绝凭证写操作。
+
+### 密钥生成与公钥部署、共享凭据、备份换机
+
+- **应用内生成密钥不写 `~/.ssh`**：在设置窗口「密钥与凭据」页点「生成…」可选 `ed25519`（默认）或 `RSA 3072`，主进程调用本机 `ssh-keygen` 在 `userData/keys/.tmp` 生成临时文件，读入后立即删除临时文件（含 `.pub`），私钥直接以 DPAPI 加密写入 `keys/<id>.bin`，**绝不写入用户 `~/.ssh` 目录**。生成时设置的私钥口令只用于当次入库与补全指纹，不回显明文。
+- **公钥部署只追加公钥**：「复制公钥」仅返回/复制 OpenSSH 公钥行（`ssh-keygen -y` 推导），「部署到连接…」由主进程用目标连接已保存的凭据打开独立临时 `connection.open`，经 `session.exec` 运行固定脚本（`umask 077`、创建 `~/.ssh`、按整行去重追加 `authorized_keys`、`chmod 600`），用完即关闭临时连接；不会修改该连接的认证方式或自动切换为私钥登录。
+- **共享凭据按 id 引用**：共享凭据存放在 `userData/credentials.json`（仅 `id`、名称、`kind`、DPAPI 密文 `secretEnc`）。多条连接可通过 `secretId` / `passphraseId` 引用同一条凭据，修改凭据会同时作用于所有引用方；`connections.json` 不再为新连接落单独的 `secretEnc`（旧 `secretEnc`/`passphraseEnc` 启动时自动迁移为共享凭据引用）。删除共享凭据前若仍被连接引用会被拒绝并列出连接名；清除某连接密码只解除该连接的引用，凭据本身保留到无人引用并被显式删除。
+- **密码生成器**：连接表单密码框旁「生成」按钮由主进程 `crypto.randomBytes` 生成默认 20 位强随机密码（去掉 `0/O/1/l/I` 易混字符），只在当次 IPC 返回给输入框，列表接口不回传明文。
+- **口令加密备份（靠用户口令而非 DPAPI）**：DPAPI 密文绑定当前电脑当前 Windows 用户，无法直接拷贝 `keys/` 目录换机。「导出备份…」把密钥 PEM、共享凭据明文和连接上的 `privateKeyId`/`secretId`/`passphraseId` 引用打包，经用户口令（至少 4 位）`scrypt` 派生密钥 + `AES-256-GCM` 加密为单个 JSON 信封文件（备份口令不落盘、不进日志）。「导入备份…」口令错误则整包拒绝、不写任何半截数据；正确口令导入后密钥按指纹去重、凭据按内容复用，并用目标机的 `safeStorage`（本机 DPAPI）重新加密落盘。
+
 ## 状态
 
 - [x] 仓库初始化、构建机就绪、russh 编译验证通过
@@ -157,6 +176,7 @@ bash scripts/pack-linux.sh
 - [x] Phase 5：Connection 与 PTY 解耦（A2）、隧道/SFTP 一级化（C）、唯一 WS 收到主进程 + MessagePort（D）；0.2.1
 - [x] Phase 6：日常手感与生产力（分屏比例/Alt 导航/Ctrl+Shift+T、OSC 标题/标签拖拽/分组/并行恢复/`startupCommand`、WebGL/会话日志、SFTP 拖拽与目录递归、Snippets 增强）+ 自包含测试 + Windows/Linux 打包与 CI + GitHub Release 检查更新（0.4.0）
 - [x] Phase 7：tmux 探测、接回与鼠标透传（`tmuxMode` auto/create、多会话选择弹窗、多窗格独立会话名、`mouse on` 透传与 Shift 选择、无 tmux 回退、恢复/自愈同路接回；0.5.0）
+- [x] Phase 8：多机协同（广播/Batch Exec/Batch Push+SHA256）、Fleet Matrix 与工作区模板、SFTP 跟随/直编/跨机直传、关键字高亮/OSC 52/生产命令护栏/历史/模糊锁屏（0.6.0）
 
 ## tmux 会话接回与鼠标（0.5.0）
 

@@ -10,6 +10,7 @@ import type {
   OpenConnectionInput,
   PassphrasePrompt,
   Snippet,
+  SnippetPackInfo,
   WorkspaceState,
 } from "./shared";
 
@@ -102,11 +103,54 @@ const api: BridgeApi = {
   deleteConnection: (key: string) => ipcRenderer.invoke("vault:delete", key),
   savePassphrase: (key: string, passphrase: string | null) =>
     ipcRenderer.invoke("vault:save-passphrase", key, passphrase),
+  updateVaultSecret: (key: string, secret: string) =>
+    ipcRenderer.invoke("vault:update-secret", key, secret),
+  clearVaultSecret: (key: string) => ipcRenderer.invoke("vault:clear-secret", key),
+  clearVaultPassphrase: (key: string) => ipcRenderer.invoke("vault:clear-passphrase", key),
+  listKeys: () => ipcRenderer.invoke("keys:list"),
+  syncKnownKeys: () => ipcRenderer.invoke("keys:sync-known"),
+  importKeyFile: (filePath?: string, name?: string, passphrase?: string | null) =>
+    ipcRenderer.invoke("keys:import", { filePath, name, passphrase }),
+  renameKey: (id: string, name: string) => ipcRenderer.invoke("keys:rename", { id, name }),
+  deleteKey: (id: string) => ipcRenderer.invoke("keys:delete", id),
+  generateKey: (opts) => ipcRenderer.invoke("keys:generate", opts),
+  getPublicKey: (id: string) => ipcRenderer.invoke("keys:public", id),
+  deployPublicKey: (keyId: string, profileId: string) => ipcRenderer.invoke("keys:deploy", { keyId, profileId }),
+  listSharedCredentials: () => ipcRenderer.invoke("shared:list"),
+  saveSharedCredential: (input) => ipcRenderer.invoke("shared:save", input),
+  deleteSharedCredential: (id: string) => ipcRenderer.invoke("shared:delete", id),
+  bindCredential: (profileId: string, kind: "password" | "passphrase", credId: string | null) =>
+    ipcRenderer.invoke("shared:bind", { profileId, kind, credId }),
+  generatePassword: (length?: number) => ipcRenderer.invoke("shared:gen-password", length),
+  exportVaultBackup: (password: string) => ipcRenderer.invoke("vault:export-backup", password),
+  importVaultBackup: (args: { filePath?: string; password: string } | string) => ipcRenderer.invoke("vault:import-backup", args),
   getSettings: () => ipcRenderer.invoke("settings:get"),
   saveSettings: (settings: AppSettings) => ipcRenderer.invoke("settings:save", settings),
+  openSettingsWindow: (section?: string) => ipcRenderer.invoke("settings:open", section),
+  onSettingsChanged: (cb) => {
+    ipcRenderer.on("settings:changed", (_event, settings: AppSettings) => cb(settings));
+  },
+  onVaultChanged: (cb) => {
+    ipcRenderer.on("vault:changed", () => cb());
+  },
+  onLockChanged: (cb) => {
+    ipcRenderer.on("lock:changed", (_event, locked: boolean) => cb(locked));
+  },
+  onSettingsOpenSection: (cb) => {
+    ipcRenderer.on("settings:open-section", (_event, section: string) => cb(section));
+  },
   listSnippets: () => ipcRenderer.invoke("snippets:list"),
   saveSnippet: (snippet: Snippet) => ipcRenderer.invoke("snippets:save", snippet),
   deleteSnippet: (id: string) => ipcRenderer.invoke("snippets:delete", id),
+  listSnippetPacks: () => ipcRenderer.invoke("snippet-packs:list"),
+  setSnippetPackEnabled: (packId: string, enabled: boolean) =>
+    ipcRenderer.invoke("snippet-packs:set-enabled", packId, enabled) as Promise<SnippetPackInfo[]>,
+  importSnippetPack: (filePath?: string) =>
+    ipcRenderer.invoke("snippet-packs:import", { filePath }) as Promise<{ ok: boolean; packId?: string; error?: string; packs?: SnippetPackInfo[] }>,
+  removeSnippetPack: (packId: string) => ipcRenderer.invoke("snippet-packs:remove", packId) as Promise<SnippetPackInfo[]>,
+  onSnippetsChanged: (cb) => {
+    ipcRenderer.on("snippets:changed", () => cb());
+  },
   pickLocalFiles: () => ipcRenderer.invoke("dialog:pick-files"),
   pickSavePath: (defaultName?: string) => ipcRenderer.invoke("dialog:pick-save", defaultName),
   pickLocalDirectory: (defaultName?: string) => ipcRenderer.invoke("dialog:pick-directory", defaultName),
@@ -127,6 +171,29 @@ const api: BridgeApi = {
   localListDir: (dir: string) => ipcRenderer.invoke("local:list-dir", dir),
   localMkdirp: (dir: string) => ipcRenderer.invoke("local:mkdirp", dir),
   localStat: (p: string) => ipcRenderer.invoke("local:stat", p),
+  broadcastInput: (sessionIds, text) => ipcRenderer.invoke("broadcast:input", { sessionIds, text }),
+  batchExec: (targets, command, timeoutSecs) => ipcRenderer.invoke("batch:exec", { targets, command, timeoutSecs }),
+  batchPush: (targets, localPath, remoteDir) => ipcRenderer.invoke("batch:push", { targets, localPath, remoteDir }),
+  exportTextReport: (defaultName, content) => ipcRenderer.invoke("report:export", { defaultName, content }),
+  statsNow: (connectionId) => ipcRenderer.invoke("stats:now", connectionId),
+  sftpTransfer: (params) => ipcRenderer.invoke("sftp:transfer", params),
+  listConnectedTargets: () => ipcRenderer.invoke("conn:active-targets"),
+  pickFile: (title) => ipcRenderer.invoke("file:pick-one", title),
+  sftpEditOpen: (params) => ipcRenderer.invoke("sftp-edit:open", params),
+  sftpEditClose: (localPath) => ipcRenderer.invoke("sftp-edit:close", localPath),
+  listWorkspacePresets: () => ipcRenderer.invoke("presets:list"),
+  saveWorkspacePreset: (preset) => ipcRenderer.invoke("presets:save", preset),
+  deleteWorkspacePreset: (id) => ipcRenderer.invoke("presets:delete", id),
+  addHistoryCommand: (input) => ipcRenderer.invoke("history:add", input),
+  listHistoryCommands: (args) => ipcRenderer.invoke("history:list", args),
+  searchHistoryCommands: (query, limit) => ipcRenderer.invoke("history:search", { query, limit }),
+  onHistoryChanged: (cb) => {
+    ipcRenderer.on("history:changed", () => cb());
+  },
+  setLockPin: (pin) => ipcRenderer.invoke("lock:set-pin", pin),
+  lockEnter: () => ipcRenderer.invoke("lock:enter"),
+  lockVerify: (pin) => ipcRenderer.invoke("lock:verify", pin),
+  getLockState: () => ipcRenderer.invoke("lock:get-state"),
 };
 
 contextBridge.exposeInMainWorld("rusTerm", api);

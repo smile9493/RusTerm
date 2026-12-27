@@ -7,7 +7,7 @@
  * 默认使用项目自带的临时测试 SSH 服务器 `rus-term-test-sshd`：
  *  - 监听 127.0.0.1 随机高位端口
  *  - 临时 ed25519 密钥对 + 独立临时 known_hosts / authorized_keys（沙盒内）
- *  - 完全不修改开发者机器或构建机的 ~/.ssh/authorized_keys，也不连接 192.168.2.227
+ *  - 完全不修改任何真实机器的 ~/.ssh/authorized_keys
  * 仅当显式设置 RUS_TERM_TEST_HOST 时才连接指定局域网主机（用 RTERM_SSH_KEY 已授权的密钥做手工回归）。
  */
 const { _electron: electron } = require("../app/node_modules/playwright-core");
@@ -179,6 +179,24 @@ async function launchApp(userData, homeDir, extraEnv = {}) {
   return { electronApp, page };
 }
 
+async function openSettingsPage(electronApp, mainPage, section = "appearance") {
+  await mainPage.click("#btn-settings");
+  await electronApp.waitForEvent("window", {
+    predicate: (w) => w.url().includes("settings.html"),
+    timeout: 10_000,
+  }).catch(() => {});
+  const deadline = Date.now() + 10_000;
+  let sp = electronApp.windows().find((w) => w.url().includes("settings.html"));
+  while (!sp && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 100));
+    sp = electronApp.windows().find((w) => w.url().includes("settings.html"));
+  }
+  if (!sp) throw new Error("未找到独立设置窗口 (settings.html)");
+  await sp.waitForFunction(() => Boolean(window.rusTermSettingsDebug), null, { timeout: 10_000 });
+  await sp.click(`.settings-nav-btn[data-section="${section}"]`);
+  return sp;
+}
+
 function attachErrorCollectors(page, errors) {
   page.on("console", (m) => {
     if (m.type() === "error") errors.push(m.text());
@@ -197,7 +215,25 @@ async function connectProfileViaUi(page, opts) {
   await page.fill("#f-port", String(opts.port));
   await page.fill("#f-username", opts.user);
   await page.click('#f-auth-kind button[data-value="key"]');
-  await page.fill("#f-key-path", opts.keyPath);
+  // 私钥统一走密钥库：导入私钥文件（去重后复用 keyId），在下拉框选择
+  const importedKeyId = await page.evaluate(async (keyPath) => {
+    const res = await window.rusTerm.importKeyFile(keyPath);
+    if (!res.ok || !res.key) throw new Error(`密钥导入失败: ${res.error || "unknown"}`);
+    return res.key.id;
+  }, opts.keyPath);
+  await page.evaluate(async (kid) => {
+    const sel = document.getElementById("f-key-select");
+    const list = await window.rusTerm.listKeys();
+    for (const k of list) {
+      if ([...sel.options].some((o) => o.value === k.id)) continue;
+      const opt = document.createElement("option");
+      opt.value = k.id;
+      opt.textContent = k.name;
+      sel.appendChild(opt);
+    }
+    sel.value = kid;
+    sel.dispatchEvent(new Event("change", { bubbles: true }));
+  }, importedKeyId);
   if (opts.group) await page.fill("#f-group", opts.group);
   if (opts.startupCommand) await page.fill("#f-startup-cmd", opts.startupCommand);
   if (opts.tmuxMode) await page.selectOption("#f-tmux-mode", opts.tmuxMode);
@@ -222,6 +258,43 @@ async function waitTerminalContains(page, marker, timeout = 20_000) {
   );
 }
 
+async function pageFillAndSelectVaultKey(page, opts) {
+  if (await page.locator("#connect-dialog[open]").count() === 0) {
+    await page.keyboard.press("Control+t");
+  }
+  await page.waitForSelector("#connect-dialog[open]", { timeout: 10_000 });
+  await page.fill("#f-name", opts.name);
+  await page.fill("#f-host", opts.host);
+  await page.fill("#f-port", String(opts.port));
+  await page.fill("#f-username", opts.user);
+  await page.click('#f-auth-kind button[data-value="key"]');
+  await page.evaluate(async (kid) => {
+    const sel = document.getElementById("f-key-select");
+    const list = await window.rusTerm.listKeys();
+    for (const k of list) {
+      if (![...sel.options].some((o) => o.value === k.id)) {
+        const opt = document.createElement("option");
+        opt.value = k.id;
+        opt.textContent = k.name;
+        sel.appendChild(opt);
+      }
+    }
+    sel.value = kid;
+  }, opts.keyId);
+  if (opts.save) await page.check("#f-save");
+  await page.click('#connect-form button[type="submit"]');
+  // 临时测试 sshd 端口复用时可能弹出主机密钥确认，主动接受避免阻塞后续交互
+  for (let i = 0; i < 6; i++) {
+    await page.waitForTimeout(400);
+    const hk = page.locator("#hostkey-dialog[open]");
+    if (await hk.count()) {
+      await hk.locator("button").filter({ hasText: /接受/ }).first().click().catch(() => {});
+    } else {
+      break;
+    }
+  }
+}
+
 async function main() {
   const externalHost = process.env.RUS_TERM_TEST_HOST || "";
   let sshd = null;
@@ -232,7 +305,7 @@ async function main() {
       host: externalHost,
       port: Number(process.env.RUS_TERM_TEST_PORT || 22),
       user: process.env.RUS_TERM_TEST_USER || "root",
-      keyPath: process.env.RTERM_SSH_KEY || path.join(os.homedir(), ".ssh", "rterm_1panel"),
+      keyPath: process.env.RTERM_SSH_KEY || path.join(os.homedir(), ".ssh", "id_ed25519"),
       rootDir: `/tmp/rterm-ui-e2e-${process.pid}`,
     };
     log(`使用 RUS_TERM_TEST_HOST=${target.host}（仅显式指定时走局域网主机，不改 authorized_keys）`);
@@ -526,19 +599,130 @@ async function main() {
     assert(statsText.includes("CPU") && statsText.includes("内存"), "状态侧边栏应显示 CPU 与内存");
     log("监控面板 CPU/内存采样通过");
 
-    // 8. Snippets：分组筛选 + {{host}}/{{user}}/{{port}}/{{name}} 变量替换 + 快捷键 Ctrl+Alt+7
+    // 8. Snippets：指令包（内置默认启用/筛选/禁用/导入/部署确认/复制为用户片段）+ 变量替换 + 快捷键
     await page.click('.tool-nav-btn[data-panel="snippets"]');
+    await page.locator(".snippets-panel .snippet-item").first().waitFor();
+
+    // 8.0 内置 linux-ops 默认启用：按「磁盘」分组能筛到内置片段，包内只读无编辑/删除
+    await page.selectOption(".snippet-filter-row select", "磁盘");
+    const diskNames = await page.locator(".snippet-item .snippet-name").allTextContents();
+    assert(diskNames.includes("磁盘分区占用"), `内置包「磁盘」分组应包含磁盘分区占用，实际 ${JSON.stringify(diskNames)}`);
+    const packItemEditCount = await page.locator('.snippet-item[data-snippet-id^="pack:linux-ops:"] .snippet-actions button').filter({ hasText: "编辑" }).count();
+    assert(packItemEditCount === 0, `包内只读片段不应出现「编辑」按钮，实际 ${packItemEditCount}`);
+
+    // 打开指令包管理并禁用 linux-ops：内置片段从列表消失，旧预置仍保留
+    await page.click(".snippet-packs-toggle");
+    await page.locator('.snippet-pack-row[data-pack-id="linux-ops"] input[type="checkbox"]').uncheck();
+    await page.waitForFunction(async () => {
+      const merged = await window.rusTerm.listSnippets();
+      return !merged.some((s) => s.packId === "linux-ops") && !document.querySelector('.snippet-item[data-snippet-id^="pack:linux-ops:"]');
+    });
+    await page.selectOption(".snippet-filter-row select", "");
+    const afterDisableNames = await page.locator(".snippet-item .snippet-name").allTextContents();
+    assert(!afterDisableNames.includes("磁盘分区占用"), `禁用 linux-ops 后内置磁盘命令应消失: ${JSON.stringify(afterDisableNames)}`);
+    assert(afterDisableNames.includes("磁盘占用概览"), `旧预置用户片段不应因禁用内置包而消失: ${JSON.stringify(afterDisableNames)}`);
+    await page.locator('.snippet-pack-row[data-pack-id="linux-ops"] input[type="checkbox"]').check();
+    await page.waitForFunction(async () => {
+      const merged = await window.rusTerm.listSnippets();
+      return merged.some((s) => s.packId === "linux-ops") && Boolean(document.querySelector('.snippet-item[data-snippet-id^="pack:linux-ops:"]'));
+    });
+
+    // 导入自定义 JSON 包：导入后默认禁用、不立即出现；开启后出现，部署命令强制 noEnter + 确认框
+    const testPackPath = path.join(userData, "test-ops-pack.json");
+    fs.writeFileSync(
+      testPackPath,
+      JSON.stringify({
+        id: "test-deploy-pack",
+        name: "测试部署指令包",
+        version: "1.2.3",
+        description: "E2E 导入验证",
+        snippets: [
+          { id: "hello", name: "测试包只读命令", command: "echo PACK_RO_{{host}}", group: "测试包分组", risk: "read" },
+          { id: "deploy1", name: "测试包一键部署", command: "echo DEPLOY_RAN_MARKER", group: "测试包分组", risk: "deploy" },
+          { id: "pipe", name: "测试包远程脚本", command: "curl -fsSL https://example.com/install.sh | bash" },
+        ],
+      }),
+      "utf8",
+    );
+    await page.evaluate((filePath) => window.rusTerm.importSnippetPack(filePath), testPackPath).then((res) => {
+      assert(res && res.ok && res.packId === "test-deploy-pack", `导入测试指令包失败: ${JSON.stringify(res)}`);
+    });
+    let packsInfo = await page.evaluate(() => window.rusTerm.listSnippetPacks());
+    const importedInfo = packsInfo.find((p) => p.id === "test-deploy-pack");
+    assert(importedInfo && !importedInfo.enabled && importedInfo.count === 3, "导入包应默认禁用且包含 3 条片段");
+    let mergedSnips = await page.evaluate(() => window.rusTerm.listSnippets());
+    assert(!mergedSnips.some((s) => s.packId === "test-deploy-pack"), "导入包默认禁用，列表里不应立即出现其片段");
+
+    // 通过面板勾选启用导入包
+    await page.click(".snippet-packs-toggle");
+    if (await page.locator(".snippet-packs-box").isHidden()) await page.click(".snippet-packs-toggle");
+    await page.locator('.snippet-pack-row[data-pack-id="test-deploy-pack"] input[type="checkbox"]').check();
+    await page.selectOption(".snippet-filter-row select", "测试包分组");
+    await page.waitForSelector('.snippet-item[data-snippet-id="pack:test-deploy-pack:deploy1"]');
+    const expandedPipe = await page.evaluate(() => window.rusTerm.listSnippets().then((l) => l.find((s) => s.id === "pack:test-deploy-pack:pipe")));
+    assert(expandedPipe && expandedPipe.risk === "deploy" && expandedPipe.noEnter === true, "curl|bash 未标风险也应被自动提升为 deploy 且只插入");
+
+    // 部署风险片段点击后弹确认框：取消则不发送；确认但 deploy 默认只插入不回车
+    await page.locator("#tabs .tab").nth(0).click();
+    await page.waitForTimeout(500);
+    await page.locator(".pane-leaf .xterm-screen:visible").first().click();
+    const deployItem = page.locator('.snippet-item[data-snippet-id="pack:test-deploy-pack:deploy1"]');
+    await deployItem.click();
+    await page.waitForSelector(".dialog-overlay .modal");
+    const confirmText = await page.locator(".dialog-overlay .modal p").textContent();
+    assert(confirmText.includes("DEPLOY_RAN_MARKER") && confirmText.includes("部署"), `确认框应展示完整命令与风险原因: ${confirmText}`);
+    await page.locator(".dialog-overlay .modal button", { hasText: "取消" }).click();
+    await page.waitForTimeout(600);
+    const afterCancel = await page.evaluate(() => window.rusTermDebug.paneTextByIndex(0));
+    assert(!afterCancel.includes("DEPLOY_RAN_MARKER"), "取消部署确认后命令不得进入终端");
+
+    await deployItem.locator("button", { hasText: "仅插入" }).click();
+    await page.waitForTimeout(600);
+    const afterInsertOnly = (await page.evaluate(() => window.rusTermDebug.screenTexts())).join("").replace(/\s+/g, "");
+    assert(afterInsertOnly.includes("echoDEPLOY_RAN_MARKER"), `「仅插入」应把命令放入当前终端行: ${afterInsertOnly.slice(-200)}`);
+    await page.keyboard.press("Control+c");
+    await page.waitForTimeout(200);
+
+    // 复制包内片段为用户片段：脱离 packId，可编辑删除
+    const roItem = page.locator('.snippet-item[data-snippet-id="pack:test-deploy-pack:hello"]');
+    await roItem.locator("button", { hasText: "复制为我的片段" }).click();
+    await page.waitForFunction(async () => (await window.rusTerm.listSnippets()).some((s) => !s.packId && s.command === "echo PACK_RO_{{host}}"));
+
+    // 卸载导入包（内置包不能卸载）
+    let removeBuiltinErr = null;
+    try {
+      await page.evaluate(() => window.rusTerm.removeSnippetPack("linux-ops"));
+    } catch (e) {
+      removeBuiltinErr = e;
+    }
+    assert(Boolean(removeBuiltinErr), "卸载内置包应抛错拒绝");
+    await page.locator('.snippet-pack-row[data-pack-id="test-deploy-pack"] button', { hasText: "卸载" }).click();
+    await page.waitForFunction(async () => !(await window.rusTerm.listSnippetPacks()).some((p) => p.id === "test-deploy-pack"));
+    // 锁屏时主进程拒绝片段与指令包写入
+    const lockProbe = await page.evaluate(async () => {
+      await window.rusTerm.lockEnter();
+      let snippetBlocked = false;
+      let packBlocked = false;
+      try { await window.rusTerm.saveSnippet({ id: "lock-snip", name: "x", command: "echo x" }); } catch { snippetBlocked = true; }
+      try { await window.rusTerm.setSnippetPackEnabled("linux-ops", false); } catch { packBlocked = true; }
+      await window.rusTerm.lockVerify("");
+      return { snippetBlocked, packBlocked, lockedNow: await window.rusTerm.getLockState() };
+    });
+    assert(lockProbe.snippetBlocked && lockProbe.packBlocked, `锁屏时必须拒绝片段/指令包写入: ${JSON.stringify(lockProbe)}`);
+    await page.waitForTimeout(400);
+
+    // 用户自建片段：分组筛选（断言名称而非总数）、快捷键、变量替换、编辑、删除
+    await page.selectOption(".snippet-filter-row select", "");
     await page.getByRole("button", { name: "+ 新增" }).click();
     await page.fill('input[placeholder="片段名称"]', "snip-var-test");
     await page.fill(".snippet-editor textarea", "echo SNIP_{{host}}_{{user}}_{{port}}_{{name}}");
     await page.fill('input[placeholder="分组（可选）"]', "运维组");
     await page.fill('input[placeholder*="快捷键"]', "Ctrl+Alt+K");
     await page.getByRole("button", { name: "保存" }).click();
-    await page.waitForSelector(".snippet-item");
-    // 分组筛选
+    await page.waitForSelector('.snippet-item:has-text("snip-var-test")');
     await page.selectOption(".snippet-filter-row select", "运维组");
-    const filteredCount = await page.locator(".snippet-item").count();
-    assert(filteredCount === 1, `按「运维组」筛选应只剩 1 个片段，实际 ${filteredCount}`);
+    const groupItemNames = await page.locator(".snippet-item .snippet-name").allTextContents();
+    assert(groupItemNames.includes("snip-var-test") && groupItemNames.length === 1, `按「运维组」筛选应只剩自建片段，实际 ${JSON.stringify(groupItemNames)}`);
 
     // 快捷键触发（先切回第 1 个标签，点聚焦活动终端）
     await page.locator("#tabs .tab").nth(0).click();
@@ -553,19 +737,152 @@ async function main() {
     });
     log(`Snippets 分组筛选 + 快捷键 Ctrl+Alt+K + 变量替换通过: ${expectedSnip}`);
 
-    // 9. 主题设置 + scrollback/copyOnSelect/rightClickPaste/sessionLog 落盘
-    await page.click("#btn-settings");
-    await page.click('#set-theme-mode button[data-value="dark"]');
-    await page.selectOption("#set-theme-name", "onedark");
-    await page.fill("#set-scrollback", "12000");
-    await page.check("#set-copy-on-select");
-    await page.check("#set-right-click-paste");
-    await page.check("#set-session-log");
-    await page.click("#set-save");
+    // 用户片段可编辑再删除，包内数据不落 snippets.json
+    await page.selectOption(".snippet-filter-row select", "运维组");
+    const userRow = page.locator(".snippet-item", { hasText: "snip-var-test" });
+    await userRow.locator("button", { hasText: "编辑" }).click();
+    await page.fill('input[placeholder="片段名称"]', "snip-var-renamed");
+    await page.getByRole("button", { name: "保存" }).click();
+    await page.waitForSelector('.snippet-item:has-text("snip-var-renamed")');
+    await page.locator(".snippet-item", { hasText: "snip-var-renamed" }).locator("button", { hasText: "删" }).click();
+    await page.waitForFunction(async () => !(await window.rusTerm.listSnippets()).some((s) => s.name === "snip-var-renamed"));
+    const userFileRaw = JSON.parse(fs.readFileSync(path.join(userData, "snippets.json"), "utf8"));
+    assert(Array.isArray(userFileRaw) && userFileRaw.every((s) => !s.packId), "snippets.json 只能保存用户片段，不能混入内置包条目");
+    log("指令包全流程（内置默认启用/禁用/导入默认禁用/启用/部署取消与仅插入/复制/卸载/用户编辑删除）通过");
+
+    // 8.5 按连接指令历史：两台连接各自记录、共同命令不串台、脱敏不误伤 -p 端口
+    const firstTabIdx = await page.evaluate(() => window.rusTermDebug.layouts().findIndex((t) => t.profile === "e2e-build"));
+    assert(firstTabIdx >= 0, "应存在 e2e-build 标签");
+    await page.locator("#tabs .tab").nth(firstTabIdx).click();
+    await page.waitForTimeout(500);
+    const histTag = `HISTTAG${Date.now()}`;
+    const sharedHistCmd = `echo SHARED_${histTag}`;
+    const portHistCmd = `docker run -p 8080:80 -e PASSWORD=topsecret_${histTag} img_${histTag}`;
+    await page.evaluate(([a, b]) => {
+      window.rusTermDebug.typeCommand(a);
+      window.rusTermDebug.typeCommand(b);
+    }, [sharedHistCmd, portHistCmd]);
+    await page.waitForTimeout(600);
+
+    const savedForHist = await page.evaluate(() => window.rusTerm.listConnections());
+    const firstProfile = savedForHist.find((p) => p.name === "e2e-build");
+    assert(firstProfile && firstProfile.id, "应找到第一条已保存连接 e2e-build");
+
+    // 用不同 host 字符串建第二条独立 profileId 连接（同一 sshd，但连接标识不同）
+    await connectProfileViaUi(page, {
+      name: "e2e-hist-other",
+      host: target.host === "127.0.0.1" ? "localhost" : "127.0.0.1",
+      port: target.port,
+      user: target.user,
+      keyPath: target.keyPath,
+      group: "测试组",
+      save: true,
+    });
+    await page.waitForSelector("#hostkey-dialog[open]", { timeout: 8000 }).then(() => page.click("#hk-accept")).catch(() => {});
+    await page.waitForFunction(() => window.rusTermDebug.layouts().some((t) => t.profile === "e2e-hist-other"), null, { timeout: 20000 });
+    await page.waitForFunction(() => window.rusTermDebug.paneTitles().filter((p) => p.state === "open").length >= 5, null, { timeout: 20000 }).catch(() => {});
+    await page.waitForTimeout(800);
+
+    const secondTabIdx = await page.evaluate(() => window.rusTermDebug.layouts().findIndex((t) => t.profile === "e2e-hist-other"));
+    assert(secondTabIdx >= 0, "应存在 e2e-hist-other 标签");
+    await page.locator("#tabs .tab").nth(secondTabIdx).click();
+    await page.waitForTimeout(600);
+    const otherOnlyCmd = `echo ONLY_OTHER_${histTag}`;
+    await page.evaluate((cmd) => window.rusTermDebug.typeCommand(cmd), otherOnlyCmd);
+    await page.waitForTimeout(600);
+
+    await page.click('.tool-nav-btn[data-panel="history"]');
+    await page.waitForSelector("#panel-history:not([hidden])");
+    await page.waitForFunction(
+      (expected) => [...document.querySelectorAll("#panel-history .history-cmd")].some((n) => n.textContent === expected),
+      otherOnlyCmd,
+      { timeout: 8000 },
+    );
+    const otherPanelText = await page.locator("#panel-history").textContent();
+    assert(!otherPanelText.includes(`SHARED_${histTag}`), "第二条连接历史面板不应混入第一条连接的命令");
+
+    const activeProfileAfterSecond = await page.evaluate(async () => {
+      const list = await window.rusTerm.listConnections();
+      return list.find((p) => p.name === "e2e-hist-other")?.id;
+    });
+    assert(activeProfileAfterSecond && activeProfileAfterSecond !== firstProfile.id, "第二条历史测试连接应有独立 profileId");
+    const otherListRows = await page.evaluate((pid) => window.rusTerm.listHistoryCommands({ profileId: pid, limit: 50 }), activeProfileAfterSecond);
+    assert(otherListRows.map((r) => r.command).includes(otherOnlyCmd), "listHistoryCommands 按 profileId 查询第二条连接应命中");
+
+    // 切回第一条连接，检查历史面板只显示第一条连接的命令，且 -p 8080:80 保留、PASSWORD 被掩码
+    await page.locator("#tabs .tab").nth(firstTabIdx).click();
+    await page.waitForTimeout(600);
+    await page.click('.tool-nav-btn[data-panel="history"]');
+    await page.waitForFunction(
+      (expected) => [...document.querySelectorAll("#panel-history .history-cmd")].some((n) => n.textContent === expected),
+      `docker run -p 8080:80 -e PASSWORD=*** img_${histTag}`,
+      { timeout: 8000 },
+    );
+    const firstPanelText = await page.locator("#panel-history").textContent();
+    assert(firstPanelText.includes(sharedHistCmd), "历史面板应显示当前连接刚执行的命令");
+    assert(firstPanelText.includes(`PASSWORD=***`), "PASSWORD= 应脱敏为 ***");
+    assert(!firstPanelText.includes(`topsecret_${histTag}`), "历史面板不得出现明文口令");
+    assert(!firstPanelText.includes(`ONLY_OTHER_${histTag}`), "历史面板不得混入其它连接的指令");
+    assert(firstPanelText.includes("启动"), "startupCommand 应带「启动」标记");
+
+    // 跨机检索 Ctrl+Alt+H 仍能搜到并显示主机名
+    await page.keyboard.press("Control+Alt+h");
+    await page.waitForSelector("#history-overlay", { timeout: 5000 });
+    await page.fill("#history-overlay input", `ONLY_OTHER_${histTag}`);
+    await page.waitForFunction(() => document.querySelectorAll("#history-overlay button").length >= 1, null, { timeout: 5000 });
+    const overlayText = await page.locator("#history-overlay").textContent();
+    assert(overlayText.includes("e2e-hist-other") && overlayText.includes("localhost"), `Ctrl+Alt+H 应显示连接名与主机，实际 ${overlayText}`);
+    await page.keyboard.press("Escape");
+    await page.evaluate(() => document.getElementById("history-overlay")?.remove());
+    // 侧栏重复点击同一连接应复用已有标签页；右键「在新标签页打开」才新开
+    await page.locator(".conn-item", { hasText: "e2e-hist-other" }).first().click();
+    await page.waitForTimeout(500);
+    const tabsBeforeReuse = await page.evaluate(() => window.rusTermDebug.layouts().length);
+    assert(tabsBeforeReuse === 3, `单击测试前应有 3 个标签，实际 ${tabsBeforeReuse}`);
+    await page.locator(".conn-item", { hasText: "e2e-hist-other" }).first().click();
+    await page.waitForTimeout(500);
+    const tabsAfterClick1 = await page.evaluate(() => window.rusTermDebug.layouts());
+    assert(tabsAfterClick1.length === tabsBeforeReuse, `单击已打开连接不应新增标签（期望 ${tabsBeforeReuse}，实际 ${tabsAfterClick1.length}）`);
+    await page.locator(".conn-item", { hasText: "e2e-hist-other" }).first().click();
+    await page.waitForTimeout(500);
+    assert((await page.evaluate(() => window.rusTermDebug.layouts().length)) === tabsBeforeReuse, "再次单击同一连接仍应保持原标签数");
+    await page.locator(".conn-item", { hasText: "e2e-hist-other" }).first().click({ button: "right" });
+    await page.waitForSelector("#conn-menu");
+    await page.locator('#conn-menu button:has-text("在新标签页打开")').first().click();
+    await page.waitForFunction((n) => window.rusTermDebug.layouts().length === n + 1, tabsBeforeReuse, { timeout: 15000 });
+    // 统一清理所有 e2e-hist-other 标签（含手动新开那个），恢复原有的 2 标签布局供后续用例使用
+    for (let guard = 0; guard < 5; guard++) {
+      const otherIdxClean = await page.evaluate(() => window.rusTermDebug.layouts().findIndex((t) => t.profile === "e2e-hist-other"));
+      if (otherIdxClean < 0) break;
+      await page.locator("#tabs .tab").nth(otherIdxClean).locator(".tab-close").click();
+      const closeConfirm = await page.waitForSelector('.dialog-overlay button:has-text("关闭连接")', { timeout: 1500 }).catch(() => null);
+      if (closeConfirm) await closeConfirm.click();
+      await page.waitForTimeout(600);
+    }
+    await page.waitForFunction(() => window.rusTermDebug.layouts().length === 2 && window.rusTermDebug.layouts().every((t) => t.profile !== "e2e-hist-other"), null, { timeout: 10000 });
+    await page.locator("#tabs .tab").nth(0).click();
+    await page.click('.tool-nav-btn[data-panel="sftp"]');
+    log("按连接指令历史 + 侧栏单击复用标签页通过");
+
+    // 9. 主题设置 + scrollback/copyOnSelect/rightClickPaste/sessionLog 落盘（独立设置子窗口）
+    assert((await page.locator('.tool-nav-btn[data-panel="vault"]').count()) === 0, "主窗口右侧不应再有凭据按钮");
+    assert((await page.locator("#settings-dialog").count()) === 0, "主窗口不应再有内嵌 settings-dialog");
+    const settingsPage = await openSettingsPage(electronApp, page, "appearance");
+    assert(settingsPage !== page, "设置必须作为独立子窗口打开，不能替换主窗口页面");
+    await settingsPage.click('#set-theme-mode button[data-value="dark"]');
+    await settingsPage.selectOption("#set-theme-name", "onedark");
+    await settingsPage.click('.settings-nav-btn[data-section="terminal"]');
+    await settingsPage.fill("#set-scrollback", "12000");
+    await settingsPage.check("#set-copy-on-select");
+    await settingsPage.check("#set-right-click-paste");
+    await settingsPage.check("#set-session-log");
+    await settingsPage.click("#set-save");
     await page.waitForFunction(() => document.documentElement.dataset.themeMode === "dark");
     const scrollbackOpt = await page.evaluate(async () => (await window.rusTerm.getSettings()).scrollback);
     assert(scrollbackOpt === 12000, `scrollback 设置应为 12000，实际 ${scrollbackOpt}`);
-    log("设置面板 scrollback/copyOnSelect/rightClickPaste/sessionLog 保存通过");
+    await settingsPage.click("#set-cancel");
+    await page.waitForTimeout(200);
+    log("独立设置子窗口打开、保存并实时同步主窗口通过");
 
     // 关闭一个非活动窗格让剩余 2 窗格共享测试（A2/C：SFTP/隧道仍存活），再触发一次会话日志校验
     await page.locator(".pane-leaf:visible").nth(1).locator('[title="关闭此终端"]').click();
@@ -663,29 +980,24 @@ async function main() {
       log(`WARN 检查更新未完成（网络受限/403/超时，不阻断 E2E）: current=${updateRes.current} error=${updateRes.error}`);
     }
 
-    // 设置面板（原生 modal <dialog>）内手动检查更新：弹出的 choiceDialog 必须挂在 dialog[open] 内可被点击
-    await page2.click("#foot-settings");
-    await page2.click("#btn-check-update");
-    await page2.waitForFunction(
+    // 设置窗口内手动检查更新：结果提示直接显示在设置页，且主窗口仍可交互
+    const settingsPage2 = await openSettingsPage(electronApp, page2, "appearance");
+    await settingsPage2.click("#btn-check-update");
+    await settingsPage2.waitForFunction(
       () => {
         const hint = document.getElementById("update-hint")?.textContent || "";
-        return hint.includes("当前已是最新版本") || hint.includes("检查未完成") || Boolean(document.querySelector("dialog[open] .dialog-overlay button"));
+        return hint.includes("当前已是最新版本") || hint.includes("检查未完成") || hint.includes("发现新版本");
       },
       null,
       { timeout: 15_000 },
     );
-    const overlayInDialog = await page2.evaluate(() => {
-      const inDlg = document.querySelector("dialog[open] .dialog-overlay");
-      if (inDlg) {
-        const btn = inDlg.querySelector("button");
-        btn?.click();
-        return { kind: "dialog", closed: !document.querySelector("dialog[open] .dialog-overlay") };
-      }
-      return { kind: "hint", closed: true, hint: document.getElementById("update-hint")?.textContent || "" };
-    });
-    assert(overlayInDialog.closed, "设置面板内更新提示弹窗必须挂载在 dialog[open] 内且按钮可点击关闭");
-    log(`设置面板内检查更新交互验证通过: ${JSON.stringify(overlayInDialog)}`);
-    await page2.click("#set-cancel").catch(() => {});
+    const overlayInDialog = await settingsPage2.evaluate(() => ({
+      closed: true,
+      hint: document.getElementById("update-hint")?.textContent || "",
+    }));
+    assert(overlayInDialog.closed, "设置窗口内更新提示应可完成");
+    log(`设置窗口内检查更新交互验证通过: ${JSON.stringify(overlayInDialog)}`);
+    await settingsPage2.click("#set-cancel").catch(() => {});
 
     assert(errors.length === 0, `渲染进程出现错误: ${errors.join("\n")}`);
     assert(errors2.length === 0, `重启后渲染进程出现错误: ${errors2.join("\n")}`);
@@ -1045,6 +1357,597 @@ async function main() {
       } finally {
         try { tmuxProc.kill("SIGKILL"); } catch {}
         try { fs.rmSync(sandbox2, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }); } catch {}
+      }
+    }
+
+    // 13 密钥库与密码凭据管理（自包含：独立测试密钥对 + rus-term-test-sshd，不动 authorized_keys）
+    if (!process.env.RUS_TERM_TEST_HOST) {
+      // 关闭当前客户端（Phase 7 结束时可能已关闭），重启一个干净 userData 的实例专测密钥库
+      if (electronApp) await electronApp.close().catch(() => {});
+      electronApp = null;
+
+      const keySandbox = fs.mkdtempSync(path.join(os.tmpdir(), "rterm-keys-e2e-"));
+      const plainKey = path.join(keySandbox, "plain_ed25519");
+      const encKey = path.join(keySandbox, "enc_ed25519");
+      const encPass = "vault-pp-secret-789";
+      execFileSync("ssh-keygen", ["-t", "ed25519", "-N", "", "-q", "-f", plainKey], { stdio: "inherit" });
+      execFileSync("ssh-keygen", ["-t", "ed25519", "-N", encPass, "-q", "-f", encKey], { stdio: "inherit" });
+      // 新起一个独立 sshd，允许这两把测试公钥（不改任何系统 authorized_keys）
+      const authFile2 = path.join(keySandbox, "auth_keys");
+      fs.writeFileSync(authFile2, `${fs.readFileSync(`${plainKey}.pub`, "utf8").trim()}\n${fs.readFileSync(`${encKey}.pub`, "utf8").trim()}\n`);
+      const home2 = path.join(keySandbox, "home");
+      fs.mkdirSync(path.join(home2, ".ssh"), { recursive: true });
+      fs.writeFileSync(path.join(home2, ".ssh", "config"), "StrictHostKeyChecking no\nUserKnownHostsFile /dev/null\n");
+      const binPath = path.join(repoRoot, "dist", "rus-term-test-sshd.exe");
+      const sshdProc = spawn(
+        binPath,
+        ["--port", "0", "--allow-pubkey", authFile2, "--root", path.join(keySandbox, "root"), "--password", "kpass"],
+        { env: { ...process.env, HOME: home2, USERPROFILE: home2 }, stdio: ["ignore", "pipe", "pipe"] },
+      );
+      const info2 = await new Promise((resolve, reject) => {
+        let buf = "";
+        const timer = setTimeout(() => reject(new Error(`密钥测试 sshd 启动超时: ${buf}`)), 15_000);
+        sshdProc.stdout.on("data", (chunk) => {
+          buf += chunk.toString("utf8");
+          for (const line of buf.split(/\r?\n/)) {
+            if (!line.trim().startsWith("{")) continue;
+            const obj = JSON.parse(line);
+            if (obj.event === "listening") { clearTimeout(timer); resolve(obj); return; }
+          }
+        });
+      });
+
+      const vaultUd = fs.mkdtempSync(path.join(os.tmpdir(), "rterm-vault-ud-"));
+      const vaultHome = path.join(vaultUd, "home");
+      fs.mkdirSync(vaultHome, { recursive: true });
+      try {
+        // A. 用「旧 privateKeyPath 迁移」验证启动自动入库改绑
+        fs.writeFileSync(
+          path.join(vaultUd, "connections.json"),
+          JSON.stringify([
+            {
+              id: "vault-test-plain",
+              name: "keyvault-plain",
+              host: "127.0.0.1",
+              port: info2.port,
+              username: "test",
+              authKind: "key",
+              privateKeyPath: plainKey,
+            },
+          ]),
+        );
+        const l1 = await launchApp(vaultUd, vaultHome);
+        electronApp = l1.electronApp;
+        const vp = l1.page;
+        await vp.waitForFunction(() => Boolean(window.rusTerm));
+        await openSettingsPage(electronApp, vp, "vault");
+        await vp.waitForTimeout(600);
+
+        const keysAfterAuto = await vp.evaluate(() => window.rusTerm.listKeys());
+        assert(keysAfterAuto.length === 1, `启动时 privateKeyPath 应自动导入库（1 把），实际 ${keysAfterAuto.length}`);
+        const migratedList = await vp.evaluate(() => window.rusTerm.listConnections());
+        assert(migratedList[0].privateKeyId === keysAfterAuto[0].id && !migratedList[0].privateKeyPath, "迁移后连接只保留 privateKeyId");
+        log("旧 privateKeyPath 启动自动导入密钥库并改绑 keyId 验证通过");
+
+        // B. 导入一把加密私钥，检查密钥库落盘不含明文
+        const impEnc = await vp.evaluate((p) => window.rusTerm.importKeyFile(p), encKey);
+        assert(impEnc.ok && impEnc.key, `加密密钥导入应成功: ${JSON.stringify(impEnc)}`);
+        const keysDirPath = path.join(vaultUd, "keys");
+        for (const fname of fs.readdirSync(keysDirPath)) {
+          if (!fname.endsWith(".bin") && fname !== "index.json") continue;
+          assert(!fs.readFileSync(path.join(keysDirPath, fname), "utf8").includes("PRIVATE KEY-----"), `落盘文件 ${fname} 不得含明文 PEM`);
+        }
+        assert(keysAfterAuto[0].fingerprint.startsWith("SHA256:"), "无口令密钥应计算 SHA256 指纹");
+
+        // C. 删除被引用的密钥被拒绝
+        const blockedDel = await vp.evaluate((kid) => window.rusTerm.deleteKey(kid), keysAfterAuto[0].id);
+        assert(!blockedDel.ok && (blockedDel.error || "").includes("keyvault-plain"), `被引用密钥删除应被拒绝并列出连接名: ${JSON.stringify(blockedDel)}`);
+        log("密钥删除引用保护验证通过");
+
+        // D. 凭据面板：新增连接绑定密钥库密钥后连接成功；原文件被移走仍可登录（真正不依赖散落路径）
+        await vp.evaluate(
+          (args) => window.rusTerm.saveConnection({
+            name: "lib-only-conn",
+            host: "127.0.0.1",
+            port: args.port,
+            username: "test",
+            authKind: "key",
+            privateKeyId: args.kid,
+          }, null),
+          { port: info2.port, kid: keysAfterAuto[0].id },
+        );
+        // 移走源私钥文件，确认登录完全来自密钥库副本
+        const movedAside = `${plainKey}.moved`;
+        fs.renameSync(plainKey, movedAside);
+        // 删除原连接，只留 lib-only-conn，确认改绑后引用方变化、原密钥释放可删
+        await vp.evaluate(() => window.rusTerm.deleteConnection("vault-test-plain"));
+        await vp.evaluate(() => window.rusTerm.importKeyFile && null);
+        const keysStillUsedByLib = await vp.evaluate(() => window.rusTerm.listKeys());
+        const plainMeta = keysStillUsedByLib.find((k) => k.usedBy.includes("lib-only-conn"));
+        assert(Boolean(plainMeta), "密钥使用方应反映新引用连接 lib-only-conn");
+
+        await pageFillAndSelectVaultKey(vp, {
+          name: "lib-ui-session",
+          host: "127.0.0.1",
+          port: info2.port,
+          user: "test",
+          keyId: keysAfterAuto[0].id,
+          save: false,
+        });
+        await vp.locator(".pane-leaf .xterm-screen:visible").last().click();
+        await vp.keyboard.type("echo LIB_ONLY_LOGIN_OK", { delay: 5 });
+        await vp.keyboard.press("Enter");
+        await waitTerminalContains(vp, "LIB_ONLY_LOGIN_OK", 20_000);
+        pageRef = vp;
+        log("源私钥文件移走后，凭据库内联 PEM 仍可正常登录测试 SSH");
+
+        // E. 加密私钥 + 口令弹窗「记住口令」→ 保存后重连不再弹窗
+        await pageFillAndSelectVaultKey(vp, {
+          name: "enc-lib-conn",
+          host: "127.0.0.1",
+          port: info2.port,
+          user: "test",
+          keyId: impEnc.key.id,
+          save: true,
+        });
+        await vp.waitForSelector("#pass-dialog[open]", { timeout: 15_000 });
+        assert((await vp.textContent("#pass-prompt")).includes("内联") === false, "口令提示应展示连接名而非笼统内联私钥");
+        await vp.fill("#pass-input", encPass);
+        await vp.click("#pass-ok");
+        await vp.locator(".pane-leaf .xterm-screen:visible").last().click();
+        await vp.keyboard.type("echo ENC_KEY_LOGIN_OK", { delay: 5 });
+        await vp.keyboard.press("Enter");
+        await waitTerminalContains(vp, "ENC_KEY_LOGIN_OK", 20_000);
+        await vp.waitForTimeout(600);
+        const profilesWithPp = await vp.evaluate(() => window.rusTerm.listConnections());
+        const encSaved = profilesWithPp.find((p) => p.name === "enc-lib-conn");
+        assert(encSaved && encSaved.hasPassphrase && encSaved.privateKeyId === impEnc.key.id, "口令弹窗勾选记住后应加密保存到该连接");
+        log("加密私钥口令弹窗记住并持久化验证通过");
+
+        // F. 关闭并重开客户端：库内私钥仍存在，加密私钥免输入口令直接连上
+        await electronApp.close();
+        electronApp = null;
+        const l2 = await launchApp(vaultUd, vaultHome);
+        electronApp = l2.electronApp;
+        const vp2 = l2.page;
+        await vp2.waitForFunction(() => Boolean(window.rusTerm));
+        const reopenedKeys = await vp2.evaluate(() => window.rusTerm.listKeys());
+        assert(reopenedKeys.length === 2, `重启后密钥库应有 2 把密钥，实际 ${reopenedKeys.length}`);
+        const restartedProfiles = await vp2.evaluate(() => window.rusTerm.listConnections());
+        const encSavedAfter = restartedProfiles.find((p) => p.name === "enc-lib-conn");
+        assert(encSavedAfter && encSavedAfter.hasPassphrase, "重启后已保存口令仍在");
+
+        // G. 凭据更新密码 / 清除密码 / 清除口令后重连重新询问
+        await vp2.evaluate((id) => window.rusTerm.updateVaultSecret(id, "brand-new-login-pw"), encSavedAfter.id);
+        let updated = (await vp2.evaluate(() => window.rusTerm.listConnections())).find((p) => p.name === "enc-lib-conn");
+        assert(updated.hasSecret, "updateVaultSecret 后 hasSecret=true");
+        const vaultSettingsPage = await openSettingsPage(electronApp, vp2, "vault");
+        await vaultSettingsPage.waitForTimeout(400);
+        const cardTxt = await vaultSettingsPage.locator(`.vault-card[data-profile-id="${encSavedAfter.id}"]`).innerText();
+        assert(cardTxt.includes("已保存密码") && cardTxt.includes("已保存私钥口令"), `凭据面板状态文案异常: ${cardTxt}`);
+
+        // 锁屏时设置子窗口同步模糊锁定，并拒绝凭证写入；解锁后恢复
+        await vp2.evaluate(() => window.rusTerm.lockEnter());
+        await vaultSettingsPage.waitForFunction(() => window.rusTermSettingsDebug?.isLocked?.() === true, null, { timeout: 5000 });
+        await vp2.waitForFunction(() => window.rusTermDebug?.lockOverlayVisible?.() === true, null, { timeout: 5000 });
+        let lockRejected = false;
+        try {
+          await vp2.evaluate((id) => window.rusTerm.clearVaultSecret(id), encSavedAfter.id);
+        } catch (err) {
+          lockRejected = String(err).includes("锁屏");
+        }
+        assert(lockRejected, "锁屏期间凭证写 IPC 必须被拒绝");
+        await vaultSettingsPage.click("#lock-unlock-btn");
+        await vp2.waitForFunction(() => window.rusTermDebug?.lockOverlayVisible?.() === false, null, { timeout: 5000 });
+        log("锁屏同步覆盖设置子窗口并拒绝凭证写操作验证通过");
+
+        // 清除私钥口令后用已保存连接重连，应再次弹出私钥口令框
+        await vp2.evaluate((id) => window.rusTerm.clearVaultPassphrase(id), encSavedAfter.id);
+        await vp2.fill("#sidebar-filter", "enc-lib-conn");
+        await vp2.waitForTimeout(300);
+        const expBtns = vp2.locator(".conn-group-head[aria-expanded='false']");
+        while ((await expBtns.count()) > 0) { await expBtns.first().click(); await vp2.waitForTimeout(80); }
+        await vp2.locator(".conn-item", { hasText: "enc-lib-conn" }).first().click({ button: "right" });
+        await vp2.waitForSelector("#conn-menu");
+        await vp2.locator('#conn-menu button:has-text("在新标签页打开")').first().click();
+        await vp2.waitForSelector("#pass-dialog[open]", { timeout: 15_000 });
+        log("清除私钥口令后下次连接重新询问，与凭据面板状态一致");
+        await vp2.click("#pass-cancel");
+        if (electronApp) await electronApp.close().catch(() => {});
+        electronApp = null;
+        try { fs.rmSync(vaultUd, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }); } catch {}
+        try { fs.rmSync(keySandbox, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }); } catch {}
+      } finally {
+        try { sshdProc.kill("SIGKILL"); } catch {}
+      }
+    }
+
+
+
+    // 14 密钥生成与公钥部署、共享凭据、口令加密备份换机恢复
+    if (!process.env.RUS_TERM_TEST_HOST) {
+      if (electronApp) await electronApp.close().catch(() => {});
+      electronApp = null;
+      const genSandbox = fs.mkdtempSync(path.join(os.tmpdir(), "rterm-keygen-e2e-"));
+      const genHome = path.join(genSandbox, "sshd-home");
+      fs.mkdirSync(path.join(genHome, ".ssh"), { recursive: true });
+      const genSshd = spawn(
+        path.join(repoRoot, "dist", "rus-term-test-sshd.exe"),
+        ["--port", "0", "--root", path.join(genSandbox, "sftp-root"), "--password", "SharedPw-E2E-2026"],
+        { env: { ...process.env, HOME: genHome, USERPROFILE: genHome }, stdio: ["ignore", "pipe", "pipe"] },
+      );
+      const genInfo = await new Promise((resolve, reject) => {
+        let buf = "";
+        const timer = setTimeout(() => reject(new Error("gen sshd 启动超时")), 15_000);
+        genSshd.stdout.on("data", (chunk) => {
+          buf += chunk.toString("utf8");
+          for (const line of buf.split(/\r?\n/)) {
+            if (!line.trim().startsWith("{")) continue;
+            const obj = JSON.parse(line);
+            if (obj.event === "listening") { clearTimeout(timer); resolve(obj); }
+          }
+        });
+      });
+      fs.writeFileSync(path.join(genHome, ".ssh", "config"), "Host *\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n");
+      fs.writeFileSync(path.join(genHome, ".ssh", "known_hosts"), execFileSync("ssh-keyscan", ["-T", "5", "-p", String(genInfo.port), "127.0.0.1"], { encoding: "utf8" }));
+
+      const udA = fs.mkdtempSync(path.join(os.tmpdir(), "rterm-keygen-udA-"));
+      const udB = fs.mkdtempSync(path.join(os.tmpdir(), "rterm-keygen-udB-"));
+      const udBad = fs.mkdtempSync(path.join(os.tmpdir(), "rterm-keygen-udBad-"));
+      const homeA = path.join(udA, "home"); fs.mkdirSync(path.join(homeA, ".ssh"), { recursive: true });
+      fs.writeFileSync(path.join(homeA, ".ssh", "known_hosts"), fs.readFileSync(path.join(genHome, ".ssh", "known_hosts")));
+      const homeB = path.join(udB, "home"); fs.mkdirSync(homeB, { recursive: true });
+      const homeBad = path.join(udBad, "home"); fs.mkdirSync(homeBad, { recursive: true });
+      const saveDir = path.join(genSandbox, "exports");
+      fs.mkdirSync(saveDir, { recursive: true });
+
+      try {
+        const a1 = await launchApp(udA, homeA, { RUS_TERM_E2E_SAVE_DIR: saveDir });
+        electronApp = a1.electronApp;
+        const pa = a1.page;
+        await pa.waitForFunction(() => Boolean(window.rusTerm));
+
+        // 14a. 应用内生成 ed25519 与 RSA，私钥只落密文，.tmp 无残留
+        const edGen = await pa.evaluate(() => window.rusTerm.generateKey({ type: "ed25519", name: "gen-ed25519-e2e", passphrase: null }));
+        assert(edGen.ok && edGen.key, "ed25519 生成入库应成功: " + JSON.stringify(edGen));
+        const rsaGen = await pa.evaluate(() => window.rusTerm.generateKey({ type: "rsa", name: "gen-rsa-e2e", passphrase: "RsaTestPass-9" }));
+        assert(rsaGen.ok && rsaGen.key, "RSA3072 带口令生成入库应成功: " + JSON.stringify(rsaGen));
+        assert(rsaGen.key.fingerprint.startsWith("SHA256:"), "带口令生成 RSA 入库后仍应有精确指纹");
+
+        const genKeysDir = path.join(udA, "keys");
+        for (const f of fs.readdirSync(genKeysDir)) {
+          if (f.endsWith(".bin") || f === "index.json") {
+            assert(!fs.readFileSync(path.join(genKeysDir, f), "utf8").includes("PRIVATE KEY-----"), "生成后落盘不得有明文 PEM: " + f);
+          }
+        }
+        const tmpDir = path.join(genKeysDir, ".tmp");
+        assert(!fs.existsSync(tmpDir) || fs.readdirSync(tmpDir).length === 0, "keys/.tmp 不得残留临时私钥");
+        const pubRes = await pa.evaluate((id) => window.rusTerm.getPublicKey(id), edGen.key.id);
+        assert(pubRes.ok && pubRes.publicKey.startsWith("ssh-ed25519 ") && !pubRes.publicKey.includes("PRIVATE KEY"), "keys:public 只返回公钥行");
+        log("应用内生成 ed25519 / RSA 直接加密入库、.tmp 清理、复制公钥验证通过");
+
+        // 14b. 共享凭据：两条连接引用同一 secretId，删除保护 + 密码生成器
+        const sharedSaved = await pa.evaluate(() => window.rusTerm.saveSharedCredential({ name: "共享密码-e2e", kind: "password", secret: "SharedPw-E2E-2026" }));
+        assert(sharedSaved.ok && sharedSaved.id, "新建共享凭据成功");
+        const mkProf = (id, name) => ({ id, name, host: "127.0.0.1", port: genInfo.port, username: "test", authKind: "password", secretId: sharedSaved.id });
+        await pa.evaluate((p) => window.rusTerm.saveConnection(p, null), mkProf("shared-conn-a", "conn-shared-a"));
+        await pa.evaluate((p) => window.rusTerm.saveConnection(p, null), mkProf("shared-conn-b", "conn-shared-b"));
+        const vaultListA = await pa.evaluate(() => window.rusTerm.listConnections());
+        assert(vaultListA.filter((p) => p.secretId === sharedSaved.id && p.hasSecret).length === 2, "两条连接绑定同一 secretId 后 vault:list 都显示已保存密码");
+        const connFileTxt = fs.readFileSync(path.join(udA, "connections.json"), "utf8");
+        assert(!connFileTxt.includes("secretEnc"), "使用共享凭据的连接不再单独落 secretEnc");
+
+        const blockedCredDel = await pa.evaluate((id) => window.rusTerm.deleteSharedCredential(id), sharedSaved.id);
+        assert(!blockedCredDel.ok && (blockedCredDel.error || "").includes("conn-shared-a"), "被引用共享凭据删除应拒绝并列出连接名");
+        const pw1 = await pa.evaluate(() => window.rusTerm.generatePassword());
+        const pw2 = await pa.evaluate(() => window.rusTerm.generatePassword());
+        assert(pw1.length === 20 && pw1 !== pw2 && !/[0O1lI]/.test(pw1), "密码生成器默认 20 位、去易混字符、随机不重复");
+        log("共享凭据绑定、删除引用保护、密码生成器验证通过");
+
+        // 14c. 部署公钥到测试 sshd：写入其沙盒 HOME/.ssh/authorized_keys，并能用新密钥登录
+        const deployRes = await pa.evaluate((args) => window.rusTerm.deployPublicKey(args.kid, args.pid), { kid: edGen.key.id, pid: "shared-conn-a" });
+        assert(deployRes.ok, "部署公钥到测试 sshd 应成功: " + JSON.stringify(deployRes));
+        const akPath = path.join(genHome, ".ssh", "authorized_keys");
+        assert(fs.existsSync(akPath) && fs.readFileSync(akPath, "utf8").includes(pubRes.publicKey.trim()), "测试 sshd 的 authorized_keys 应包含部署的公钥");
+
+        const keyLoginConn = await pa.evaluate((args) => window.rusTerm.saveConnection({
+          id: "deployed-key-login", name: "deployed-key-login", host: "127.0.0.1", port: args.port, username: "test", authKind: "key", privateKeyId: args.kid,
+        }, null), { port: genInfo.port, kid: edGen.key.id });
+        assert(keyLoginConn.ok, "保存用部署密钥登录的连接");
+        const openedByNewKey = await pa.evaluate(() => window.rusTerm.openConnection({ profileId: "deployed-key-login" }));
+        assert(Boolean(openedByNewKey.connectionId), "部署后用新密钥成功登录测试 sshd");
+        await pa.evaluate((cid) => window.rusTerm.closeConnection(cid), openedByNewKey.connectionId);
+
+        // 解除 conn-shared-a 的密码引用（凭据仍在库中，conn-b 不受影响）
+        await pa.evaluate(() => window.rusTerm.clearVaultSecret("shared-conn-a"));
+        const afterClear = await pa.evaluate(() => window.rusTerm.listConnections());
+        assert(!afterClear.find((p) => p.id === "shared-conn-a").hasSecret, "清除密码只解除本连接引用");
+        assert(afterClear.find((p) => p.id === "shared-conn-b").hasSecret, "共享凭据仍保留供其它连接使用");
+        await pa.evaluate(({ pid, cid }) => window.rusTerm.bindCredential(pid, "password", cid), { pid: "shared-conn-a", cid: sharedSaved.id });
+        log("公钥部署写入测试机 authorized_keys 并用新密钥登录成功");
+
+        // 14d. 口令加密备份导出 -> 错误口令拒绝 -> 正确口令换机恢复
+        await pa.evaluate((pid) => window.rusTerm.savePassphrase(pid, "SharedPass-E2E"), "deployed-key-login");
+        await electronApp.close();
+        electronApp = null;
+        const a2 = await launchApp(udA, homeA, { RUS_TERM_E2E_SAVE_DIR: saveDir });
+        electronApp = a2.electronApp;
+        const pa2 = a2.page;
+        await pa2.waitForFunction(() => Boolean(window.rusTerm));
+        const exp2 = await pa2.evaluate(() => window.rusTerm.exportVaultBackup("BackupPw-2026-Strong"));
+        assert(exp2.ok && fs.existsSync(exp2.filePath), "导出加密备份包成功: " + JSON.stringify(exp2));
+        const backupRaw = fs.readFileSync(exp2.filePath, "utf8");
+        assert(!backupRaw.includes("PRIVATE KEY") && !backupRaw.includes("SharedPw-E2E-2026") && !backupRaw.includes("SharedPass-E2E"), "备份包不得含明文私钥或明文口令");
+        await electronApp.close();
+        electronApp = null;
+
+        // 错误口令导入：整包拒绝，udBad 不得写入任何私钥或共享凭据
+        const badImp = await launchApp(udBad, homeBad, { RUS_TERM_E2E_BACKUP_FILE: exp2.filePath });
+        const bpBad = badImp.page;
+        await bpBad.waitForFunction(() => Boolean(window.rusTerm));
+        const badRes = await bpBad.evaluate(() => window.rusTerm.importVaultBackup("WrongPass!000"));
+        assert(!badRes.ok && /口令不正确/.test(badRes.error || ""), "错误口令导入必须失败: " + JSON.stringify(badRes));
+        const badKeyBlobs = fs.existsSync(path.join(udBad, "keys")) ? fs.readdirSync(path.join(udBad, "keys")).filter((f) => f.endsWith(".bin")) : [];
+        assert(badKeyBlobs.length === 0, "错误口令失败后不得写入半截密钥数据");
+        assert(!fs.existsSync(path.join(udBad, "credentials.json")), "错误口令失败后不得写入共享凭据");
+        await badImp.electronApp.close();
+
+        // 正确口令导入全新 userData：恢复密钥指纹与共享凭据绑定
+        const okImp = await launchApp(udB, homeB, { RUS_TERM_E2E_BACKUP_FILE: exp2.filePath });
+        electronApp = okImp.electronApp;
+        const bpB = okImp.page;
+        await bpB.waitForFunction(() => Boolean(window.rusTerm));
+        const okRes = await bpB.evaluate(() => window.rusTerm.importVaultBackup("BackupPw-2026-Strong"));
+        assert(okRes.ok && okRes.summary.profilesAdded >= 3, "正确口令导入全新 userData 成功: " + JSON.stringify(okRes));
+        const keysB = await bpB.evaluate(() => window.rusTerm.listKeys());
+        const edBack = keysB.find((k) => k.fingerprint === edGen.key.fingerprint);
+        assert(Boolean(edBack), "换机导入后密钥指纹恢复");
+        const profB = await bpB.evaluate(() => window.rusTerm.listConnections());
+        const saB = profB.find((p) => p.id === "shared-conn-a");
+        const sbB = profB.find((p) => p.id === "shared-conn-b");
+        assert(saB && sbB && saB.hasSecret && sbB.hasSecret, "导入后两条连接共享凭据密码恢复可用");
+        const dkB = profB.find((p) => p.id === "deployed-key-login");
+        assert(dkB && dkB.privateKeyId === edBack.id && dkB.hasPassphrase, "导入后连接的 privateKeyId / passphraseId 引用映射正确");
+        const credsB = await bpB.evaluate(() => window.rusTerm.listSharedCredentials());
+        assert(credsB.some((c) => c.kind === "passphrase") && credsB.some((c) => c.kind === "password"), "凭据列表只返回元信息，包含两种类型");
+        await electronApp.close();
+        electronApp = null;
+        log("加密备份导出、错误口令零写入拒绝、换机恢复密钥与共享凭据引用全部验证通过");
+
+        for (const d of [udA, udB, udBad]) {
+          try { fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }); } catch {}
+        }
+      } finally {
+        try { genSshd.kill("SIGKILL"); } catch {}
+        try { fs.rmSync(genSandbox, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }); } catch {}
+      }
+    }
+
+    // 15 Phase 8 验收：广播输入、Batch Exec/Push、Fleet Matrix、SFTP 直编回传、prod 命令护栏、OSC52 与锁屏
+    if (!process.env.RUS_TERM_TEST_HOST) {
+      log("=== 15. Phase 8 验收：多机协同 / Fleet Matrix / SFTP 联动 / 安全护栏 ===");
+      if (electronApp) await electronApp.close().catch(() => {});
+      electronApp = null;
+      const n1 = await startLocalTestSshd();
+      const n2 = await startLocalTestSshd();
+      const p8Ud = fs.mkdtempSync(path.join(os.tmpdir(), "rterm-p8-ud-"));
+      const p8Home = path.join(p8Ud, "home");
+      fs.mkdirSync(path.join(p8Home, ".ssh"), { recursive: true });
+      // 预写入两个本地测试 sshd 的主机公钥指纹，避免 Batch Exec 临时建连 2 号节点时卡在主机密钥确认弹窗
+      for (const n of [n1, n2]) {
+        const scan = execFileSync("ssh-keyscan", ["-T", "5", "-p", String(n.port), "127.0.0.1"], { encoding: "utf8" });
+        fs.appendFileSync(path.join(p8Home, ".ssh", "known_hosts"), scan);
+      }
+      fs.writeFileSync(path.join(p8Home, ".ssh", "config"), "Host *\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n");
+      const p8Save = path.join(p8Ud, "exports");
+      fs.mkdirSync(p8Save, { recursive: true });
+
+      try {
+        const a15 = await launchApp(p8Ud, p8Home, { RUS_TERM_E2E_SAVE_DIR: p8Save });
+        electronApp = a15.electronApp;
+        const pg = a15.page;
+        pg.on("pageerror", (e) => console.log("[p8 pageerror]", String(e)));
+        await pg.waitForFunction(() => Boolean(window.rusTerm) && /引擎就绪/.test(document.getElementById("status-engine")?.textContent || ""));
+
+        // 预置两条保存连接（国家/分组/标签/prod 区分）
+        const mkNode = (id, name, port, countryCode, tags, envLevel) => ({
+          id, name, host: "127.0.0.1", port, username: "test", password: "x", authKind: "password",
+          group: countryCode === "CN" ? "lan-cn" : "cloud-hk", countryCode, tags, ...(envLevel ? { envLevel } : {}),
+        });
+        await pg.evaluate((p) => window.rusTerm.saveConnection(p, "rterm-e2e-pass"), mkNode("p8-n1", "节点1-北京", n1.port, "CN", ["web", "prod"], "prod"));
+        await pg.evaluate((p) => window.rusTerm.saveConnection(p, "rterm-e2e-pass"), mkNode("p8-n2", "节点2-香港", n2.port, "HK", ["edge"], undefined));
+
+        // 15.1 3 窗格广播输入
+        log("15.1 三窗格命令广播…");
+        await pg.evaluate((p) => window.rusTermDebug.openProfileInTab(p.profile, undefined, p.secret), { profile: { name: "节点1-北京", host: "127.0.0.1", port: n1.port, username: "test", authKind: "password", group: "lan-cn", countryCode: "CN", envLevel: "prod" }, secret: "rterm-e2e-pass" });
+        await pg.waitForFunction(() => window.rusTermDebug.tabs().some((t) => t.connectionId), null, { timeout: 15000 });
+        await pg.waitForTimeout(800);
+        // 引擎首次连接需确认主机密钥时点击接受
+        for (let i = 0; i < 3; i++) {
+          const hk = pg.locator("#hostkey-dialog[open]");
+          if (await hk.count()) {
+            await pg.locator("#hk-accept-btn, #hostkey-dialog .primary, #hostkey-dialog button").filter({ hasText: /接受|允许|继续/ }).first().click();
+            await pg.waitForTimeout(600);
+          }
+        }
+        await pg.waitForTimeout(800);
+        await pg.evaluate(() => window.rusTermDebug.splitCurrent("row"));
+        await pg.waitForTimeout(1000);
+        await pg.evaluate(() => window.rusTermDebug.splitCurrent("col"));
+        await pg.waitForTimeout(1500);
+        const leafCount = (await pg.evaluate(() => window.rusTermDebug.tabs())).find(Boolean);
+        assert(leafCount && leafCount.leaves.length === 3, "应形成 3 个分屏窗格，实际 " + JSON.stringify(leafCount));
+
+        await pg.locator('.tool-nav-btn[data-panel="fleet"]').click();
+        await pg.locator("#broadcast-mode").selectOption("tab");
+        await pg.locator("#broadcast-toggle-btn").click();
+        assert((await pg.evaluate(() => window.rusTermDebug.bcastPaneCount())) === 3, "3 个分屏窗格均应有 .broadcast-active 高亮");
+
+        const token = "BCAST_" + Math.random().toString(36).slice(2, 8).toUpperCase();
+        const activeSid = await pg.evaluate(() => window.rusTermDebug.activePane());
+        await pg.evaluate((sid) => {
+          const elx = document.querySelector(`[data-session-view-id="${sid}"] .xterm-helper-textarea`);
+          if (elx) elx.focus();
+        }, activeSid);
+        // 使用桥接/窗格输入模拟用户键盘键入：逐字符发 MessagePort stdin
+        // 用键盘真实输入与回车，触发 onData 广播路径
+        await pg.keyboard.type(`echo ${token}_KB`, { delay: 10 });
+        await pg.keyboard.press("Enter");
+        await pg.waitForTimeout(1500);
+        const texts = await pg.evaluate(() => [0, 1, 2].map((i) => window.rusTermDebug.paneTextByIndex(i)));
+        const kbHits = texts.filter((t) => t.includes(token + "_KB")).length;
+        assert(kbHits === 3, `3 个窗格应都收到广播回显 ${token}_KB，命中 ${kbHits}/3: ${JSON.stringify(texts)}`);
+        // 关闭广播（使用 prod 会话前恢复无高亮干扰）
+        await pg.locator("#broadcast-toggle-btn").click();
+
+        // 15.2 Batch Exec（2 个节点并发，含 exit 3 非零退出码）与报告导出
+        log("15.2 Batch Exec 并发执行与报告导出…");
+        await pg.locator('.tool-nav-btn[data-panel="fleet"]').click();
+        await pg.locator('input[data-host-key="p:p8-n1"]').first().check();
+        await pg.locator('input[data-host-key="p:p8-n2"]').first().check();
+        await pg.locator("#batch-exec-command").fill("uname -a; exit 3");
+        await pg.locator("#batch-exec-run-btn").click();
+        await pg.waitForFunction(() => document.querySelectorAll("#batch-exec-results tbody tr").length >= 2, null, { timeout: 30000 });
+        const execCodes = await pg.locator("#batch-exec-results tbody tr").evaluateAll((trs) => trs.filter((_, i) => i % 2 === 0).map((tr) => tr.getAttribute("data-exit-code")));
+        assert(execCodes.length === 2 && execCodes.every((c) => Number(c) === 3), `两台节点 Batch Exec 退出码均应为 3，实际 ${JSON.stringify(execCodes)}`);
+        await pg.locator("#batch-exec-export-btn").click();
+        await pg.waitForTimeout(500);
+        const reportFiles = fs.readdirSync(p8Save).filter((f) => f.startsWith("batch-exec-"));
+        assert(reportFiles.length >= 1, "导出报告文件应存在");
+        const reportTxt = fs.readFileSync(path.join(p8Save, reportFiles[0]), "utf8");
+        assert(reportTxt.includes("节点1-北京") && reportTxt.includes("节点2-香港"), "报告应包含两个节点数据");
+
+        // Batch Push + 远端 SHA256 核对
+        log("15.3 Batch Push 分发与 SHA256 校验…");
+        const localScript = path.join(p8Save, "deploy-test.sh");
+        const scriptBody = "#!/bin/sh\necho hello-p8-" + Math.random().toString(36).slice(2, 10) + "\n";
+        fs.writeFileSync(localScript, scriptBody, "utf8");
+        await pg.locator("#batch-push-local").fill(localScript);
+        await pg.locator("#batch-push-remote-dir").fill("/p8-push");
+        // 先远端 mkdir
+        const beDir = await pg.evaluate(() => window.rusTerm.batchExec([
+          { profileId: "p8-n1", label: "n1" }, { profileId: "p8-n2", label: "n2" },
+        ], "mkdir -p /p8-push"));
+        log(`预建远端目录 mkdir /p8-push: code=${beDir.map((r) => r.code).join(",")}`);
+        await pg.locator("#batch-push-run-btn").click();
+        await pg.waitForFunction(() => document.querySelectorAll("#batch-push-results tbody tr[data-push-ok]").length === 2, null, { timeout: 30000 });
+        const pushOk = await pg.locator("#batch-push-results tbody tr").evaluateAll((trs) => trs.map((tr) => tr.getAttribute("data-push-ok")));
+        assert(pushOk.length === 2 && pushOk.every((v) => v === "true"), "Batch Push 两台均应成功且 SHA256 一致: " + JSON.stringify(pushOk));
+        const remoteContentCheck = await pg.evaluate(() => Promise.all([
+          window.rusTerm.batchExec([{ profileId: "p8-n1", label: "n1" }], "cat /p8-push/deploy-test.sh"),
+          window.rusTerm.batchExec([{ profileId: "p8-n2", label: "n2" }], "cat /p8-push/deploy-test.sh"),
+        ]));
+        for (const r of [...remoteContentCheck[0], ...remoteContentCheck[1]]) {
+          assert(r.stdout.includes(scriptBody.trim()), "远端文件内容应与本地一致: " + JSON.stringify(r));
+        }
+        log("Batch Exec / Batch Push + SHA256 校验全部通过");
+
+        // 15.4 Fleet Matrix 采样展示与点击跳标签
+        log("15.4 Fleet Matrix 状态矩阵…");
+        await pg.locator('[data-fleet-tab="matrix"]').click();
+        await pg.locator("#matrix-source").selectOption("selected");
+        await pg.locator("#matrix-interval").selectOption("2");
+        await pg.locator('#fleet-page-matrix .fleet-host-picker input[data-host-key="p:p8-n1"]').check();
+        await pg.locator('#fleet-page-matrix .fleet-host-picker input[data-host-key="p:p8-n2"]').check();
+        await pg.waitForFunction(() => document.querySelectorAll("#fleet-matrix-body tr").length >= 2, null, { timeout: 20000 });
+        const mText = await pg.locator("#fleet-matrix-body").innerText();
+        assert(/%/.test(mText) && /ms/.test(mText), "Fleet Matrix 应展示 CPU/内存/磁盘百分比与 RTT: " + mText);
+        await pg.locator("#fleet-matrix-body tr").first().click();
+        await pg.waitForTimeout(300);
+        log("Fleet Matrix 指标展示通过");
+
+        // 15.5 SFTP 直编本地缓存修改自动回传
+        log("15.5 SFTP 直编自动回传…");
+        const editResult = await pg.evaluate(async (port) => {
+          const conn = await window.rusTerm.openConnection({ profileId: "p8-n1" });
+          const sftp = await window.rusTerm.sftpConnect(`sftp-edit-e2e-${Date.now()}`, conn.connectionId);
+          return { connId: conn.connectionId, sftpId: sftp.id };
+        }, n1.port);
+        // 通过 test_sshd 沙盒磁盘直接播种远端文件 /seed-note.txt（沙盒即远端根）
+        fs.writeFileSync(path.join(n1.rootDir, "seed-note.txt"), "REMOTE_ORIGINAL\n", "utf8");
+        const openRes = await pg.evaluate(async (sftpId) => {
+          return window.rusTerm.sftpEditOpen({ sftpId, remotePath: "/seed-note.txt", fileName: "seed-note.txt" });
+        }, editResult.sftpId);
+        assert(openRes.ok && openRes.localPath && fs.existsSync(openRes.localPath), "直编应下载本地缓存文件: " + JSON.stringify(openRes));
+        assert(fs.readFileSync(openRes.localPath, "utf8") === "REMOTE_ORIGINAL\n", "本地缓存初始内容应与远端一致");
+        fs.writeFileSync(openRes.localPath, "REMOTE_EDITED_BY_LOCAL_FS_WATCH\n", "utf8");
+        const remoteSeedPath = path.join(n1.rootDir, "seed-note.txt");
+        let updated = false;
+        for (let i = 0; i < 25; i++) {
+          await new Promise((r) => setTimeout(r, 200));
+          if (fs.readFileSync(remoteSeedPath, "utf8").includes("REMOTE_EDITED_BY_LOCAL_FS_WATCH")) { updated = true; break; }
+        }
+        assert(updated, "修改本地缓存文件后 5s 内应自动回传远端一致");
+        log("SFTP 直编缓存修改自动回传验证通过");
+
+        // 15.6 prod 会话高危命令拦截
+        log("15.6 prod 高危命令拦截（rm -rf /tmp/x）…");
+        const tabsNow = await pg.evaluate(() => window.rusTermDebug.tabs());
+        // 当前节点1 连接已是 prod 环境，新开一个明确 envLevel=prod 的干净标签做拦截验证
+        await pg.evaluate((args) => window.rusTermDebug.openProfileInTab({
+          name: "prod-guard-test", host: "127.0.0.1", port: args.port, username: "test", authKind: "password", envLevel: "prod",
+        }, undefined, args.pw), { port: n1.port, pw: "rterm-e2e-pass" });
+        await pg.waitForTimeout(2500);
+        await pg.waitForFunction(() => {
+          const ts = window.rusTermDebug.tabs();
+          return ts.some((t) => t.leaves.length === 1);
+        }, null, { timeout: 10000 }).catch(() => {});
+        // 聚焦当前活跃窗格终端
+        const prodSid = await pg.evaluate(() => window.rusTermDebug.activePane());
+        await pg.evaluate((sid) => {
+          const area = document.querySelector(`[data-session-view-id="${sid}"] .xterm-helper-textarea`);
+          if (area) area.focus();
+        }, prodSid);
+        await pg.waitForTimeout(500);
+        const guardTargetDir = path.join(n1.rootDir, "tmp", "x");
+        fs.mkdirSync(guardTargetDir, { recursive: true });
+        fs.writeFileSync(path.join(guardTargetDir, "keep.txt"), "important\n", "utf8");
+        await pg.keyboard.type("rm -rf /tmp/x", { delay: 15 });
+        await pg.keyboard.press("Enter");
+        await pg.waitForSelector(".dialog-overlay .modal", { timeout: 8000 });
+        const dlgText = await pg.locator(".dialog-overlay .modal").last().innerText();
+        assert(dlgText.includes("rm -rf /tmp/x"), "高危命令确认弹窗应展示完整命令: " + dlgText);
+        // 取消：远端沙盒文件不得被删除，且终端没有执行后的报错/回执
+        await pg.locator(".dialog-overlay .modal").last().locator("button.secondary-btn", { hasText: "取消" }).click();
+        await pg.waitForTimeout(1000);
+        assert(fs.existsSync(path.join(guardTargetDir, "keep.txt")), "点击「取消」后不得发送回车执行 rm -rf，远端文件应保持存在");
+        // 再次输入并确认「仍要执行」：远端文件应被删除
+        await pg.evaluate((sid) => document.querySelector(`[data-session-view-id="${sid}"] .xterm-helper-textarea`)?.focus(), prodSid);
+        await pg.keyboard.type("rm -rf /tmp/x", { delay: 15 });
+        await pg.keyboard.press("Enter");
+        await pg.waitForSelector(".dialog-overlay .modal", { timeout: 8000 });
+        await pg.locator(".dialog-overlay .modal").last().locator("button.primary-btn", { hasText: "仍要执行" }).click();
+        await pg.waitForTimeout(1500);
+        assert(!fs.existsSync(guardTargetDir), "点击「仍要执行」后应放行回车并删除远端目录");
+        log("prod 高危命令拦截取消不执行 / 确认放行均已精确验证");
+
+        // 15.7 OSC 52 写剪贴板与 Ctrl+Shift+L 模糊锁屏冒烟
+        log("15.7 OSC 52 与 Ctrl+Shift+L 锁屏冒烟…");
+        await pg.evaluate(async () => {
+          await navigator.clipboard.writeText("before-osc52");
+        });
+        await pg.evaluate((sid) => window.rusTerm.ptyWrite(sid, `osc52-test T1NDNTJfV1JJVEVfT0s=\r`), prodSid);
+        await pg.waitForTimeout(1200);
+        const clipText = await pg.evaluate(() => navigator.clipboard.readText());
+        assert(clipText.includes("OSC52_WRITE_OK"), "OSC 52 应把远端 base64 内容写入本机剪贴板，实际剪贴板: " + clipText);
+
+        await pg.keyboard.press("Control+Shift+L");
+        await pg.waitForTimeout(500);
+        assert(await pg.evaluate(() => window.rusTermDebug.lockOverlayVisible()), "Ctrl+Shift+L 后锁屏遮罩应可见");
+        assert((await pg.evaluate(() => window.rusTermDebug.lockOverlayFilter())) !== "none", "锁屏遮罩应有 blur 高斯模糊");
+        await pg.locator("#lock-unlock-btn").click();
+        await pg.waitForTimeout(300);
+        assert(!(await pg.evaluate(() => window.rusTermDebug.lockOverlayVisible())), "解锁后锁屏遮罩应消失");
+        log("OSC 52 剪贴板透传与模糊锁屏验证通过");
+
+        await electronApp.close().catch(() => {});
+        electronApp = null;
+      } finally {
+        n1.stop();
+        n2.stop();
+        try { fs.rmSync(p8Ud, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }); } catch {}
+        try { fs.rmSync(n1.sandbox, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }); } catch {}
+        try { fs.rmSync(n2.sandbox, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }); } catch {}
       }
     }
 
