@@ -21,7 +21,7 @@
       <button type="button" class="icon-btn" id="btn-split-row" title="左右分屏复制当前会话 (Ctrl+Shift+D)" disabled>◫</button>
       <button type="button" class="icon-btn" id="btn-split-col" title="上下分屏复制当前会话 (Ctrl+Shift+E)" disabled>⬒</button>
       <button type="button" class="icon-btn" id="btn-search" title="终端查找 (Ctrl+F)" disabled>⌕</button>
-      <button type="button" class="icon-btn" id="btn-settings" title="主题与偏好设置">⚙</button>
+      <button type="button" class="icon-btn" id="btn-settings" title="打开设置窗口">⚙</button>
       <button type="button" class="icon-btn" id="btn-right-sidebar" title="显示/隐藏右侧工具栏" aria-pressed="true">▤</button>
     </header>
 
@@ -35,7 +35,7 @@
         <div id="conn-list"></div>
         <div class="sidebar-foot">
           <span id="theme-badge" class="theme-badge">跟随系统</span>
-          <button type="button" class="text-btn" id="foot-settings">主题 / 配色</button>
+          <button type="button" class="text-btn" id="foot-settings">设置</button>
         </div>
       </aside>
 
@@ -58,7 +58,7 @@
           <button type="button" class="tool-nav-btn" data-panel="tunnels">隧道</button>
           <button type="button" class="tool-nav-btn" data-panel="stats">监控</button>
           <button type="button" class="tool-nav-btn" data-panel="snippets">片段</button>
-          <button type="button" class="tool-nav-btn" data-panel="vault">凭据</button>
+          <button type="button" class="tool-nav-btn" data-panel="history" data-testid="tool-nav-history">历史</button>
           <button type="button" class="tool-nav-btn" data-panel="fleet">协同</button>
         </nav>
         <div class="tool-bodies">
@@ -66,7 +66,7 @@
           <div class="tool-body" id="panel-tunnels" hidden></div>
           <div class="tool-body" id="panel-stats" hidden></div>
           <div class="tool-body" id="panel-snippets" hidden></div>
-          <div class="tool-body" id="panel-vault" hidden></div>
+          <div class="tool-body" id="panel-history" hidden></div>
           <div class="tool-body" id="panel-fleet" hidden></div>
         </div>
       </aside>
@@ -232,80 +232,6 @@
           <button type="submit" class="primary" id="f-submit">连接</button>
         </div>
       </form>
-    </dialog>
-
-    <dialog id="settings-dialog">
-      <div class="dialog-head">
-        <h3>主题与偏好设置</h3>
-        <p>界面遵循 Argus Fluent 视觉令牌；终端配色可独立选择。</p>
-      </div>
-      <div class="field">
-        <span class="field-label">外观模式</span>
-        <div class="seg seg-3" id="set-theme-mode" role="radiogroup">
-          <button type="button" data-value="system">跟随系统</button>
-          <button type="button" data-value="light">浅色</button>
-          <button type="button" data-value="dark">深色</button>
-        </div>
-      </div>
-      <div class="field">
-        <label for="set-theme-name">终端配色方案</label>
-        <select id="set-theme-name">
-          <option value="argus">Argus 默认（浅色/深色自适应）</option>
-          <option value="onedark">One Dark（深色）</option>
-          <option value="solarized">Solarized Dark（深色）</option>
-        </select>
-      </div>
-      <div class="row">
-        <div class="field">
-          <label for="set-font-family">等宽字体</label>
-          <input id="set-font-family" />
-        </div>
-        <div class="field field-port">
-          <label for="set-font-size">字号</label>
-          <input id="set-font-size" type="number" min="10" max="24" />
-        </div>
-      </div>
-      <label class="checkbox">
-        <input id="set-stats-enabled" type="checkbox" />
-        <span>显示右侧「服务器状态」实时采样（后台 exec）</span>
-      </label>
-      <div class="field">
-        <label for="set-stats-interval">状态采样间隔（秒，2–60）</label>
-        <input id="set-stats-interval" type="number" min="2" max="60" />
-      </div>
-      <div class="field">
-        <label for="set-scrollback">终端回滚行数（500–50000）</label>
-        <input id="set-scrollback" type="number" min="500" max="50000" />
-      </div>
-      <label class="checkbox">
-        <input id="set-copy-on-select" type="checkbox" />
-        <span>选中即复制到剪贴板</span>
-      </label>
-      <label class="checkbox">
-        <input id="set-right-click-paste" type="checkbox" />
-        <span>右键直接粘贴（关闭时显示右键菜单）</span>
-      </label>
-      <label class="checkbox">
-        <input id="set-session-log" type="checkbox" />
-        <span>记录会话原始输出到日志目录（不含口令，保存后新会话生效）</span>
-      </label>
-      <div class="update-row">
-        <button type="button" class="secondary-btn" id="btn-check-update">检查更新</button>
-        <span class="update-hint" id="update-hint">仅检查 GitHub Release，不自动下载</span>
-      </div>
-      <div class="dialog-actions">
-        <button type="button" id="set-cancel">取消</button>
-        <button type="button" class="primary" id="set-save">保存</button>
-      </div>
-      <div class="field" style="margin-top:10px"><span class="field-label">效率与安全护栏（Phase 8）</span>
-        <label class="checkbox"><input type="checkbox" id="set-osc52" checked /><span>允许远端 OSC 52 写入剪贴板（禁止远端读取）</span></label>
-        <label class="checkbox"><input type="checkbox" id="set-osc7" /><span>终端 cd（OSC 7）时自动同步同连接 SFTP 目录</span></label>
-        <label class="checkbox"><input type="checkbox" id="set-highlight" checked /><span>开启关键字正则高亮（ERROR/WARN/OK/IP）</span></label>
-        <div style="display:flex;gap:8px;align-items:center;margin-top:6px">
-          <button type="button" class="secondary-btn" id="set-lock-pin-btn">设置/清除锁屏 PIN</button>
-          <span class="field-hint" id="lock-pin-state">未设置 PIN 时锁屏点击即解锁</span>
-        </div>
-      </div>
     </dialog>
 
     <dialog id="hostkey-dialog">

@@ -585,9 +585,11 @@ Phase 8 目标：不改桌面版本号（仍为 `0.5.0`）、不改 `PROTOCOL_VE
 - `app/src/engine-bridge.ts` `buildAuth` 在存在 `privateKeyId` 时，由主进程 `getPrivateKeyPem` 解密后经 `{"type":"key","privateKey":"<PEM>","passphrase":"..."}` 发给本机引擎（`engine/src/auth.rs` 原生支持，引擎代码与协议版本均未改动）。
 - 渲染进程只能通过 IPC 拿到摘要（名称、指纹、是否加密、引用方、是否存在已保存密码/口令），不存在返回 PEM 明文的接口。口令输入弹窗增加「记住口令」复选框，登录成功后主进程以 `passphraseEnc` 加密入库并回填密钥指纹。
 
-### 12.3 界面（右侧「凭据」面板）
+### 12.3 界面（独立设置窗口「密钥与凭据」页，已取代原右侧「凭据」面板）
 
-- 右侧工具栏新增 `data-panel="vault"` 按钮与 `#panel-vault`，新建 `app/src/vault-panel.ts`，沿用 Argus 视觉令牌。
+- 设置已从主窗口 modal `<dialog>` 升级为独立 `BrowserWindow`（`src/settings.html` + `src/settings-renderer.ts`），左侧分类：外观 / 终端 / 安全护栏 / 密钥与凭据 / 备份与恢复；右侧工具栏去掉「凭据」，保留 SFTP / 隧道 / 监控 / 片段 / 历史 / 协同。
+- 右侧「历史」面板（`src/history-panel.ts`）：`command-history.json` 条目扩展为 `{ command, ts, connKey, profileId?, host, name, group?, source? }`，按 `connKey`（`id:<profileId>` 或 `host:port:user`）隔离去重，新增 `history:list` 与 `history:changed` 广播；兼容旧记录，锁屏期间主进程拒绝写入；`Ctrl+Alt+H` 跨机检索同步显示主机与时间。
+- 凭证面板 `app/src/vault-panel.ts` 挂载到设置窗 `#settings-vault-host`，沿用 Argus 视觉令牌。主窗口监听 `vault:changed` 自动刷新连接列表与密钥下拉；设置保存通过 `settings:changed` 即时同步主窗口；锁屏广播 `lock:changed` 同步模糊设置窗，锁定期主进程拒绝凭证写操作。
 - 密钥区：展示名称、算法、指纹、是否带口令、来源文件名、引用连接名；支持导入（带口令询问）、重命名、删除（被引用时拒绝并提示引用方）。
 - 凭据区：按连接展示 `已保存密码` / `已保存私钥口令` / `未保存口令`；支持内联掩码框更新密码/私钥口令，清除密码（`vault:clear-secret`）与清除口令（`vault:clear-passphrase` / `vault:save-passphrase` 传空），清除后下次连接重新询问。
 - 首次打开面板自动同步：扫描已保存连接的 `privateKeyPath` 与 `~/.ssh/config` 中 `IdentityFile`（只对 `key`/`auto` 认证连接改绑，避免影响密码登录连接）。

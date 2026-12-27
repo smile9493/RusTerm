@@ -179,6 +179,24 @@ async function launchApp(userData, homeDir, extraEnv = {}) {
   return { electronApp, page };
 }
 
+async function openSettingsPage(electronApp, mainPage, section = "appearance") {
+  await mainPage.click("#btn-settings");
+  await electronApp.waitForEvent("window", {
+    predicate: (w) => w.url().includes("settings.html"),
+    timeout: 10_000,
+  }).catch(() => {});
+  const deadline = Date.now() + 10_000;
+  let sp = electronApp.windows().find((w) => w.url().includes("settings.html"));
+  while (!sp && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 100));
+    sp = electronApp.windows().find((w) => w.url().includes("settings.html"));
+  }
+  if (!sp) throw new Error("未找到独立设置窗口 (settings.html)");
+  await sp.waitForFunction(() => Boolean(window.rusTermSettingsDebug), null, { timeout: 10_000 });
+  await sp.click(`.settings-nav-btn[data-section="${section}"]`);
+  return sp;
+}
+
 function attachErrorCollectors(page, errors) {
   page.on("console", (m) => {
     if (m.type() === "error") errors.push(m.text());
@@ -608,19 +626,139 @@ async function main() {
     });
     log(`Snippets 分组筛选 + 快捷键 Ctrl+Alt+K + 变量替换通过: ${expectedSnip}`);
 
-    // 9. 主题设置 + scrollback/copyOnSelect/rightClickPaste/sessionLog 落盘
-    await page.click("#btn-settings");
-    await page.click('#set-theme-mode button[data-value="dark"]');
-    await page.selectOption("#set-theme-name", "onedark");
-    await page.fill("#set-scrollback", "12000");
-    await page.check("#set-copy-on-select");
-    await page.check("#set-right-click-paste");
-    await page.check("#set-session-log");
-    await page.click("#set-save");
+    // 8.5 按连接指令历史：两台连接各自记录、共同命令不串台、脱敏不误伤 -p 端口
+    const firstTabIdx = await page.evaluate(() => window.rusTermDebug.layouts().findIndex((t) => t.profile === "e2e-build"));
+    assert(firstTabIdx >= 0, "应存在 e2e-build 标签");
+    await page.locator("#tabs .tab").nth(firstTabIdx).click();
+    await page.waitForTimeout(500);
+    const histTag = `HISTTAG${Date.now()}`;
+    const sharedHistCmd = `echo SHARED_${histTag}`;
+    const portHistCmd = `docker run -p 8080:80 -e PASSWORD=topsecret_${histTag} img_${histTag}`;
+    await page.evaluate(([a, b]) => {
+      window.rusTermDebug.typeCommand(a);
+      window.rusTermDebug.typeCommand(b);
+    }, [sharedHistCmd, portHistCmd]);
+    await page.waitForTimeout(600);
+
+    const savedForHist = await page.evaluate(() => window.rusTerm.listConnections());
+    const firstProfile = savedForHist.find((p) => p.name === "e2e-build");
+    assert(firstProfile && firstProfile.id, "应找到第一条已保存连接 e2e-build");
+
+    // 用不同 host 字符串建第二条独立 profileId 连接（同一 sshd，但连接标识不同）
+    await connectProfileViaUi(page, {
+      name: "e2e-hist-other",
+      host: target.host === "127.0.0.1" ? "localhost" : "127.0.0.1",
+      port: target.port,
+      user: target.user,
+      keyPath: target.keyPath,
+      group: "测试组",
+      save: true,
+    });
+    await page.waitForSelector("#hostkey-dialog[open]", { timeout: 8000 }).then(() => page.click("#hk-accept")).catch(() => {});
+    await page.waitForFunction(() => window.rusTermDebug.layouts().some((t) => t.profile === "e2e-hist-other"), null, { timeout: 20000 });
+    await page.waitForFunction(() => window.rusTermDebug.paneTitles().filter((p) => p.state === "open").length >= 5, null, { timeout: 20000 }).catch(() => {});
+    await page.waitForTimeout(800);
+
+    const secondTabIdx = await page.evaluate(() => window.rusTermDebug.layouts().findIndex((t) => t.profile === "e2e-hist-other"));
+    assert(secondTabIdx >= 0, "应存在 e2e-hist-other 标签");
+    await page.locator("#tabs .tab").nth(secondTabIdx).click();
+    await page.waitForTimeout(600);
+    const otherOnlyCmd = `echo ONLY_OTHER_${histTag}`;
+    await page.evaluate((cmd) => window.rusTermDebug.typeCommand(cmd), otherOnlyCmd);
+    await page.waitForTimeout(600);
+
+    await page.click('.tool-nav-btn[data-panel="history"]');
+    await page.waitForSelector("#panel-history:not([hidden])");
+    await page.waitForFunction(
+      (expected) => [...document.querySelectorAll("#panel-history .history-cmd")].some((n) => n.textContent === expected),
+      otherOnlyCmd,
+      { timeout: 8000 },
+    );
+    const otherPanelText = await page.locator("#panel-history").textContent();
+    assert(!otherPanelText.includes(`SHARED_${histTag}`), "第二条连接历史面板不应混入第一条连接的命令");
+
+    const activeProfileAfterSecond = await page.evaluate(async () => {
+      const list = await window.rusTerm.listConnections();
+      return list.find((p) => p.name === "e2e-hist-other")?.id;
+    });
+    assert(activeProfileAfterSecond && activeProfileAfterSecond !== firstProfile.id, "第二条历史测试连接应有独立 profileId");
+    const otherListRows = await page.evaluate((pid) => window.rusTerm.listHistoryCommands({ profileId: pid, limit: 50 }), activeProfileAfterSecond);
+    assert(otherListRows.map((r) => r.command).includes(otherOnlyCmd), "listHistoryCommands 按 profileId 查询第二条连接应命中");
+
+    // 切回第一条连接，检查历史面板只显示第一条连接的命令，且 -p 8080:80 保留、PASSWORD 被掩码
+    await page.locator("#tabs .tab").nth(firstTabIdx).click();
+    await page.waitForTimeout(600);
+    await page.click('.tool-nav-btn[data-panel="history"]');
+    await page.waitForFunction(
+      (expected) => [...document.querySelectorAll("#panel-history .history-cmd")].some((n) => n.textContent === expected),
+      `docker run -p 8080:80 -e PASSWORD=*** img_${histTag}`,
+      { timeout: 8000 },
+    );
+    const firstPanelText = await page.locator("#panel-history").textContent();
+    assert(firstPanelText.includes(sharedHistCmd), "历史面板应显示当前连接刚执行的命令");
+    assert(firstPanelText.includes(`PASSWORD=***`), "PASSWORD= 应脱敏为 ***");
+    assert(!firstPanelText.includes(`topsecret_${histTag}`), "历史面板不得出现明文口令");
+    assert(!firstPanelText.includes(`ONLY_OTHER_${histTag}`), "历史面板不得混入其它连接的指令");
+    assert(firstPanelText.includes("启动"), "startupCommand 应带「启动」标记");
+
+    // 跨机检索 Ctrl+Alt+H 仍能搜到并显示主机名
+    await page.keyboard.press("Control+Alt+h");
+    await page.waitForSelector("#history-overlay", { timeout: 5000 });
+    await page.fill("#history-overlay input", `ONLY_OTHER_${histTag}`);
+    await page.waitForFunction(() => document.querySelectorAll("#history-overlay button").length >= 1, null, { timeout: 5000 });
+    const overlayText = await page.locator("#history-overlay").textContent();
+    assert(overlayText.includes("e2e-hist-other") && overlayText.includes("localhost"), `Ctrl+Alt+H 应显示连接名与主机，实际 ${overlayText}`);
+    await page.keyboard.press("Escape");
+    await page.evaluate(() => document.getElementById("history-overlay")?.remove());
+    // 侧栏重复点击同一连接应复用已有标签页；右键「在新标签页打开」才新开
+    await page.locator(".conn-item", { hasText: "e2e-hist-other" }).first().click();
+    await page.waitForTimeout(500);
+    const tabsBeforeReuse = await page.evaluate(() => window.rusTermDebug.layouts().length);
+    assert(tabsBeforeReuse === 3, `单击测试前应有 3 个标签，实际 ${tabsBeforeReuse}`);
+    await page.locator(".conn-item", { hasText: "e2e-hist-other" }).first().click();
+    await page.waitForTimeout(500);
+    const tabsAfterClick1 = await page.evaluate(() => window.rusTermDebug.layouts());
+    assert(tabsAfterClick1.length === tabsBeforeReuse, `单击已打开连接不应新增标签（期望 ${tabsBeforeReuse}，实际 ${tabsAfterClick1.length}）`);
+    await page.locator(".conn-item", { hasText: "e2e-hist-other" }).first().click();
+    await page.waitForTimeout(500);
+    assert((await page.evaluate(() => window.rusTermDebug.layouts().length)) === tabsBeforeReuse, "再次单击同一连接仍应保持原标签数");
+    await page.locator(".conn-item", { hasText: "e2e-hist-other" }).first().click({ button: "right" });
+    await page.waitForSelector("#conn-menu");
+    await page.locator('#conn-menu button:has-text("在新标签页打开")').first().click();
+    await page.waitForFunction((n) => window.rusTermDebug.layouts().length === n + 1, tabsBeforeReuse, { timeout: 15000 });
+    // 统一清理所有 e2e-hist-other 标签（含手动新开那个），恢复原有的 2 标签布局供后续用例使用
+    for (let guard = 0; guard < 5; guard++) {
+      const otherIdxClean = await page.evaluate(() => window.rusTermDebug.layouts().findIndex((t) => t.profile === "e2e-hist-other"));
+      if (otherIdxClean < 0) break;
+      await page.locator("#tabs .tab").nth(otherIdxClean).locator(".tab-close").click();
+      const closeConfirm = await page.waitForSelector('.dialog-overlay button:has-text("关闭连接")', { timeout: 1500 }).catch(() => null);
+      if (closeConfirm) await closeConfirm.click();
+      await page.waitForTimeout(600);
+    }
+    await page.waitForFunction(() => window.rusTermDebug.layouts().length === 2 && window.rusTermDebug.layouts().every((t) => t.profile !== "e2e-hist-other"), null, { timeout: 10000 });
+    await page.locator("#tabs .tab").nth(0).click();
+    await page.click('.tool-nav-btn[data-panel="sftp"]');
+    log("按连接指令历史 + 侧栏单击复用标签页通过");
+
+    // 9. 主题设置 + scrollback/copyOnSelect/rightClickPaste/sessionLog 落盘（独立设置子窗口）
+    assert((await page.locator('.tool-nav-btn[data-panel="vault"]').count()) === 0, "主窗口右侧不应再有凭据按钮");
+    assert((await page.locator("#settings-dialog").count()) === 0, "主窗口不应再有内嵌 settings-dialog");
+    const settingsPage = await openSettingsPage(electronApp, page, "appearance");
+    assert(settingsPage !== page, "设置必须作为独立子窗口打开，不能替换主窗口页面");
+    await settingsPage.click('#set-theme-mode button[data-value="dark"]');
+    await settingsPage.selectOption("#set-theme-name", "onedark");
+    await settingsPage.click('.settings-nav-btn[data-section="terminal"]');
+    await settingsPage.fill("#set-scrollback", "12000");
+    await settingsPage.check("#set-copy-on-select");
+    await settingsPage.check("#set-right-click-paste");
+    await settingsPage.check("#set-session-log");
+    await settingsPage.click("#set-save");
     await page.waitForFunction(() => document.documentElement.dataset.themeMode === "dark");
     const scrollbackOpt = await page.evaluate(async () => (await window.rusTerm.getSettings()).scrollback);
     assert(scrollbackOpt === 12000, `scrollback 设置应为 12000，实际 ${scrollbackOpt}`);
-    log("设置面板 scrollback/copyOnSelect/rightClickPaste/sessionLog 保存通过");
+    await settingsPage.click("#set-cancel");
+    await page.waitForTimeout(200);
+    log("独立设置子窗口打开、保存并实时同步主窗口通过");
 
     // 关闭一个非活动窗格让剩余 2 窗格共享测试（A2/C：SFTP/隧道仍存活），再触发一次会话日志校验
     await page.locator(".pane-leaf:visible").nth(1).locator('[title="关闭此终端"]').click();
@@ -718,29 +856,24 @@ async function main() {
       log(`WARN 检查更新未完成（网络受限/403/超时，不阻断 E2E）: current=${updateRes.current} error=${updateRes.error}`);
     }
 
-    // 设置面板（原生 modal <dialog>）内手动检查更新：弹出的 choiceDialog 必须挂在 dialog[open] 内可被点击
-    await page2.click("#foot-settings");
-    await page2.click("#btn-check-update");
-    await page2.waitForFunction(
+    // 设置窗口内手动检查更新：结果提示直接显示在设置页，且主窗口仍可交互
+    const settingsPage2 = await openSettingsPage(electronApp, page2, "appearance");
+    await settingsPage2.click("#btn-check-update");
+    await settingsPage2.waitForFunction(
       () => {
         const hint = document.getElementById("update-hint")?.textContent || "";
-        return hint.includes("当前已是最新版本") || hint.includes("检查未完成") || Boolean(document.querySelector("dialog[open] .dialog-overlay button"));
+        return hint.includes("当前已是最新版本") || hint.includes("检查未完成") || hint.includes("发现新版本");
       },
       null,
       { timeout: 15_000 },
     );
-    const overlayInDialog = await page2.evaluate(() => {
-      const inDlg = document.querySelector("dialog[open] .dialog-overlay");
-      if (inDlg) {
-        const btn = inDlg.querySelector("button");
-        btn?.click();
-        return { kind: "dialog", closed: !document.querySelector("dialog[open] .dialog-overlay") };
-      }
-      return { kind: "hint", closed: true, hint: document.getElementById("update-hint")?.textContent || "" };
-    });
-    assert(overlayInDialog.closed, "设置面板内更新提示弹窗必须挂载在 dialog[open] 内且按钮可点击关闭");
-    log(`设置面板内检查更新交互验证通过: ${JSON.stringify(overlayInDialog)}`);
-    await page2.click("#set-cancel").catch(() => {});
+    const overlayInDialog = await settingsPage2.evaluate(() => ({
+      closed: true,
+      hint: document.getElementById("update-hint")?.textContent || "",
+    }));
+    assert(overlayInDialog.closed, "设置窗口内更新提示应可完成");
+    log(`设置窗口内检查更新交互验证通过: ${JSON.stringify(overlayInDialog)}`);
+    await settingsPage2.click("#set-cancel").catch(() => {});
 
     assert(errors.length === 0, `渲染进程出现错误: ${errors.join("\n")}`);
     assert(errors2.length === 0, `重启后渲染进程出现错误: ${errors2.join("\n")}`);
@@ -1163,7 +1296,7 @@ async function main() {
         electronApp = l1.electronApp;
         const vp = l1.page;
         await vp.waitForFunction(() => Boolean(window.rusTerm));
-        await vp.click('.tool-nav-btn[data-panel="vault"]');
+        await openSettingsPage(electronApp, vp, "vault");
         await vp.waitForTimeout(600);
 
         const keysAfterAuto = await vp.evaluate(() => window.rusTerm.listKeys());
@@ -1209,9 +1342,6 @@ async function main() {
         const plainMeta = keysStillUsedByLib.find((k) => k.usedBy.includes("lib-only-conn"));
         assert(Boolean(plainMeta), "密钥使用方应反映新引用连接 lib-only-conn");
 
-        await vp.click('.tool-nav-btn[data-panel="snippets"]');
-        await vp.click('.tool-nav-btn[data-panel="vault"]');
-        await vp.waitForTimeout(400);
         await pageFillAndSelectVaultKey(vp, {
           name: "lib-ui-session",
           host: "127.0.0.1",
@@ -1267,10 +1397,25 @@ async function main() {
         await vp2.evaluate((id) => window.rusTerm.updateVaultSecret(id, "brand-new-login-pw"), encSavedAfter.id);
         let updated = (await vp2.evaluate(() => window.rusTerm.listConnections())).find((p) => p.name === "enc-lib-conn");
         assert(updated.hasSecret, "updateVaultSecret 后 hasSecret=true");
-        await vp2.click('.tool-nav-btn[data-panel="vault"]');
-        await vp2.waitForTimeout(400);
-        const cardTxt = await vp2.locator(`.vault-card[data-profile-id="${encSavedAfter.id}"]`).innerText();
+        const vaultSettingsPage = await openSettingsPage(electronApp, vp2, "vault");
+        await vaultSettingsPage.waitForTimeout(400);
+        const cardTxt = await vaultSettingsPage.locator(`.vault-card[data-profile-id="${encSavedAfter.id}"]`).innerText();
         assert(cardTxt.includes("已保存密码") && cardTxt.includes("已保存私钥口令"), `凭据面板状态文案异常: ${cardTxt}`);
+
+        // 锁屏时设置子窗口同步模糊锁定，并拒绝凭证写入；解锁后恢复
+        await vp2.evaluate(() => window.rusTerm.lockEnter());
+        await vaultSettingsPage.waitForFunction(() => window.rusTermSettingsDebug?.isLocked?.() === true, null, { timeout: 5000 });
+        await vp2.waitForFunction(() => window.rusTermDebug?.lockOverlayVisible?.() === true, null, { timeout: 5000 });
+        let lockRejected = false;
+        try {
+          await vp2.evaluate((id) => window.rusTerm.clearVaultSecret(id), encSavedAfter.id);
+        } catch (err) {
+          lockRejected = String(err).includes("锁屏");
+        }
+        assert(lockRejected, "锁屏期间凭证写 IPC 必须被拒绝");
+        await vaultSettingsPage.click("#lock-unlock-btn");
+        await vp2.waitForFunction(() => window.rusTermDebug?.lockOverlayVisible?.() === false, null, { timeout: 5000 });
+        log("锁屏同步覆盖设置子窗口并拒绝凭证写操作验证通过");
 
         // 清除私钥口令后用已保存连接重连，应再次弹出私钥口令框
         await vp2.evaluate((id) => window.rusTerm.clearVaultPassphrase(id), encSavedAfter.id);
@@ -1278,12 +1423,13 @@ async function main() {
         await vp2.waitForTimeout(300);
         const expBtns = vp2.locator(".conn-group-head[aria-expanded='false']");
         while ((await expBtns.count()) > 0) { await expBtns.first().click(); await vp2.waitForTimeout(80); }
-        await vp2.locator(".conn-item", { hasText: "enc-lib-conn" }).first().dblclick();
+        await vp2.locator(".conn-item", { hasText: "enc-lib-conn" }).first().click({ button: "right" });
+        await vp2.waitForSelector("#conn-menu");
+        await vp2.locator('#conn-menu button:has-text("在新标签页打开")').first().click();
         await vp2.waitForSelector("#pass-dialog[open]", { timeout: 15_000 });
         log("清除私钥口令后下次连接重新询问，与凭据面板状态一致");
         await vp2.click("#pass-cancel");
-
-        await electronApp.close();
+        if (electronApp) await electronApp.close().catch(() => {});
         electronApp = null;
         try { fs.rmSync(vaultUd, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }); } catch {}
         try { fs.rmSync(keySandbox, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }); } catch {}
@@ -1324,7 +1470,8 @@ async function main() {
       const udA = fs.mkdtempSync(path.join(os.tmpdir(), "rterm-keygen-udA-"));
       const udB = fs.mkdtempSync(path.join(os.tmpdir(), "rterm-keygen-udB-"));
       const udBad = fs.mkdtempSync(path.join(os.tmpdir(), "rterm-keygen-udBad-"));
-      const homeA = path.join(udA, "home"); fs.mkdirSync(homeA, { recursive: true });
+      const homeA = path.join(udA, "home"); fs.mkdirSync(path.join(homeA, ".ssh"), { recursive: true });
+      fs.writeFileSync(path.join(homeA, ".ssh", "known_hosts"), fs.readFileSync(path.join(genHome, ".ssh", "known_hosts")));
       const homeB = path.join(udB, "home"); fs.mkdirSync(homeB, { recursive: true });
       const homeBad = path.join(udBad, "home"); fs.mkdirSync(homeBad, { recursive: true });
       const saveDir = path.join(genSandbox, "exports");

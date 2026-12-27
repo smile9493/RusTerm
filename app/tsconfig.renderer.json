@@ -12,10 +12,13 @@
   },
   "include": [
     "src/renderer.ts",
+    "src/settings-renderer.ts",
+    "src/vault-panel.ts",
     "src/minimal.ts",
     "src/session-view.ts",
     "src/sftp-panel.ts",
     "src/fleet-panel.ts",
+    "src/history-panel.ts",
     "src/term-tools.ts",
     "src/ui-dialog.ts",
     "src/theme.ts",

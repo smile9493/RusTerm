@@ -94,6 +94,54 @@ function sanitizeSettings(raw: Partial<AppSettings>): AppSettings {
 }
 
 let mainWindow: BrowserWindow | null = null;
+let settingsWindow: BrowserWindow | null = null;
+
+function broadcastToAll(channel: string, ...args: unknown[]): void {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) win.webContents.send(channel, ...args);
+  }
+}
+
+function broadcastVaultChanged(): void {
+  broadcastToAll("vault:changed");
+}
+
+function ensureVaultUnlocked(): void {
+  if (engineBridge.locked) throw new Error("应用已锁屏，请先解锁再执行操作");
+}
+
+function openSettingsWindow(section?: string): BrowserWindow {
+  if (settingsWindow && !settingsWindow.isDestroyed()) {
+    if (section) settingsWindow.webContents.send("settings:open-section", section);
+    if (settingsWindow.isMinimized()) settingsWindow.restore();
+    settingsWindow.show();
+    settingsWindow.focus();
+    return settingsWindow;
+  }
+  settingsWindow = new BrowserWindow({
+    width: 760,
+    height: 560,
+    minWidth: 680,
+    minHeight: 480,
+    parent: mainWindow ?? undefined,
+    modal: false,
+    title: "设置 - RusTerm",
+    backgroundColor: nativeTheme.shouldUseDarkColors ? "#202020" : "#f3f3f3",
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, "preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  void settingsWindow.loadFile(path.join(__dirname, "..", "src", "settings.html"), {
+    ...(section ? { query: { section } } : {}),
+  });
+  settingsWindow.on("closed", () => {
+    settingsWindow = null;
+  });
+  return settingsWindow;
+}
 let engine: ChildProcess | null = null;
 let enginePort: number | null = null;
 let engineToken: string | null = null;
@@ -370,6 +418,20 @@ function upsertSecretCredential(name: string, kind: "password" | "passphrase", s
 }
 
 function registerVaultIpc(): void {
+  const onVaultWrite = <TArgs extends unknown[], TResult>(
+    fn: (event: Electron.IpcMainInvokeEvent, ...args: TArgs) => TResult,
+  ) => (_event: Electron.IpcMainInvokeEvent, ...args: TArgs): TResult => {
+    ensureVaultUnlocked();
+    const result = fn(_event, ...args);
+    broadcastVaultChanged();
+    return result;
+  };
+
+  ipcMain.handle("settings:open", (_event, section?: string) => {
+    openSettingsWindow(typeof section === "string" ? section : undefined);
+    return { ok: true };
+  });
+
   ipcMain.handle("vault:list", () =>
     readVault().map((p) => {
       const { secretEnc, passphraseEnc, ...rest } = p;
@@ -385,7 +447,7 @@ function registerVaultIpc(): void {
 
   ipcMain.handle(
     "vault:save",
-    (_event, args: { profile: ConnectionProfile; secret: string | null }) => {
+    onVaultWrite((_event, args: { profile: ConnectionProfile; secret: string | null }) => {
       const { profile, secret } = args;
       if (!profile.name?.trim() || !profile.host?.trim()) {
         return { ok: false, error: "名称和主机不能为空" };
@@ -425,15 +487,15 @@ function registerVaultIpc(): void {
       list.push(stored);
       writeVault(list);
       return { ok: true, id, storedSecret: profileHasSecret(stored) };
-    },
+    }),
   );
 
-  ipcMain.handle("vault:delete", (_event, key: string) => {
+  ipcMain.handle("vault:delete", onVaultWrite((_event, key: string) => {
     writeVault(readVault().filter((item) => item.id !== key));
     return { ok: true };
-  });
+  }));
 
-  ipcMain.handle("vault:save-passphrase", (_event, key: string, passphrase: string | null) => {
+  ipcMain.handle("vault:save-passphrase", onVaultWrite((_event, key: string, passphrase: string | null) => {
     const list = readVault();
     const item = findVaultItem(list, key);
     if (!item) return { ok: false };
@@ -445,9 +507,9 @@ function registerVaultIpc(): void {
     }
     writeVault(list);
     return { ok: true };
-  });
+  }));
 
-  ipcMain.handle("vault:update-secret", (_event, key: string, secret: string) => {
+  ipcMain.handle("vault:update-secret", onVaultWrite((_event, key: string, secret: string) => {
     const list = readVault();
     const item = findVaultItem(list, key);
     if (!item) return { ok: false, error: "未找到该连接" };
@@ -456,9 +518,9 @@ function registerVaultIpc(): void {
     if (secret) item.secretId = upsertSecretCredential(`${item.name} 的密码`, "password", secret);
     writeVault(list);
     return { ok: true };
-  });
+  }));
 
-  ipcMain.handle("vault:clear-secret", (_event, key: string) => {
+  ipcMain.handle("vault:clear-secret", onVaultWrite((_event, key: string) => {
     const list = readVault();
     const item = findVaultItem(list, key);
     if (!item) return { ok: false };
@@ -467,9 +529,9 @@ function registerVaultIpc(): void {
     delete item.secretEnc;
     writeVault(list);
     return { ok: true };
-  });
+  }));
 
-  ipcMain.handle("vault:clear-passphrase", (_event, key: string) => {
+  ipcMain.handle("vault:clear-passphrase", onVaultWrite((_event, key: string) => {
     const list = readVault();
     const item = findVaultItem(list, key);
     if (!item) return { ok: false };
@@ -477,7 +539,7 @@ function registerVaultIpc(): void {
     delete item.passphraseEnc;
     writeVault(list);
     return { ok: true };
-  });
+  }));
 
   // ---------- 密钥库（PEM 只在主进程，绝不返回给渲染进程） ----------
 
@@ -490,11 +552,12 @@ function registerVaultIpc(): void {
 
   ipcMain.handle(
     "keys:import",
-    async (_event, args: { filePath?: string; name?: string; passphrase?: string | null }) => {
+    onVaultWrite(async (event, args: { filePath?: string; name?: string; passphrase?: string | null }) => {
       let filePath = args?.filePath;
       if (!filePath) {
-        if (!mainWindow) return { ok: false, error: "窗口未就绪" };
-        const res = await dialog.showOpenDialog(mainWindow, {
+        const win = BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
+        if (!win) return { ok: false, error: "窗口未就绪" };
+        const res = await dialog.showOpenDialog(win, {
           title: "导入私钥到密钥库",
           defaultPath: app.getPath("home"),
           properties: ["openFile"],
@@ -504,39 +567,39 @@ function registerVaultIpc(): void {
       }
       const result = importKeyFromPath(filePath, args?.name, args?.passphrase);
       return { ...result, keys: listKeySummaries(usedByMapForKeys()) };
-    },
+    }),
   );
 
   ipcMain.handle(
     "keys:generate",
-    (_event, opts: { type: "ed25519" | "rsa"; bits?: number; name: string; passphrase?: string | null }) => {
+    onVaultWrite((_event, opts: { type: "ed25519" | "rsa"; bits?: number; name: string; passphrase?: string | null }) => {
       const res = generateKeyPair(opts);
       if (res.ok && opts.passphrase) refreshKeyMetadataWithPassphrase(opts.passphrase);
       return { ok: res.ok, key: res.key, error: res.error };
-    },
+    }),
   );
 
   ipcMain.handle("keys:public", (_event, id: string) => getPublicKeyLine(id));
 
-  ipcMain.handle("keys:rename", (_event, args: { id: string; name: string }) => {
+  ipcMain.handle("keys:rename", onVaultWrite((_event, args: { id: string; name: string }) => {
     const res = renameKey(args.id, args.name);
     return { ...res, keys: listKeySummaries(usedByMapForKeys()) };
-  });
+  }));
 
-  ipcMain.handle("keys:delete", (_event, id: string) => {
+  ipcMain.handle("keys:delete", onVaultWrite((_event, id: string) => {
     const usedBy = usedByMapForKeys().get(id) ?? [];
     if (usedBy.length > 0) {
       return { ok: false, error: `仍有 ${usedBy.length} 个连接在使用该密钥：${usedBy.join("、")}`, usedBy };
     }
     const res = deleteKey(id);
     return { ...res, keys: listKeySummaries(usedByMapForKeys()) };
-  });
+  }));
 
   // ---------- 共享凭据库（不回传明文） ----------
 
   ipcMain.handle("shared:list", () => credentialSummaries(credUsageMap()));
 
-  ipcMain.handle("shared:save", (_event, input: { id?: string; name: string; kind: "password" | "passphrase"; secret?: string }) => {
+  ipcMain.handle("shared:save", onVaultWrite((_event, input: { id?: string; name: string; kind: "password" | "passphrase"; secret?: string }) => {
     try {
       const item = upsertCredential(input);
       if (input.secret && input.kind === "passphrase") refreshKeyMetadataWithPassphrase(input.secret);
@@ -544,20 +607,20 @@ function registerVaultIpc(): void {
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
-  });
+  }));
 
-  ipcMain.handle("shared:delete", (_event, id: string) => {
+  ipcMain.handle("shared:delete", onVaultWrite((_event, id: string) => {
     const usedBy = credUsageMap().get(id) ?? [];
     if (usedBy.length > 0) {
       return { ok: false, error: `仍有连接引用该凭据：${usedBy.join("、")}`, usedBy };
     }
     deleteCredentialById(id);
     return { ok: true, credentials: credentialSummaries(credUsageMap()) };
-  });
+  }));
 
   ipcMain.handle(
     "shared:bind",
-    (_event, args: { profileId: string; kind: "password" | "passphrase"; credId: string | null }) => {
+    onVaultWrite((_event, args: { profileId: string; kind: "password" | "passphrase"; credId: string | null }) => {
       const list = readVault();
       const item = findVaultItem(list, args.profileId);
       if (!item) return { ok: false };
@@ -572,14 +635,15 @@ function registerVaultIpc(): void {
       }
       writeVault(list);
       return { ok: true };
-    },
+    }),
   );
 
   ipcMain.handle("shared:gen-password", (_event, length?: number) => generateStrongPassword(length));
 
   // ---------- 口令加密备份 / 导入（换机迁移） ----------
 
-  ipcMain.handle("vault:export-backup", async (_e, password: string) => {
+  ipcMain.handle("vault:export-backup", async (event, password: string) => {
+    ensureVaultUnlocked();
     try {
       const list = readVault();
       const creds = readCredentials();
@@ -615,8 +679,10 @@ function registerVaultIpc(): void {
       let filePath: string | null = null;
       if (process.env.RUS_TERM_E2E_SAVE_DIR) {
         filePath = path.join(process.env.RUS_TERM_E2E_SAVE_DIR, `rusterm-vault-backup-${Date.now()}.json`);
-      } else if (mainWindow) {
-        const res = await dialog.showSaveDialog(mainWindow, {
+      } else {
+        const win = BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
+        if (!win) return { ok: false, error: "窗口未就绪" };
+        const res = await dialog.showSaveDialog(win, {
           title: "导出加密备份包",
           defaultPath: path.join(app.getPath("documents"), `rusterm-backup-${new Date().toISOString().slice(0, 10)}.json`),
           filters: [{ name: "RusTerm 备份包", extensions: ["json"] }],
@@ -631,13 +697,16 @@ function registerVaultIpc(): void {
     }
   });
 
-  ipcMain.handle("vault:import-backup", async (_e, password: string) => {
+  ipcMain.handle("vault:import-backup", async (event, password: string) => {
+    ensureVaultUnlocked();
     try {
       let filePath: string | null = null;
       if (process.env.RUS_TERM_E2E_BACKUP_FILE) {
         filePath = process.env.RUS_TERM_E2E_BACKUP_FILE;
-      } else if (mainWindow) {
-        const res = await dialog.showOpenDialog(mainWindow, {
+      } else {
+        const win = BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
+        if (!win) return { ok: false, error: "窗口未就绪" };
+        const res = await dialog.showOpenDialog(win, {
           title: "选择备份包导入",
           filters: [{ name: "RusTerm 备份包", extensions: ["json"] }],
           properties: ["openFile"],
@@ -711,6 +780,7 @@ function registerVaultIpc(): void {
         }
       }
       if (dirty) writeVault(list);
+      broadcastVaultChanged();
       return { ok: true, summary: { keysAdded, credsAdded, profilesAdded } };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -730,7 +800,11 @@ function registerVaultIpc(): void {
     mkdirSync(path.dirname(settingsFile()), { recursive: true });
     writeFileSync(settingsFile(), JSON.stringify(clean, null, 2), "utf8");
     nativeTheme.themeSource = clean.themeMode;
-    mainWindow?.setBackgroundColor(nativeTheme.shouldUseDarkColors ? "#202020" : "#f3f3f3");
+    const bg = nativeTheme.shouldUseDarkColors ? "#202020" : "#f3f3f3";
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.setBackgroundColor(bg);
+    }
+    broadcastToAll("settings:changed", clean);
     return clean;
   });
 
@@ -769,30 +843,33 @@ function registerVaultIpc(): void {
     return list;
   });
 
-  ipcMain.handle("dialog:pick-files", async (): Promise<string[]> => {
+  ipcMain.handle("dialog:pick-files", async (event): Promise<string[]> => {
     if (process.env.RUS_TERM_E2E_PICK_FILES) return process.env.RUS_TERM_E2E_PICK_FILES.split(path.delimiter);
-    if (!mainWindow) return [];
-    const res = await dialog.showOpenDialog(mainWindow, {
+    const win = BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
+    if (!win) return [];
+    const res = await dialog.showOpenDialog(win, {
       title: "选择要上传的文件",
       properties: ["openFile", "multiSelections"],
     });
     return res.canceled ? [] : res.filePaths;
   });
 
-  ipcMain.handle("dialog:pick-save", async (_event, defaultName?: string): Promise<string | null> => {
+  ipcMain.handle("dialog:pick-save", async (event, defaultName?: string): Promise<string | null> => {
     if (process.env.RUS_TERM_E2E_SAVE_DIR) return path.join(process.env.RUS_TERM_E2E_SAVE_DIR, defaultName || "download.bin");
-    if (!mainWindow) return null;
-    const res = await dialog.showSaveDialog(mainWindow, {
+    const win = BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
+    if (!win) return null;
+    const res = await dialog.showSaveDialog(win, {
       title: "保存到本地",
       defaultPath: defaultName || undefined,
     });
     return res.canceled || !res.filePath ? null : res.filePath;
   });
 
-  ipcMain.handle("dialog:pick-directory", async (_event, defaultName?: string): Promise<string | null> => {
+  ipcMain.handle("dialog:pick-directory", async (event, defaultName?: string): Promise<string | null> => {
     if (process.env.RUS_TERM_E2E_SAVE_DIR) return process.env.RUS_TERM_E2E_SAVE_DIR;
-    if (!mainWindow) return null;
-    const res = await dialog.showOpenDialog(mainWindow, {
+    const win = BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
+    if (!win) return null;
+    const res = await dialog.showOpenDialog(win, {
       title: "选择本地保存目录",
       defaultPath: defaultName || undefined,
       properties: ["openDirectory", "createDirectory"],
@@ -800,9 +877,10 @@ function registerVaultIpc(): void {
     return res.canceled || !res.filePaths[0] ? null : res.filePaths[0];
   });
 
-  ipcMain.handle("dialog:pick-key", async (): Promise<string | null> => {
-    if (!mainWindow) return null;
-    const res = await dialog.showOpenDialog(mainWindow, {
+  ipcMain.handle("dialog:pick-key", async (event): Promise<string | null> => {
+    const win = BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
+    if (!win) return null;
+    const res = await dialog.showOpenDialog(win, {
       title: "选择私钥文件",
       defaultPath: app.getPath("home"),
       properties: ["openFile"],
@@ -989,6 +1067,7 @@ function registerPhase8Ipc(): void {
 
   // 锁屏 PIN（scrypt）与锁屏状态
   ipcMain.handle("lock:set-pin", (_e, pin: string | null) => {
+    ensureVaultUnlocked();
     const s = readSettingsFile();
     if (pin === null || pin === "") {
       s.lockPinEnabled = false;
@@ -1006,6 +1085,7 @@ function registerPhase8Ipc(): void {
   });
   ipcMain.handle("lock:enter", () => {
     engineBridge.setLockState(true);
+    broadcastToAll("lock:changed", true);
     return { ok: true };
   });
   ipcMain.handle("lock:verify", (_e, pin: string) => {
@@ -1017,7 +1097,10 @@ function registerPhase8Ipc(): void {
       const expected = Buffer.from(hashHex, "hex");
       ok = actual.length === expected.length && timingSafeEqual(actual, expected);
     }
-    if (ok) engineBridge.setLockState(false);
+    if (ok) {
+      engineBridge.setLockState(false);
+      broadcastToAll("lock:changed", false);
+    }
     return ok;
   });
   ipcMain.handle("lock:get-state", () => {
@@ -1025,32 +1108,89 @@ function registerPhase8Ipc(): void {
     return { locked: engineBridge.locked, hasPin: Boolean(s.lockPinEnabled && s.lockPinHash) };
   });
 
-  // 跨机命令历史（脱敏，上限 2000 条）
+  // 指令历史：按连接隔离（connKey），兼容旧的跨机条目；上限 2000 条
+  type HistoryEntry = {
+    command: string;
+    ts: number;
+    connKey?: string;
+    profileId?: string;
+    host?: string;
+    name?: string;
+    group?: string;
+    source?: "user" | "startup";
+  };
   const historyFile = path.join(app.getPath("userData"), "command-history.json");
-  const readHistory = (): Array<{ profileId?: string; group?: string; command: string; ts: number }> => {
+  const readHistory = (): HistoryEntry[] => {
     try {
       const raw = JSON.parse(readFileSync(historyFile, "utf8")) as unknown;
-      return Array.isArray(raw) ? (raw as Array<{ command: string; ts: number }>).filter((x) => x && typeof x.command === "string") : [];
+      return Array.isArray(raw)
+        ? (raw as HistoryEntry[]).filter((x) => x && typeof x.command === "string" && typeof x.ts === "number")
+        : [];
     } catch { return []; }
   };
-  const isSensitiveCmd = (c: string): boolean => {
-    if (c.trim().length < 2) return true;
-    return /(--password|password\s*=|passwd\s*=|-p\s*[^\s-]\S*|sshpass|PRIVATE KEY)/i.test(c);
+  const maskSensitiveCmd = (c: string): string => c
+    .replace(/((?:--password|password|passwd)\s*=\s*)\S+/gi, "$1***")
+    .replace(/((?:--password|sshpass\s+-p)\s+)\S+/gi, "$1***")
+    .replace(/(mysql[^\n;]*?\s-p)(\S+)/gi, "$1***");
+  const entryMatchesConn = (x: HistoryEntry, connKey?: string, profileId?: string): boolean => {
+    if (connKey) {
+      if (x.connKey) return x.connKey === connKey;
+      return Boolean(profileId && x.profileId === profileId);
+    }
+    if (profileId) return x.profileId === profileId;
+    return false;
   };
-  ipcMain.handle("history:add", (_e, args: { profileId?: string; group?: string; command: string }) => {
-    const cmd = args.command.trim();
-    if (isSensitiveCmd(cmd)) return { ok: true, skipped: true };
-    const list = readHistory().filter((x) => !(x.command === cmd && (x.group ?? "") === (args.group ?? "")));
-    list.unshift({ ...(args.profileId ? { profileId: args.profileId } : {}), ...(args.group ? { group: args.group } : {}), command: cmd, ts: Date.now() });
-    const trimmed = list.slice(0, 2000);
-    writeFileSync(historyFile, JSON.stringify(trimmed), "utf8");
+  const publicHistoryItem = (x: HistoryEntry) => ({
+    command: x.command,
+    ts: x.ts,
+    ...(x.connKey ? { connKey: x.connKey } : {}),
+    ...(x.profileId ? { profileId: x.profileId } : {}),
+    ...(x.host ? { host: x.host } : {}),
+    ...(x.name ? { name: x.name } : {}),
+    ...(x.group ? { group: x.group } : {}),
+    ...(x.source ? { source: x.source } : {}),
+  });
+  ipcMain.handle("history:add", (_e, args: { profileId?: string; group?: string; command: string; connKey?: string; host?: string; name?: string; source?: "user" | "startup" }) => {
+    if (engineBridge.locked) return { ok: true, skipped: true };
+    const raw = (args?.command ?? "").replace(/\r?\n$/, "").trim();
+    if (raw.length < 2 || /PRIVATE KEY/i.test(raw)) return { ok: true, skipped: true };
+    const cmd = maskSensitiveCmd(raw);
+    const connKey = args.connKey?.trim() || (args.profileId ? `id:${args.profileId}` : "");
+    const list = readHistory().filter((x) => {
+      if (connKey) return !entryMatchesConn(x, connKey, args.profileId) || x.command !== cmd;
+      return !(x.command === cmd && (x.group ?? "") === (args.group ?? "") && !x.connKey);
+    });
+    const entry: HistoryEntry = {
+      command: cmd,
+      ts: Date.now(),
+      ...(connKey ? { connKey } : {}),
+      ...(args.profileId ? { profileId: args.profileId } : {}),
+      ...(args.host ? { host: args.host } : {}),
+      ...(args.name ? { name: args.name } : {}),
+      ...(args.group ? { group: args.group } : {}),
+      ...(args.source === "startup" ? { source: "startup" } : {}),
+    };
+    writeFileSync(historyFile, JSON.stringify([entry, ...list].slice(0, 2000)), "utf8");
+    broadcastToAll("history:changed");
     return { ok: true };
   });
+  ipcMain.handle("history:list", (_e, args: { profileId?: string; connKey?: string; query?: string; limit?: number }) => {
+    if (engineBridge.locked) return [];
+    const q = (args?.query || "").toLowerCase().trim();
+    const list = readHistory().filter((x) => {
+      if (!entryMatchesConn(x, args?.connKey, args?.profileId)) return false;
+      return !q || x.command.toLowerCase().includes(q);
+    });
+    return list.slice(0, Math.min(500, Math.max(1, args?.limit ?? 200))).map(publicHistoryItem);
+  });
   ipcMain.handle("history:search", (_e, args: { query: string; limit?: number }) => {
-    const q = (args.query || "").toLowerCase().trim();
+    if (engineBridge.locked) return [];
+    const q = (args?.query || "").toLowerCase().trim();
     const list = readHistory();
-    const matched = q ? list.filter((x) => x.command.toLowerCase().includes(q)) : list;
-    return matched.slice(0, args.limit ?? 100).map((x) => ({ command: x.command, ...(x.group ? { group: x.group } : {}), ts: x.ts }));
+    const matched = q
+      ? list.filter((x) => x.command.toLowerCase().includes(q) || (x.name ?? "").toLowerCase().includes(q) || (x.host ?? "").toLowerCase().includes(q))
+      : list;
+    return matched.slice(0, Math.min(500, Math.max(1, args?.limit ?? 100))).map(publicHistoryItem);
   });
 
   ipcMain.handle("presets:list", () => presetStore.list());
@@ -1060,8 +1200,8 @@ function registerPhase8Ipc(): void {
   }));
   ipcMain.handle("presets:delete", (_e, id: string) => ({ ok: true, presets: presetStore.delete(id) }));
 
-  ipcMain.handle("file:pick-one", async (_e, title?: string) => {
-    const win = mainWindow;
+  ipcMain.handle("file:pick-one", async (event, title?: string) => {
+    const win = BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
     if (!win) return null;
     const r = await dialog.showOpenDialog(win, { title: title || "选择文件", properties: ["openFile"] });
     return r.canceled ? null : (r.filePaths[0] ?? null);
@@ -1124,9 +1264,15 @@ function createWindow(): void {
   mainWindow.on("closed", () => {
     mainWindow = null;
   });
+  mainWindow.on("close", () => {
+    if (settingsWindow && !settingsWindow.isDestroyed()) settingsWindow.close();
+  });
   nativeTheme.on("updated", () => {
-    mainWindow?.webContents.send("native-theme:changed", nativeTheme.shouldUseDarkColors);
-    mainWindow?.setBackgroundColor(nativeTheme.shouldUseDarkColors ? "#202020" : "#f3f3f3");
+    broadcastToAll("native-theme:changed", nativeTheme.shouldUseDarkColors);
+    const bg = nativeTheme.shouldUseDarkColors ? "#202020" : "#f3f3f3";
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.setBackgroundColor(bg);
+    }
   });
   if (process.env.RUS_TERM_DEVTOOLS === "1") mainWindow.webContents.openDevTools();
 }

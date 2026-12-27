@@ -4,6 +4,7 @@ import { SearchAddon } from "@xterm/addon-search";
 import { WebglAddon } from "@xterm/addon-webgl";
 import "@xterm/xterm/css/xterm.css";
 import type { BridgeApi, AppSettings, ConnectionProfile } from "./shared";
+import { connKeyForProfile } from "./shared";
 import { termPalette, resolveThemeMode } from "./theme";
 import { KeywordHighlighter, compileGuardPatterns, matchGuardPattern } from "./term-tools";
 import { confirmDialog } from "./ui-dialog";
@@ -44,6 +45,7 @@ export class SessionView {
   onActivate: (() => void) | null = null;
   /** 自定义关闭文案 */
   customCloseNotice = true;
+  historyLocked = false;
 
   constructor(
     readonly id: string,
@@ -146,52 +148,7 @@ export class SessionView {
       return true;
     });
 
-    this.term.onData((data) => {
-      if (this.state !== "open") return;
-      // 生产高危命令拦截（仅 envLevel === "prod"）
-      if (this.profile.envLevel === "prod" && !this.guardPending) {
-        if (data === "\r") {
-          const cmd = this.inputLineBuf.trim();
-          this.inputLineBuf = "";
-          const hit = cmd ? matchGuardPattern(cmd, compileGuardPatterns(this.settings.commandGuardPatterns)) : null;
-          if (hit) {
-            this.guardPending = true;
-            // 先发 Ctrl+U 清空远端行缓冲，避免拦截期间远端行残留导致后续重发粘连
-            this.dispatchRaw("\x15");
-            void confirmDialog("生产环境高危命令确认", `当前为生产（prod）会话，命令命中安全护栏：\n\n${cmd}\n\n确定仍要执行吗？`, "仍要执行")
-              .then((ok) => {
-                this.guardPending = false;
-                if (ok) {
-                  // 重发干净命令再回车（广播开启时亦分发同一份完整输入）
-                  this.dispatchGuarded(cmd);
-                  this.dispatchGuarded("\r");
-                  void this.client.addHistoryCommand(this.profile.id, this.profile.group, cmd).catch(() => undefined);
-                }
-                this.focus();
-              })
-              .catch(() => { this.guardPending = false; });
-            return;
-          }
-          if (cmd) void this.client.addHistoryCommand(this.profile.id, this.profile.group, cmd).catch(() => undefined);
-          this.dispatchGuarded(data);
-          return;
-        }
-        if (data === "\x03" || data === "\x15") { this.inputLineBuf = ""; }
-        else if (data === "\x7f" || data === "\b") { this.inputLineBuf = this.inputLineBuf.slice(0, -1); }
-        else if (/^[\x20-\x7e\u4e00-\u9fa5]+$/.test(data)) { this.inputLineBuf = (this.inputLineBuf + data).slice(-200); }
-      } else if (data === "\r") {
-        const cmd = this.inputLineBuf.trim();
-        this.inputLineBuf = "";
-        if (cmd) void this.client.addHistoryCommand(this.profile.id, this.profile.group, cmd).catch(() => undefined);
-      } else if (data === "\x03" || data === "\x15") {
-        this.inputLineBuf = "";
-      } else if (data === "\x7f" || data === "\b") {
-        this.inputLineBuf = this.inputLineBuf.slice(0, -1);
-      } else if (!data.startsWith("\x1b") && !/[\x00-\x1f]/.test(data)) {
-        this.inputLineBuf = (this.inputLineBuf + data).slice(-200);
-      }
-      this.dispatchGuarded(data);
-    });
+    this.term.onData((data) => this.handleUserData(data));
     this.term.onResize(({ cols, rows }) => {
       if (this.state === "open") void this.client.ptyResize(this.id, cols, rows).catch(() => undefined);
     });
@@ -366,9 +323,75 @@ export class SessionView {
     this.sendInput(data);
   }
 
+  handleUserData(data: string): void {
+    if (this.state !== "open" || this.historyLocked) return;
+    const lines = this.consumeInputLine(data);
+    for (const line of lines) this.recordHistory(line, "user");
+    if (this.profile.envLevel === "prod" && !this.guardPending && lines.length > 0) {
+      const cmd = lines[lines.length - 1];
+      const hit = matchGuardPattern(cmd, compileGuardPatterns(this.settings.commandGuardPatterns));
+      if (hit) {
+        this.guardPending = true;
+        this.inputLineBuf = "";
+        this.dispatchRaw("\x15");
+        void confirmDialog("生产环境高危命令确认", `当前为生产（prod）会话，命令命中安全护栏：\n\n${cmd}\n\n确定仍要执行吗？`, "仍要执行")
+          .then((ok) => {
+            this.guardPending = false;
+            if (ok) {
+              this.dispatchGuarded(cmd);
+              this.dispatchGuarded("\r");
+            }
+            this.focus();
+          })
+          .catch(() => { this.guardPending = false; });
+        return;
+      }
+    }
+    this.dispatchGuarded(data);
+  }
+
+  private consumeInputLine(data: string): string[] {
+    const submitted: string[] = [];
+    for (const ch of data) {
+      if (ch === "\r" || ch === "\n") {
+        const cmd = this.inputLineBuf.trim();
+        this.inputLineBuf = "";
+        if (cmd) submitted.push(cmd);
+      } else if (ch === "\x03" || ch === "\x15") {
+        this.inputLineBuf = "";
+      } else if (ch === "\x7f" || ch === "\b") {
+        this.inputLineBuf = this.inputLineBuf.slice(0, -1);
+      } else if (ch >= " " && ch.charCodeAt(0) !== 0x1b) {
+        this.inputLineBuf = (this.inputLineBuf + ch).slice(-500);
+      }
+    }
+    return submitted;
+  }
+
+  private recordHistory(command: string, source: "user" | "startup"): void {
+    if (this.historyLocked || this.state !== "open") return;
+    void this.client.addHistoryCommand({
+      ...(this.profile.id ? { profileId: this.profile.id } : {}),
+      connKey: connKeyForProfile(this.profile),
+      host: this.profile.host,
+      name: this.profile.name || this.profile.host,
+      ...(this.profile.group ? { group: this.profile.group } : {}),
+      command,
+      source,
+    }).catch(() => undefined);
+  }
+
+  /** 程序注入命令（startupCommand 等）并记为 startup 来源 */
+  sendStartupCommand(command: string): void {
+    if (this.state !== "open" || !command) return;
+    for (const line of this.consumeInputLine(`${command}\r`)) this.recordHistory(line, "startup");
+    this.client.ptyWrite(this.id, `${command}\r`);
+  }
+
   /** 直接写入本窗格（不触发广播回调，避免循环分发） */
   dispatchRaw(data: string): void {
     if (this.state !== "open" || !data) return;
+    for (const line of this.consumeInputLine(data)) this.recordHistory(line, "user");
     this.client.ptyWrite(this.id, data);
   }
 

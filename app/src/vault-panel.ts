@@ -21,27 +21,32 @@ export class VaultPanel {
     private getApi: () => BridgeApi | null,
     private onProfilesChanged: () => Promise<void>,
     private onImportForProfile?: (keyId: string) => void,
+    private options?: { hideBackupActions?: boolean; hideTitle?: boolean },
   ) {
     void onImportForProfile;
     const root = el("div", "vault-panel");
 
-    const head = el("div", "panel-head");
-    head.appendChild(el("h3", undefined, "凭据与密钥库"));
-    const actions = el("div", "panel-head-actions");
-    const exportBtn = el("button", "small-btn", "导出备份…");
-    exportBtn.type = "button";
-    exportBtn.onclick = () => void this.exportBackup();
-    const importBtnTop = el("button", "small-btn", "导入备份…");
-    importBtnTop.type = "button";
-    importBtnTop.onclick = () => void this.importBackup();
-    actions.appendChild(exportBtn);
-    actions.appendChild(importBtnTop);
-    const refreshBtn = el("button", "text-btn", "刷新");
-    refreshBtn.type = "button";
-    refreshBtn.onclick = () => void this.refresh();
-    actions.appendChild(refreshBtn);
-    head.appendChild(actions);
-    root.appendChild(head);
+    if (!this.options?.hideTitle) {
+      const head = el("div", "panel-head");
+      head.appendChild(el("h3", undefined, "凭据与密钥库"));
+      const actions = el("div", "panel-head-actions");
+      if (!this.options?.hideBackupActions) {
+        const exportBtn = el("button", "small-btn", "导出备份…");
+        exportBtn.type = "button";
+        exportBtn.onclick = () => void this.exportBackup();
+        const importBtnTop = el("button", "small-btn", "导入备份…");
+        importBtnTop.type = "button";
+        importBtnTop.onclick = () => void this.importBackup();
+        actions.appendChild(exportBtn);
+        actions.appendChild(importBtnTop);
+      }
+      const refreshBtn = el("button", "text-btn", "刷新");
+      refreshBtn.type = "button";
+      refreshBtn.onclick = () => void this.refresh();
+      actions.appendChild(refreshBtn);
+      head.appendChild(actions);
+      root.appendChild(head);
+    }
 
     this.statusEl = el("div", "panel-hint", "私钥加密保存在 userData/keys，主进程登录时才解密。");
     root.appendChild(this.statusEl);

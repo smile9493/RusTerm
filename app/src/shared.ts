@@ -13,6 +13,32 @@ export type TunnelSpec = {
   localSocket?: string;
 };
 
+export type CommandHistoryItem = {
+  command: string;
+  ts: number;
+  connKey?: string;
+  profileId?: string;
+  host?: string;
+  name?: string;
+  group?: string;
+  source?: "user" | "startup";
+};
+
+export type AddHistoryInput = {
+  profileId?: string;
+  group?: string;
+  command: string;
+  connKey?: string;
+  host?: string;
+  name?: string;
+  source?: "user" | "startup";
+};
+
+export function connKeyForProfile(profile: Pick<ConnectionProfile, "id" | "host" | "port" | "username">): string {
+  if (profile.id) return `id:${profile.id}`;
+  return `${profile.host}:${profile.port ?? 22}:${profile.username ?? ""}`;
+}
+
 export type ConnectionProfile = {
   /** 稳定唯一键（UUID），重名不覆盖、改名不丢口令 */
   id?: string;
@@ -462,6 +488,11 @@ export type BridgeApi = {
   importVaultBackup: (args: { filePath?: string; password: string } | string) => Promise<{ ok: boolean; summary?: { keysAdded: number; credsAdded: number; profilesAdded: number }; error?: string }>;
   getSettings: () => Promise<AppSettings>;
   saveSettings: (settings: AppSettings) => Promise<AppSettings>;
+  openSettingsWindow: (section?: string) => Promise<{ ok: boolean }>;
+  onSettingsChanged: (cb: (settings: AppSettings) => void) => void;
+  onVaultChanged: (cb: () => void) => void;
+  onLockChanged: (cb: (locked: boolean) => void) => void;
+  onSettingsOpenSection: (cb: (section: string) => void) => void;
   listSnippets: () => Promise<Snippet[]>;
   saveSnippet: (snippet: Snippet) => Promise<Snippet[]>;
   deleteSnippet: (id: string) => Promise<Snippet[]>;
@@ -498,8 +529,10 @@ export type BridgeApi = {
   listWorkspacePresets: () => Promise<WorkspacePreset[]>;
   saveWorkspacePreset: (preset: { id?: string; name: string; workspace: WorkspaceState }) => Promise<{ ok: boolean; presets: WorkspacePreset[] }>;
   deleteWorkspacePreset: (id: string) => Promise<{ ok: boolean; presets: WorkspacePreset[] }>;
-  addHistoryCommand: (profileId: string | undefined, group: string | undefined, command: string) => Promise<void>;
-  searchHistoryCommands: (query: string, limit?: number) => Promise<Array<{ command: string; group?: string; ts: number }>>;
+  addHistoryCommand: (input: AddHistoryInput) => Promise<{ ok: boolean; skipped?: boolean }>;
+  listHistoryCommands: (args: { profileId?: string; connKey?: string; query?: string; limit?: number }) => Promise<CommandHistoryItem[]>;
+  searchHistoryCommands: (query: string, limit?: number) => Promise<CommandHistoryItem[]>;
+  onHistoryChanged: (cb: () => void) => void;
   setLockPin: (pin: string | null) => Promise<{ ok: boolean; error?: string }>;
   lockEnter: () => Promise<void>;
   lockVerify: (pin: string) => Promise<boolean>;

@@ -125,6 +125,19 @@ const api: BridgeApi = {
   importVaultBackup: (args: { filePath?: string; password: string } | string) => ipcRenderer.invoke("vault:import-backup", args),
   getSettings: () => ipcRenderer.invoke("settings:get"),
   saveSettings: (settings: AppSettings) => ipcRenderer.invoke("settings:save", settings),
+  openSettingsWindow: (section?: string) => ipcRenderer.invoke("settings:open", section),
+  onSettingsChanged: (cb) => {
+    ipcRenderer.on("settings:changed", (_event, settings: AppSettings) => cb(settings));
+  },
+  onVaultChanged: (cb) => {
+    ipcRenderer.on("vault:changed", () => cb());
+  },
+  onLockChanged: (cb) => {
+    ipcRenderer.on("lock:changed", (_event, locked: boolean) => cb(locked));
+  },
+  onSettingsOpenSection: (cb) => {
+    ipcRenderer.on("settings:open-section", (_event, section: string) => cb(section));
+  },
   listSnippets: () => ipcRenderer.invoke("snippets:list"),
   saveSnippet: (snippet: Snippet) => ipcRenderer.invoke("snippets:save", snippet),
   deleteSnippet: (id: string) => ipcRenderer.invoke("snippets:delete", id),
@@ -161,8 +174,12 @@ const api: BridgeApi = {
   listWorkspacePresets: () => ipcRenderer.invoke("presets:list"),
   saveWorkspacePreset: (preset) => ipcRenderer.invoke("presets:save", preset),
   deleteWorkspacePreset: (id) => ipcRenderer.invoke("presets:delete", id),
-  addHistoryCommand: (profileId, group, command) => ipcRenderer.invoke("history:add", { profileId, group, command }),
+  addHistoryCommand: (input) => ipcRenderer.invoke("history:add", input),
+  listHistoryCommands: (args) => ipcRenderer.invoke("history:list", args),
   searchHistoryCommands: (query, limit) => ipcRenderer.invoke("history:search", { query, limit }),
+  onHistoryChanged: (cb) => {
+    ipcRenderer.on("history:changed", () => cb());
+  },
   setLockPin: (pin) => ipcRenderer.invoke("lock:set-pin", pin),
   lockEnter: () => ipcRenderer.invoke("lock:enter"),
   lockVerify: (pin) => ipcRenderer.invoke("lock:verify", pin),

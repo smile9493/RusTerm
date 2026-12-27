@@ -2,9 +2,9 @@ import { SessionView } from "./session-view";
 import { collectLeaves, containsSession, removeLeaf, renderLayout, splitLeaf, type LayoutNode } from "./split-layout";
 import { SftpPanel } from "./sftp-panel";
 import { SnippetsPanel } from "./snippets-panel";
+import { HistoryPanel } from "./history-panel";
 import { StatsPanel } from "./stats-panel";
 import { TunnelPanel } from "./tunnel-panel";
-import { VaultPanel } from "./vault-panel";
 import { FleetPanel } from "./fleet-panel";
 import { flagEmoji } from "./term-tools";
 import { DEFAULT_GUARD_PATTERNS, DEFAULT_HIGHLIGHT_RULES } from "./shared";
@@ -29,8 +29,6 @@ import {
   type BridgeApi,
   type ConnectionProfile,
   type StoredProfileSummary,
-  type ThemeMode,
-  type ThemeName,
   type WorkspaceLayout,
   type WorkspaceState,
   type WorkspaceTab,
@@ -62,7 +60,6 @@ const statusEngineEl = document.getElementById("status-engine") as HTMLSpanEleme
 const statusSessionEl = document.getElementById("status-session") as HTMLSpanElement;
 const statusSizeEl = document.getElementById("status-size") as HTMLSpanElement;
 const connectDialog = document.getElementById("connect-dialog") as HTMLDialogElement;
-const settingsDialog = document.getElementById("settings-dialog") as HTMLDialogElement;
 const hostkeyDialog = document.getElementById("hostkey-dialog") as HTMLDialogElement;
 const kbdDialog = document.getElementById("kbd-dialog") as HTMLDialogElement;
 const passDialog = document.getElementById("pass-dialog") as HTMLDialogElement;
@@ -157,13 +154,11 @@ async function refreshSnippetShortcuts(): Promise<void> {
   const list = await api.listSnippets().catch(() => []);
   snippetShortcuts = list.filter((s) => Boolean(s.shortcut));
 }
-let settingsDraftMode: ThemeMode = "system";
-
 let sftpPanel: SftpPanel;
 let tunnelPanel: TunnelPanel;
 let statsPanel: StatsPanel;
 let snippetsPanel: SnippetsPanel;
-let vaultPanel: VaultPanel;
+let historyPanel: HistoryPanel | null = null;
 let formKeysLoaded = false;
 
 function setEngineStatus(text: string): void {
@@ -284,7 +279,7 @@ async function openPtyOnView(
       // 与 0.4.0 完全一致：仅延时 80ms 发送 startupCommand
       if (bootCmd) {
         setTimeout(() => {
-          if (view.state === "open") view.sendInput(`${bootCmd}\r`);
+          if (view.state === "open") view.sendStartupCommand(bootCmd);
         }, 80);
       }
       return true;
@@ -374,7 +369,7 @@ async function setupTmuxForView(
   }
 
   if (!attachCmd) {
-    if (bootCmd && isViewStillOpen(view, abort.signal)) view.sendInput(`${bootCmd}\r`);
+    if (bootCmd && isViewStillOpen(view, abort.signal)) view.sendStartupCommand(bootCmd);
     return;
   }
 
@@ -405,7 +400,7 @@ async function setupTmuxForView(
     if (!confirmed) {
       view.notice(`[tmux] 未能确认会话 ${finalName} 已接回，启动命令仍在当前终端执行`);
     }
-    view.sendInput(`${bootCmd}\r`);
+    view.sendStartupCommand(bootCmd);
   }
 }
 
@@ -662,7 +657,7 @@ function renderConnections(): void {
   const appendProfileItem = (profile: StoredProfileSummary): HTMLDivElement => {
     const item = document.createElement("div");
     item.className = "conn-item";
-    item.title = "单击连接";
+    item.title = "单击切换到该连接的标签页；右键可在新标签页打开";
 
     const body = document.createElement("div");
     body.className = "conn-body";
@@ -712,7 +707,11 @@ function renderConnections(): void {
 
     actions.append(sftpBtn, edit, del);
     item.append(body, actions);
-    item.onclick = () => void connectSaved(profile, false);
+    item.onclick = (ev) => void connectSaved(profile, false, ev.ctrlKey || ev.metaKey);
+    item.oncontextmenu = (ev) => {
+      ev.preventDefault();
+      showConnMenu(ev.clientX, ev.clientY, profile);
+    };
     return item;
   };
 
@@ -871,8 +870,80 @@ async function openDialog(profile?: ConnectionProfile): Promise<void> {
   else f.host.focus();
 }
 
-async function connectSaved(profile: ConnectionProfile, openSftp: boolean): Promise<void> {
+function findExistingTabForProfile(profile: ConnectionProfile): TabState | undefined {
+  const port = profile.port ?? 22;
+  const matches = [...tabs.values()].filter((t) => {
+    if (profile.id) return t.profile.id === profile.id;
+    return t.profile.host === profile.host && (t.profile.port ?? 22) === port && (t.profile.username ?? "") === (profile.username ?? "");
+  });
+  if (matches.length === 0) return undefined;
+  // 优先挑有存活窗格的标签；都已断开则取第一个在原标签重连
+  return (
+    matches.find((t) => collectLeaves(t.layout).some((sid) => {
+      const s = sessions.get(sid)?.state;
+      return s === "open" || s === "connecting";
+    })) ?? matches[0]
+  );
+}
+
+async function connectSaved(profile: ConnectionProfile, openSftp: boolean, forceNewTab = false): Promise<void> {
+  if (!forceNewTab) {
+    const existing = findExistingTabForProfile(profile);
+    if (existing) {
+      activateTab(existing.id);
+      const liveSid = collectLeaves(existing.layout).find((sid) => {
+        const s = sessions.get(sid)?.state;
+        return s === "open" || s === "connecting";
+      });
+      if (liveSid) {
+        activatePane(liveSid);
+        if (openSftp && existing.connectionId) {
+          selectToolPanel("sftp");
+          await sftpPanel.ensureForConnection(existing.connectionId, existing.profile);
+        }
+      } else {
+        const sid = existing.activePaneId || collectLeaves(existing.layout)[0];
+        const view = sid ? sessions.get(sid) : undefined;
+        if (view) await reconnect(view);
+        if (openSftp && existing.connectionId) {
+          selectToolPanel("sftp");
+          await sftpPanel.ensureForConnection(existing.connectionId, existing.profile);
+        }
+      }
+      return;
+    }
+  }
   await openTabWithProfile(profile, { newTab: true, openSftp, profileId: profile.id });
+}
+
+function showConnMenu(x: number, y: number, profile: StoredProfileSummary): void {
+  const old = document.getElementById("conn-menu");
+  if (old) old.remove();
+  const menu = document.createElement("div");
+  menu.id = "conn-menu";
+  menu.className = "ctx-menu";
+  const addItem = (label: string, fn: () => void) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = label;
+    b.onclick = () => { menu.remove(); fn(); };
+    menu.appendChild(b);
+  };
+  addItem("打开（复用已有标签页）", () => void connectSaved(profile, false));
+  addItem("在新标签页打开", () => void connectSaved(profile, false, true));
+  addItem("在新标签页打开并显示 SFTP", () => void connectSaved(profile, true, true));
+  addItem("编辑连接…", () => void openDialog(profile));
+  document.body.appendChild(menu);
+  const pad = 8;
+  menu.style.left = `${Math.max(pad, Math.min(x, window.innerWidth - menu.offsetWidth - pad))}px`;
+  menu.style.top = `${Math.max(pad, Math.min(y, window.innerHeight - menu.offsetHeight - pad))}px`;
+  const close = (ev: MouseEvent) => {
+    if (!menu.contains(ev.target as Node)) {
+      menu.remove();
+      document.removeEventListener("mousedown", close, true);
+    }
+  };
+  setTimeout(() => document.addEventListener("mousedown", close, true), 0);
 }
 
 async function submitConnect(): Promise<void> {
@@ -1021,7 +1092,6 @@ async function openTabWithProfile(
     if (lastPromptPassphrase && lastPromptPassphrase.profileId === targetPromptProfileId) {
       await bridge.savePassphrase(lastPromptPassphrase.profileId, lastPromptPassphrase.passphrase);
       lastPromptPassphrase = null;
-      void vaultPanel?.refresh().catch(() => undefined);
     }
     await openPtyOnView(bridge, view, cid);
     await tunnelPanel.replayProfileTunnels(cid, profile);
@@ -1076,6 +1146,7 @@ function syncPanelsToActive(): void {
   statsPanel.setActiveConnection(tab?.connectionId ?? null, view?.profile.name || tab?.profile.name, isOpen);
   tunnelPanel.refreshSessionOptions();
   sftpPanel.notifyActiveConnection(tab?.connectionId ?? null, tab?.profile);
+  historyPanel?.setActiveConnection(view?.profile ?? tab?.profile);
   el("btn-split-row").toggleAttribute("disabled", !view);
   el("btn-split-col").toggleAttribute("disabled", !view);
   el("btn-search").toggleAttribute("disabled", !view);
@@ -1353,7 +1424,6 @@ async function reconnect(view: SessionView, splitDir?: "row" | "col"): Promise<v
     if (lastPromptPassphrase && lastPromptPassphrase.profileId === profileId) {
       await api.savePassphrase(lastPromptPassphrase.profileId, lastPromptPassphrase.passphrase);
       lastPromptPassphrase = null;
-      void vaultPanel?.refresh().catch(() => undefined);
     }
     view.prepareEngineRestart("正在重新连接…");
     await openPtyOnView(api, view, cid);
@@ -1505,31 +1575,12 @@ function applySettingsToAll(): void {
   el("theme-badge").textContent = `${modeLabel} · ${settings.themeName}`;
 }
 
-function openSettingsDialog(): void {
-  settingsDraftMode = settings.themeMode;
-  for (const btn of el("set-theme-mode").querySelectorAll("button")) {
-    btn.classList.toggle("active", btn.dataset.value === settingsDraftMode);
-  }
-  el<HTMLSelectElement>("set-theme-name").value = settings.themeName;
-  el<HTMLInputElement>("set-font-family").value = settings.fontFamily;
-  el<HTMLInputElement>("set-font-size").value = String(settings.fontSize);
-  el<HTMLInputElement>("set-stats-enabled").checked = settings.statsEnabled;
-  el<HTMLInputElement>("set-stats-interval").value = String(settings.statsIntervalSec);
-  el<HTMLInputElement>("set-scrollback").value = String(settings.scrollback ?? 5000);
-  el<HTMLInputElement>("set-copy-on-select").checked = Boolean(settings.copyOnSelect);
-  el<HTMLInputElement>("set-right-click-paste").checked = Boolean(settings.rightClickPaste);
-  el<HTMLInputElement>("set-session-log").checked = Boolean(settings.sessionLogEnabled);
-  el<HTMLInputElement>("set-osc52").checked = settings.osc52Enabled !== false;
-  el<HTMLInputElement>("set-osc7").checked = Boolean(settings.osc7FollowEnabled);
-  el<HTMLInputElement>("set-highlight").checked = settings.highlightEnabled !== false;
-  el("update-hint").textContent = "仅检查 GitHub Release，不自动下载";
-  settingsDialog.showModal();
+function openSettingsWindow(section?: string): void {
+  void api?.openSettingsWindow(section);
 }
 
-async function runUpdateCheck(interactive: boolean): Promise<void> {
+async function runUpdateCheck(): Promise<void> {
   if (!api) return;
-  const hint = el("update-hint");
-  if (interactive) hint.textContent = "正在检查 GitHub Releases…";
   const res = await api.checkUpdates().catch(
     (err): import("./shared").UpdateCheckResult => ({
       ok: false,
@@ -1539,49 +1590,11 @@ async function runUpdateCheck(interactive: boolean): Promise<void> {
     }),
   );
   if (res.hasUpdate && res.url) {
-    if (!interactive) {
-      // 启动静默检查：有新版时弹非阻断确认框，无新版/失败完全不打扰
-      void choiceDialog("发现新版本", `发现 RusTerm ${res.latest}（当前 ${res.current}）。\n是否前往 GitHub Release 查看？`, ["查看 Release", "稍后", "取消"], 1).then((choice) => {
-        if (choice === 0 && res.url) void api?.openExternalUrl(res.url);
-      });
-      return;
-    }
-    const choice = await choiceDialog("发现新版本", `发现 RusTerm ${res.latest}（当前 ${res.current}）。\n是否前往 GitHub Release 下载？`, ["查看 Release", "稍后", "取消"], 1);
-    if (choice === 0 && res.url) await api.openExternalUrl(res.url);
-    return;
+    // 启动静默检查：有新版时弹非阻断确认框，无新版/失败完全不打扰
+    void choiceDialog("发现新版本", `发现 RusTerm ${res.latest}（当前 ${res.current}）。\n是否前往 GitHub Release 查看？`, ["查看 Release", "稍后", "取消"], 1).then((choice) => {
+      if (choice === 0 && res.url) void api?.openExternalUrl(res.url);
+    });
   }
-  if (interactive) {
-    hint.textContent = res.ok ? `当前已是最新版本 (${res.current})` : `检查未完成：${res.error || "网络不可用"}（不影响使用）`;
-  }
-}
-
-async function saveSettingsDialog(): Promise<void> {
-  if (!api) {
-    settingsDialog.close();
-    return;
-  }
-  const next: AppSettings = {
-    themeMode: settingsDraftMode,
-    themeName: el<HTMLSelectElement>("set-theme-name").value as ThemeName,
-    fontFamily: el<HTMLInputElement>("set-font-family").value.trim() || settings.fontFamily,
-    fontSize: Number(el<HTMLInputElement>("set-font-size").value) || 13,
-    statsEnabled: el<HTMLInputElement>("set-stats-enabled").checked,
-    statsIntervalSec: Number(el<HTMLInputElement>("set-stats-interval").value) || 5,
-    scrollback: Math.min(50000, Math.max(500, Number(el<HTMLInputElement>("set-scrollback").value) || 5000)),
-    copyOnSelect: el<HTMLInputElement>("set-copy-on-select").checked,
-    rightClickPaste: el<HTMLInputElement>("set-right-click-paste").checked,
-    sessionLogEnabled: el<HTMLInputElement>("set-session-log").checked,
-    osc52Enabled: el<HTMLInputElement>("set-osc52").checked,
-    osc7FollowEnabled: el<HTMLInputElement>("set-osc7").checked,
-    highlightEnabled: el<HTMLInputElement>("set-highlight").checked,
-    highlightRules: settings.highlightRules,
-    commandGuardPatterns: settings.commandGuardPatterns,
-    lockPinHash: settings.lockPinHash,
-    lockPinEnabled: settings.lockPinEnabled,
-  };
-  settings = await api.saveSettings(next);
-  applySettingsToAll();
-  settingsDialog.close();
 }
 
 // ---------- 右侧工具栏与事件绑定 ----------
@@ -1595,7 +1608,7 @@ function selectToolPanel(name: string): void {
     body.hidden = body.id !== `panel-${name}`;
   }
   if (name === "snippets") void refreshSnippetShortcuts();
-  if (name === "vault") void vaultPanel?.onShow();
+  if (name === "history") void historyPanel?.refresh();
   if (name === "fleet") fleetPanel?.onShown();
   if (name === "sftp") {
     const tab = activeTab();
@@ -1623,15 +1636,6 @@ authKindEl.onclick = (event) => {
   setAuthKind(btn.dataset.value as AuthKind);
 };
 
-el("set-theme-mode").onclick = (event) => {
-  const btn = (event.target as HTMLElement).closest("button");
-  if (!btn?.dataset.value) return;
-  settingsDraftMode = btn.dataset.value as ThemeMode;
-  for (const b of el("set-theme-mode").querySelectorAll("button")) {
-    b.classList.toggle("active", b.dataset.value === settingsDraftMode);
-  }
-};
-
 filterEl.oninput = () => renderConnections();
 el("f-gen-secret").onclick = () => {
   void (async () => {
@@ -1655,17 +1659,21 @@ el("empty-new").onclick = () => void openDialog();
 el("empty-sftp").onclick = () => selectToolPanel("sftp");
 el("tab-add").onclick = () => void openDialog();
 el("sidebar-new").onclick = () => void openDialog();
-el("btn-settings").onclick = openSettingsDialog;
-el("foot-settings").onclick = openSettingsDialog;
-el("set-cancel").onclick = () => settingsDialog.close();
-el("set-save").onclick = () => void saveSettingsDialog();
-el("btn-check-update").onclick = () => void runUpdateCheck(true);
+el("btn-settings").onclick = () => openSettingsWindow();
+el("foot-settings").onclick = () => openSettingsWindow();
 el("f-pick-key").onclick = () => {
-  void vaultPanel?.importViaDialog().then(async (keyId) => {
-    if (!keyId) return;
-    await refreshKeySelect(keyId);
+  if (!api) return;
+  void (async () => {
+    const passphrase = await inputDialog("导入私钥：若有私钥口令请先输入，无口令直接点「选择文件」", "", "选择文件", true);
+    if (passphrase === null) return;
+    const res = await api.importKeyFile(undefined, undefined, passphrase);
+    if (!res.ok || !res.key) {
+      if (res.error && res.error !== "已取消") f.hint.textContent = res.error;
+      return;
+    }
+    await refreshKeySelect(res.key.id);
     if (passInputNeededHint()) f.passphrase.focus();
-  });
+  })();
 };
 
 function passInputNeededHint(): boolean {
@@ -1768,7 +1776,7 @@ function handleBroadcastFromView(src: SessionView, data: string): void {
     if (sid === src.id) continue;
     sessions.get(sid)?.dispatchRaw(data);
   }
-  src.dispatchRaw(data);
+  src.sendInput(data);
 }
 
 function applyBroadcastHighlights(): void {
@@ -1821,9 +1829,9 @@ function openHistoryOverlay(): void {
   const modal = document.createElement("div");
   modal.className = "modal";
   modal.style.width = "620px";
-  modal.innerHTML = "<h2>跨机历史命令（模糊检索，插入当前终端不回车）</h2>";
+  modal.innerHTML = "<h2>跨机指令历史（按命令或主机名检索，插入当前终端不回车）</h2>";
   const input = document.createElement("input");
-  input.placeholder = "输入关键字过滤历史命令…";
+  input.placeholder = "输入命令、主机或连接名过滤…";
   input.style.cssText = "width:100%;box-sizing:border-box;margin-bottom:8px;";
   const list = document.createElement("div");
   list.style.cssText = "max-height:360px;overflow:auto;display:flex;flex-direction:column;gap:4px;";
@@ -1837,8 +1845,16 @@ function openHistoryOverlay(): void {
       const b = document.createElement("button");
       b.type = "button";
       b.className = "secondary-btn";
-      b.style.cssText = "text-align:left;font-family:monospace;font-size:12px;white-space:normal;";
-      b.textContent = `${r.group ? "[" + r.group + "] " : ""}${r.command}`;
+      b.style.cssText = "text-align:left;white-space:normal;display:flex;flex-direction:column;align-items:flex-start;gap:2px;";
+      const cmdSpan = document.createElement("span");
+      cmdSpan.style.cssText = "font-family:var(--mono);font-size:12px;word-break:break-all;";
+      cmdSpan.textContent = r.command;
+      const metaSpan = document.createElement("span");
+      metaSpan.style.cssText = "font-size:11px;color:var(--ink-2);";
+      const when = new Date(r.ts).toLocaleString();
+      const who = [r.name || r.group, r.host].filter(Boolean).join(" · ") || "早期记录";
+      metaSpan.textContent = `${who} · ${when}`;
+      b.append(cmdSpan, metaSpan);
       b.onclick = () => {
         const view = activeSessionView();
         if (view && view.state === "open") { view.appendHistoryText(r.command); view.focus(); }
@@ -1854,12 +1870,16 @@ function openHistoryOverlay(): void {
   setTimeout(() => input.focus(), 20);
 }
 
-async function enterLockScreen(): Promise<void> {
-  if (lockedUi || !api) return;
+async function applyRemoteLock(locked: boolean): Promise<void> {
+  if (!api) return;
+  for (const view of sessions.values()) view.historyLocked = locked;
+  if (!locked) {
+    lockedUi = false;
+    el("lock-overlay").hidden = true;
+    return;
+  }
   lockedUi = true;
-  await api.lockEnter();
-  const overlay = el("lock-overlay");
-  overlay.hidden = false;
+  el("lock-overlay").hidden = false;
   const st = await api.getLockState();
   const pinInput = el<HTMLInputElement>("lock-pin-input");
   pinInput.style.display = st.hasPin ? "" : "none";
@@ -1868,14 +1888,19 @@ async function enterLockScreen(): Promise<void> {
   setTimeout(() => (st.hasPin ? pinInput : el("lock-unlock-btn")).focus(), 20);
 }
 
+async function enterLockScreen(): Promise<void> {
+  if (lockedUi || !api) return;
+  await api.lockEnter();
+  await applyRemoteLock(true);
+}
+
 async function tryUnlockScreen(): Promise<void> {
   if (!api) return;
   const pinInput = el<HTMLInputElement>("lock-pin-input");
   const pin = pinInput.style.display === "none" ? "" : pinInput.value;
   const ok = await api.lockVerify(pin);
   if (!ok) { el("lock-err").textContent = "PIN 不正确，请重试"; return; }
-  lockedUi = false;
-  el("lock-overlay").hidden = true;
+  await applyRemoteLock(false);
 }
 
 window.addEventListener("keydown", (event) => {
@@ -1896,7 +1921,7 @@ window.addEventListener("keydown", (event) => {
     return;
   }
   if (event.altKey && !event.ctrlKey && !event.shiftKey && ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) {
-    const dialogOpen = [connectDialog, settingsDialog, hostkeyDialog, kbdDialog, passDialog].some((d) => d.open);
+    const dialogOpen = [connectDialog, hostkeyDialog, kbdDialog, passDialog].some((d) => d.open);
     if (dialogOpen) return;
     event.preventDefault();
     event.stopPropagation();
@@ -1916,7 +1941,7 @@ window.addEventListener("keydown", (event) => {
     return;
   }
   if (event.ctrlKey && event.shiftKey && key === "d") {
-    const dialogOpen = [connectDialog, settingsDialog, hostkeyDialog, kbdDialog, passDialog].some((d) => d.open);
+    const dialogOpen = [connectDialog, hostkeyDialog, kbdDialog, passDialog].some((d) => d.open);
     if (dialogOpen) return;
     event.preventDefault();
     event.stopPropagation();
@@ -1925,7 +1950,7 @@ window.addEventListener("keydown", (event) => {
     return;
   }
   if (event.ctrlKey && event.shiftKey && key === "e") {
-    const dialogOpen = [connectDialog, settingsDialog, hostkeyDialog, kbdDialog, passDialog].some((d) => d.open);
+    const dialogOpen = [connectDialog, hostkeyDialog, kbdDialog, passDialog].some((d) => d.open);
     if (dialogOpen) return;
     event.preventDefault();
     event.stopPropagation();
@@ -1934,7 +1959,7 @@ window.addEventListener("keydown", (event) => {
     return;
   }
   if (event.ctrlKey && !event.shiftKey && key === "w") {
-    const dialogOpen = [connectDialog, settingsDialog, hostkeyDialog, kbdDialog, passDialog].some((d) => d.open);
+    const dialogOpen = [connectDialog, hostkeyDialog, kbdDialog, passDialog].some((d) => d.open);
     if (dialogOpen) return;
     event.preventDefault();
     if (activeTabId) void closeTab(activeTabId);
@@ -2136,6 +2161,21 @@ void (async () => {
   api = window.rusTerm ?? null;
   if (api) {
     bindBridgeEvents(api);
+    api.onSettingsChanged((next) => {
+      settings = next;
+      applySettingsToAll();
+    });
+    api.onVaultChanged(() => {
+      void refreshSaved();
+      if (connectDialog.open) void Promise.all([refreshKeySelect(f.keySelect.value), refreshCredSelects()]);
+    });
+    api.onLockChanged((locked) => {
+      if (locked) void applyRemoteLock(true);
+      else void applyRemoteLock(false);
+    });
+    api.onNativeThemeChanged(() => {
+      applyUiTheme(settings);
+    });
     try {
       settings = await api.getSettings();
     } catch {
@@ -2177,22 +2217,6 @@ void (async () => {
     onStatus: setSessionStatus,
   });
   el("lock-unlock-btn").addEventListener("click", () => void tryUnlockScreen());
-  el("set-lock-pin-btn").addEventListener("click", async () => {
-    if (!api) return;
-    const st = await api.getLockState();
-    const hint = document.getElementById("lock-pin-state");
-    const pin = await inputDialog(st.hasPin ? "输入新 PIN 修改（留空则清除 PIN）" : "设置锁屏 PIN（4–16 位，留空取消）", "", "保存", true);
-    if (pin === null) return;
-    const res = await api.setLockPin(pin || null);
-    if (!res.ok) { if (hint) hint.textContent = res.error || "PIN 设置失败"; return; }
-    if (hint) hint.textContent = pin ? "已设置锁屏 PIN" : "已清除锁屏 PIN";
-    settings = { ...settings, lockPinEnabled: Boolean(pin) };
-  });
-  vaultPanel = new VaultPanel(
-    el("panel-vault"),
-    () => api,
-    async () => { await refreshSaved(); },
-  );
   snippetsPanel = new SnippetsPanel(
     el("panel-snippets"),
     () => api,
@@ -2214,8 +2238,21 @@ void (async () => {
     () => activeTab()?.profile,
     () => void refreshSnippetShortcuts(),
   );
+  historyPanel = new HistoryPanel(
+    el("panel-history"),
+    () => api,
+    (command) => {
+      const view = activeSessionView();
+      if (!view || view.state !== "open") return false;
+      view.appendHistoryText(command);
+      view.focus();
+      return true;
+    },
+  );
+  historyPanel.setActiveConnection(activeSessionView()?.profile ?? activeTab()?.profile);
+  api?.onHistoryChanged(() => historyPanel?.notifyChanged());
   void refreshSnippetShortcuts();
-  void runUpdateCheck(false);
+  void runUpdateCheck();
 
   api?.onNativeThemeChanged(() => {
     sessions.forEach((v) => v.applySettings(settings));
@@ -2253,6 +2290,7 @@ void (async () => {
       })),
     uploadPaths: (paths: string[]) => sftpPanel.uploadLocalPaths(paths),
     activePane: () => activeSessionId(),
+    typeCommand: (text: string) => { activeSessionView()?.handleUserData(`${text}\r`); },
     openProfileInTab: (profile: ConnectionProfile, profileId?: string, secret?: string) => {
       void openTabWithProfile(profile, { newTab: true, ...(profileId ? { profileId } : {}), ...(secret ? { secret } : {}) });
     },

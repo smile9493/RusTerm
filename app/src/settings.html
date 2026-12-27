@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ws://127.0.0.1:*"
+    />
+    <title>设置 - RusTerm</title>
+    <link rel="stylesheet" href="../dist/renderer.css" />
+  </head>
+  <body class="settings-window-body">
+    <div class="settings-shell">
+      <aside class="settings-nav" aria-label="设置分类">
+        <div class="settings-nav-title">设置</div>
+        <button type="button" class="settings-nav-btn active" data-section="appearance">外观</button>
+        <button type="button" class="settings-nav-btn" data-section="terminal">终端</button>
+        <button type="button" class="settings-nav-btn" data-section="security">安全护栏</button>
+        <button type="button" class="settings-nav-btn" data-section="vault">密钥与凭据</button>
+        <button type="button" class="settings-nav-btn" data-section="backup">备份与恢复</button>
+      </aside>
+
+      <main class="settings-main">
+        <div class="settings-content">
+          <section class="settings-section" id="settings-sec-appearance">
+            <div class="settings-page-head">
+              <h2>外观</h2>
+              <p>界面主题与终端配色。保存后立即应用到主窗口。</p>
+            </div>
+            <div class="field">
+              <span class="field-label">外观模式</span>
+              <div class="seg seg-3" id="set-theme-mode" role="radiogroup">
+                <button type="button" data-value="system">跟随系统</button>
+                <button type="button" data-value="light">浅色</button>
+                <button type="button" data-value="dark">深色</button>
+              </div>
+            </div>
+            <div class="field">
+              <label for="set-theme-name">终端配色方案</label>
+              <select id="set-theme-name">
+                <option value="argus">Argus 默认（浅色/深色自适应）</option>
+                <option value="onedark">One Dark（深色）</option>
+                <option value="solarized">Solarized Dark（深色）</option>
+              </select>
+            </div>
+            <div class="field settings-card-block">
+              <span class="field-label">应用更新</span>
+              <div class="update-row">
+                <button type="button" class="secondary-btn" id="btn-check-update">检查更新</button>
+                <span class="update-hint" id="update-hint">仅检查 GitHub Release，不自动下载</span>
+              </div>
+            </div>
+          </section>
+
+          <section class="settings-section" id="settings-sec-terminal" hidden>
+            <div class="settings-page-head">
+              <h2>终端</h2>
+              <p>字体、回滚、交互和服务器状态采样设置。</p>
+            </div>
+            <div class="row">
+              <div class="field">
+                <label for="set-font-family">等宽字体</label>
+                <input id="set-font-family" class="mono-input" />
+              </div>
+              <div class="field field-port">
+                <label for="set-font-size">字号</label>
+                <input id="set-font-size" type="number" min="10" max="24" />
+              </div>
+            </div>
+            <div class="field">
+              <label for="set-scrollback">终端回滚行数（500–50000）</label>
+              <input id="set-scrollback" type="number" min="500" max="50000" />
+            </div>
+            <label class="checkbox">
+              <input id="set-copy-on-select" type="checkbox" />
+              <span>选中即复制到剪贴板</span>
+            </label>
+            <label class="checkbox">
+              <input id="set-right-click-paste" type="checkbox" />
+              <span>右键直接粘贴（关闭时显示右键菜单）</span>
+            </label>
+            <label class="checkbox">
+              <input id="set-session-log" type="checkbox" />
+              <span>记录会话原始输出到日志目录（不含口令，保存后新会话生效）</span>
+            </label>
+            <label class="checkbox">
+              <input id="set-stats-enabled" type="checkbox" />
+              <span>显示右侧「服务器状态」实时采样（后台 exec）</span>
+            </label>
+            <div class="field">
+              <label for="set-stats-interval">状态采样间隔（秒，2–60）</label>
+              <input id="set-stats-interval" type="number" min="2" max="60" />
+            </div>
+          </section>
+
+          <section class="settings-section" id="settings-sec-security" hidden>
+            <div class="settings-page-head">
+              <h2>安全护栏</h2>
+              <p>远端剪贴板、路径联动与生产命令保护。锁屏 PIN 即时生效，其余保存后生效。</p>
+            </div>
+            <label class="checkbox">
+              <input type="checkbox" id="set-osc52" checked />
+              <span>允许远端 OSC 52 写入剪贴板（禁止远端读取）</span>
+            </label>
+            <label class="checkbox">
+              <input type="checkbox" id="set-osc7" />
+              <span>终端 cd（OSC 7）时自动同步同连接 SFTP 目录</span>
+            </label>
+            <label class="checkbox">
+              <input type="checkbox" id="set-highlight" checked />
+              <span>开启关键字正则高亮（ERROR/WARN/OK/IP）</span>
+            </label>
+            <div class="field settings-card-block" style="margin-top: 14px">
+              <span class="field-label">隐私锁屏 PIN（Ctrl+Shift+L）</span>
+              <div class="update-row">
+                <button type="button" class="secondary-btn" id="set-lock-pin-btn">设置/清除锁屏 PIN</button>
+                <span class="field-hint" id="lock-pin-state">未设置 PIN 时锁屏点击即解锁</span>
+              </div>
+            </div>
+          </section>
+
+          <section class="settings-section settings-vault-section" id="settings-sec-vault" hidden>
+            <div class="settings-page-head settings-page-head-row">
+              <div>
+                <h2>密钥与凭据</h2>
+                <p>管理密钥库、共享凭据与已保存连接的口令。加密备份请到「备份与恢复」。</p>
+              </div>
+              <button type="button" class="text-btn" id="btn-vault-refresh">刷新</button>
+            </div>
+            <div id="settings-vault-host"></div>
+          </section>
+
+          <section class="settings-section" id="settings-sec-backup" hidden>
+            <div class="settings-page-head">
+              <h2>备份与恢复</h2>
+              <p>使用口令加密的备份包可在不同电脑间迁移密钥、共享凭据与已保存连接。</p>
+            </div>
+            <div class="vault-card">
+              <div class="vault-name">口令加密备份包</div>
+              <div class="vault-meta">包含密钥库私钥、共享凭据和已保存连接；不包含工作区回滚与历史口令。导出与导入都需要你当场输入备份口令。</div>
+              <div class="vault-actions">
+                <button type="button" class="small-btn" id="btn-settings-export">导出备份…</button>
+                <button type="button" class="small-btn" id="btn-settings-import">导入备份…</button>
+              </div>
+              <div class="field-hint" id="backup-status-hint"></div>
+            </div>
+          </section>
+        </div>
+
+        <footer class="settings-footer">
+          <span class="field-hint" id="settings-footer-hint"></span>
+          <div class="dialog-actions" style="margin: 0">
+            <button type="button" id="set-cancel">关闭</button>
+            <button type="button" class="primary" id="set-save">保存</button>
+          </div>
+        </footer>
+      </main>
+    </div>
+
+    <div id="lock-overlay" class="lock-overlay" hidden>
+      <div class="lock-box">
+        <h2>已锁定</h2>
+        <p id="lock-hint">终端内容已模糊保护，内存口令缓存已清理。</p>
+        <input id="lock-pin-input" type="password" placeholder="输入解锁 PIN（未设 PIN 可直接点击解锁）" style="display:none" />
+        <button type="button" id="lock-unlock-btn" class="primary-btn">解锁</button>
+        <div id="lock-err" class="hint"></div>
+      </div>
+    </div>
+    <script src="../dist/settings-renderer.js"></script>
+  </body>
+</html>
