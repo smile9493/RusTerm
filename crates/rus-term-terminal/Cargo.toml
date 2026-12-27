@@ -7,3 +7,5 @@ license.workspace = true
 description = "RusTerm 终端模型与渲染辅助（基于 alacritty_terminal）"
 
 [dependencies]
+alacritty_terminal = "=0.26.0"
+unicode-width = "0.2"

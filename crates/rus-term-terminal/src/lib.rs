@@ -1,25 +1,13 @@
-//! 终端网格、选区、OSC 与高亮模型封装。
-//! M0 为占位骨架，M1 接入 `alacritty_terminal` 与 GPUI `TerminalElement`。
+//! RusTerm 终端网格、输入编码、鼠标上报与快照模型（基于 `alacritty_terminal`）。
 
-/// 终端尺寸（列 × 行）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TermSize {
-    pub cols: u16,
-    pub rows: u16,
-}
+pub mod input;
+pub mod mouse;
+pub mod session;
+pub mod size;
+pub mod snapshot;
 
-impl TermSize {
-    pub const fn new(cols: u16, rows: u16) -> Self {
-        Self { cols, rows }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn term_size_holds_dimensions() {
-        assert_eq!(TermSize::new(80, 24), TermSize { cols: 80, rows: 24 });
-    }
-}
+pub use input::{Modifiers, TermKey, encode_key, encode_paste};
+pub use mouse::{MouseButton, mouse_reporting_enabled, sgr_mouse_seq};
+pub use session::{FeedOutcome, TermHandle};
+pub use size::TermSize;
+pub use snapshot::{CellSnapshot, TermSnapshot, TerminalPalette};
