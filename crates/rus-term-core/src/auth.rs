@@ -46,8 +46,12 @@ impl AsyncWrite for BoxedStream {
 // ---------- 认证参数 ----------
 
 #[allow(non_camel_case_types)]
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase", rename_all_fields = "camelCase")]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase"
+)]
 pub enum AuthParams {
     password {
         password: String,
@@ -80,7 +84,9 @@ pub async fn authenticate<H: russh::client::Handler>(
     prompter: &Prompter,
 ) -> Result<(), String> {
     match auth {
-        None | Some(AuthParams::Auto) => authenticate_auto(handle, user, identity_files, prompter).await,
+        None | Some(AuthParams::Auto) => {
+            authenticate_auto(handle, user, identity_files, prompter).await
+        }
         Some(AuthParams::password { password }) => {
             let res = handle
                 .authenticate_password(user.to_string(), password.clone())
@@ -92,8 +98,14 @@ pub async fn authenticate<H: russh::client::Handler>(
                 Err("口令认证被拒绝".into())
             }
         }
-        Some(AuthParams::Key { private_key, private_key_path, passphrase }) => {
-            let label = private_key_path.clone().unwrap_or_else(|| "内联私钥".into());
+        Some(AuthParams::Key {
+            private_key,
+            private_key_path,
+            passphrase,
+        }) => {
+            let label = private_key_path
+                .clone()
+                .unwrap_or_else(|| "内联私钥".into());
             let key = load_key_with_prompt(
                 private_key.as_deref(),
                 private_key_path.as_deref(),
@@ -119,26 +131,26 @@ async fn authenticate_auto<H: russh::client::Handler>(
 ) -> Result<(), String> {
     let mut last_err = String::from("无可用认证方式");
 
-    if let Ok(mut agent) = connect_agent().await {
-        if let Ok(identities) = agent.request_identities().await {
-            for id in &identities {
-                if let Some(pk) = identity_pubkey(id) {
-                    match auth_with_agent_once(handle, user, pk.clone(), &mut agent).await {
-                        Ok(true) => return Ok(()),
-                        Ok(false) => last_err = "agent 认证被拒".into(),
-                        Err(e) => last_err = e,
-                    }
+    if let Ok(mut agent) = connect_agent().await
+        && let Ok(identities) = agent.request_identities().await
+    {
+        for id in &identities {
+            if let Some(pk) = identity_pubkey(id) {
+                match auth_with_agent_once(handle, user, pk.clone(), &mut agent).await {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => last_err = "agent 认证被拒".into(),
+                    Err(e) => last_err = e,
                 }
             }
         }
     }
 
     let mut candidates: Vec<PathBuf> = identity_files.to_vec();
-    if candidates.is_empty() {
-        if let Some(home) = dirs_home() {
-            for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
-                candidates.push(home.join(".ssh").join(name));
-            }
+    if candidates.is_empty()
+        && let Some(home) = dirs_home()
+    {
+        for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
+            candidates.push(home.join(".ssh").join(name));
         }
     }
     for path in candidates {
@@ -196,10 +208,10 @@ async fn load_key_with_prompt(
     label: &str,
     prompter: &Prompter,
 ) -> Result<PrivateKey, String> {
-    if let Some(p) = path {
-        if !PathBuf::from(p).exists() {
-            return Err(format!("私钥文件不存在: {label}"));
-        }
+    if let Some(p) = path
+        && !PathBuf::from(p).exists()
+    {
+        return Err(format!("私钥文件不存在: {label}"));
     }
     let mut pass = initial_pass;
     for _ in 0..4 {
@@ -211,7 +223,9 @@ async fn load_key_with_prompt(
         match attempt {
             Ok(key) => return Ok(key),
             Err(_) => {
-                pass = prompter.ask_passphrase(&format!("输入私钥口令（{label}）")).await;
+                pass = prompter
+                    .ask_passphrase(&format!("输入私钥口令（{label}）"))
+                    .await;
                 if pass.is_none() {
                     return Err(format!("已取消输入私钥口令（{label}）"));
                 }
@@ -237,7 +251,11 @@ pub async fn run_kbd_auth<H: russh::client::Handler>(
             KeyboardInteractiveAuthResponse::Failure { .. } => {
                 return Err("keyboard-interactive 认证被拒绝".into());
             }
-            KeyboardInteractiveAuthResponse::InfoRequest { name, instructions, prompts } => {
+            KeyboardInteractiveAuthResponse::InfoRequest {
+                name,
+                instructions,
+                prompts,
+            } => {
                 let pairs: Vec<(String, bool)> =
                     prompts.into_iter().map(|p| (p.prompt, p.echo)).collect();
                 let answers = if pairs.is_empty() {
@@ -285,12 +303,13 @@ async fn connect_agent() -> Result<AgentClient<BoxedStream>, String> {
         if let Ok(stream) = pageant::PageantStream::new().await {
             return Ok(AgentClient::connect(BoxedStream(Box::new(stream))));
         }
-        return Err("未找到 SSH Agent（Windows OpenSSH Agent 服务与 Pageant 均未响应）".into());
+        Err("未找到 SSH Agent（Windows OpenSSH Agent 服务与 Pageant 均未响应）".into())
     }
 }
 
 #[cfg(windows)]
-async fn openssh_pipe_connect() -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+async fn openssh_pipe_connect() -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient>
+{
     use tokio::net::windows::named_pipe::ClientOptions;
     const ERROR_PIPE_BUSY: i32 = 231;
     // 默认连接 Windows OpenSSH Agent 标准命名管道；自包含测试可通过环境变量指向临时 Agent 管道
@@ -307,7 +326,10 @@ async fn openssh_pipe_connect() -> std::io::Result<tokio::net::windows::named_pi
             Err(e) => return Err(e),
         }
     }
-    Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "openssh agent pipe busy"))
+    Err(std::io::Error::new(
+        std::io::ErrorKind::WouldBlock,
+        "openssh agent pipe busy",
+    ))
 }
 
 async fn auth_with_agent_once<H: russh::client::Handler>(
@@ -334,17 +356,18 @@ pub async fn run_agent_auth<H: russh::client::Handler>(
     filter_fp: Option<String>,
 ) -> Result<(), String> {
     let mut agent = connect_agent().await?;
-    let identities = agent
-        .request_identities()
-        .await
-        .map_err(|e| format!("读取 agent 身份失败（请确认 OpenSSH Agent 服务或 Pageant 已启动）: {e}"))?;
+    let identities = agent.request_identities().await.map_err(|e| {
+        format!("读取 agent 身份失败（请确认 OpenSSH Agent 服务或 Pageant 已启动）: {e}")
+    })?;
     let mut tried = 0usize;
     for id in &identities {
-        let Some(pk) = identity_pubkey(id) else { continue };
-        if let Some(want) = &filter_fp {
-            if key_fingerprint(&pk) != *want {
-                continue;
-            }
+        let Some(pk) = identity_pubkey(id) else {
+            continue;
+        };
+        if let Some(want) = &filter_fp
+            && key_fingerprint(&pk) != *want
+        {
+            continue;
         }
         tried += 1;
         if auth_with_agent_once(handle, user, pk, &mut agent).await? {

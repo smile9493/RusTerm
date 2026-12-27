@@ -7,19 +7,22 @@ use std::time::Duration;
 use russh::client::Handler;
 use russh::keys::{HashAlg, PublicKeyOrCertificate};
 use tokio::sync::{Mutex, mpsc, oneshot};
-use tokio_tungstenite::tungstenite::Message;
 
 use crate::hostkeys;
-use crate::protocol;
+use crate::types::{AuthReply, CoreEvent};
 
-pub type HostKeyWaiters = Arc<Mutex<HashMap<String, oneshot::Sender<HostKeyDecision>>>>;
+pub type HostKeyWaiters =
+    Arc<Mutex<HashMap<String, oneshot::Sender<crate::handler::HostKeyDecision>>>>;
 pub type KbdWaiters = Arc<Mutex<HashMap<String, oneshot::Sender<Option<Vec<String>>>>>>;
 pub type PassWaiters = Arc<Mutex<HashMap<String, oneshot::Sender<Option<String>>>>>;
 
 static PROMPT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn next_prompt_id(session_id: &str, kind: &str) -> String {
-    format!("{session_id}:{kind}:{}", PROMPT_SEQ.fetch_add(1, Ordering::Relaxed))
+    format!(
+        "{session_id}:{kind}:{}",
+        PROMPT_SEQ.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -28,21 +31,59 @@ pub struct HostKeyDecision {
     pub remember: bool,
 }
 
-/// 一组弹窗回调通道，按 sessionId 归属外层会话（多级跳板共用外层会话 id，便于前端定位标签）
+pub async fn respond_hostkey(
+    waiters: &HostKeyWaiters,
+    prompt_id: &str,
+    accept: bool,
+    remember: bool,
+) -> Result<(), String> {
+    let tx = waiters
+        .lock()
+        .await
+        .remove(prompt_id)
+        .ok_or_else(|| format!("no pending host key request: {prompt_id}"))?;
+    tx.send(HostKeyDecision { accept, remember })
+        .map_err(|_| format!("host key prompt already closed: {prompt_id}"))
+}
+
+pub async fn respond_auth(
+    kbd: &KbdWaiters,
+    pass: &PassWaiters,
+    prompt_id: &str,
+    reply: AuthReply,
+) -> Result<(), String> {
+    match reply {
+        AuthReply::Kbd(responses) => {
+            let tx =
+                kbd.lock().await.remove(prompt_id).ok_or_else(|| {
+                    format!("no pending keyboard-interactive prompt: {prompt_id}")
+                })?;
+            let _ = tx.send(responses);
+            Ok(())
+        }
+        AuthReply::Passphrase(passphrase) => {
+            let tx = pass
+                .lock()
+                .await
+                .remove(prompt_id)
+                .ok_or_else(|| format!("no pending passphrase prompt: {prompt_id}"))?;
+            let _ = tx.send(passphrase);
+            Ok(())
+        }
+    }
+}
+
+/// 交互式认证提示回调，按 sessionId 归属外层会话，经 CoreEvent 发给 UI 或 WS 薄壳。
 #[derive(Clone)]
 pub struct Prompter {
     pub session_id: String,
-    pub out_tx: mpsc::UnboundedSender<Message>,
+    pub event_tx: mpsc::UnboundedSender<CoreEvent>,
     pub hostkey_waiters: HostKeyWaiters,
     pub kbd_waiters: KbdWaiters,
     pub pass_waiters: PassWaiters,
 }
 
 impl Prompter {
-    fn send_event(&self, name: &str, data: serde_json::Value) {
-        let _ = self.out_tx.send(Message::Text(protocol::event(name, data).into()));
-    }
-
     pub async fn ask_host_key(
         &self,
         host: &str,
@@ -51,29 +92,27 @@ impl Prompter {
         algorithm: &str,
         changed: bool,
     ) -> HostKeyDecision {
-        let prompt_id = next_prompt_id(&self.session_id, "hk");
+        let id = next_prompt_id(&self.session_id, "hk");
         let (tx, rx) = oneshot::channel();
-        self.hostkey_waiters.lock().await.insert(prompt_id.clone(), tx);
-
-        self.send_event(
-            "hostkey.verify",
-            serde_json::json!({
-                "id": prompt_id,
-                "sessionId": self.session_id,
-                "host": host,
-                "port": port,
-                "fingerprint": fingerprint,
-                "algorithm": algorithm,
-                "known": false,
-                "changed": changed,
-            }),
-        );
-
+        self.hostkey_waiters.lock().await.insert(id.clone(), tx);
+        let _ = self.event_tx.send(CoreEvent::HostKeyPrompt {
+            id: id.clone(),
+            session_id: self.session_id.clone(),
+            host: host.to_string(),
+            port,
+            fingerprint: fingerprint.to_string(),
+            algorithm: algorithm.to_string(),
+            known: false,
+            changed,
+        });
         match tokio::time::timeout(Duration::from_secs(120), rx).await {
             Ok(Ok(decision)) => decision,
             _ => {
-                self.hostkey_waiters.lock().await.remove(&prompt_id);
-                HostKeyDecision { accept: false, remember: false }
+                self.hostkey_waiters.lock().await.remove(&id);
+                HostKeyDecision {
+                    accept: false,
+                    remember: false,
+                }
             }
         }
     }
@@ -84,52 +123,38 @@ impl Prompter {
         instructions: &str,
         prompts: &[(String, bool)],
     ) -> Option<Vec<String>> {
-        let prompt_id = next_prompt_id(&self.session_id, "kbd");
+        let id = next_prompt_id(&self.session_id, "kbd");
         let (tx, rx) = oneshot::channel();
-        self.kbd_waiters.lock().await.insert(prompt_id.clone(), tx);
-
-        let items: Vec<serde_json::Value> = prompts
-            .iter()
-            .map(|(text, echo)| serde_json::json!({"prompt": text, "echo": *echo}))
-            .collect();
-        self.send_event(
-            "auth.kbdinteractive",
-            serde_json::json!({
-                "id": prompt_id,
-                "sessionId": self.session_id,
-                "name": name,
-                "instructions": instructions,
-                "prompts": items,
-            }),
-        );
-
+        self.kbd_waiters.lock().await.insert(id.clone(), tx);
+        let _ = self.event_tx.send(CoreEvent::KbdPrompt {
+            id: id.clone(),
+            session_id: self.session_id.clone(),
+            name: name.to_string(),
+            instructions: instructions.to_string(),
+            prompts: prompts.to_vec(),
+        });
         match tokio::time::timeout(Duration::from_secs(180), rx).await {
             Ok(Ok(responses)) => responses,
             _ => {
-                self.kbd_waiters.lock().await.remove(&prompt_id);
+                self.kbd_waiters.lock().await.remove(&id);
                 None
             }
         }
     }
 
     pub async fn ask_passphrase(&self, hint: &str) -> Option<String> {
-        let prompt_id = next_prompt_id(&self.session_id, "pass");
+        let id = next_prompt_id(&self.session_id, "pass");
         let (tx, rx) = oneshot::channel();
-        self.pass_waiters.lock().await.insert(prompt_id.clone(), tx);
-
-        self.send_event(
-            "auth.passphrase",
-            serde_json::json!({
-                "id": prompt_id,
-                "sessionId": self.session_id,
-                "prompt": hint,
-            }),
-        );
-
+        self.pass_waiters.lock().await.insert(id.clone(), tx);
+        let _ = self.event_tx.send(CoreEvent::PassphrasePrompt {
+            id: id.clone(),
+            session_id: self.session_id.clone(),
+            prompt: hint.to_string(),
+        });
         match tokio::time::timeout(Duration::from_secs(180), rx).await {
             Ok(Ok(pass)) => pass.filter(|s| !s.is_empty()),
             _ => {
-                self.pass_waiters.lock().await.remove(&prompt_id);
+                self.pass_waiters.lock().await.remove(&id);
                 None
             }
         }
@@ -140,11 +165,8 @@ pub struct SessionHandler {
     pub prompter: Prompter,
     pub host: String,
     pub port: u16,
-    /// StrictHostKeyChecking=no 时不校验主机密钥
     pub strict_host_key: bool,
-    /// UserKnownHostsFile；None 用引擎默认 ~/.ssh/known_hosts
     pub known_hosts_path: Option<PathBuf>,
-    /// 远端转发端口 → 本地目标映射（键：`tcp:<port>` / `unix:<path>`）
     pub remote_forwards: crate::tunnels::ForwardTable,
 }
 
@@ -172,7 +194,9 @@ impl Handler for SessionHandler {
                 crate::tunnels::handle_forwarded_channel(channel, target);
             }
             None => {
-                reply.reject(russh::ChannelOpenFailure::AdministrativelyProhibited).await;
+                reply
+                    .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                    .await;
             }
         }
         Ok(())
@@ -196,7 +220,9 @@ impl Handler for SessionHandler {
                 crate::tunnels::handle_forwarded_channel(channel, target);
             }
             None => {
-                reply.reject(russh::ChannelOpenFailure::AdministrativelyProhibited).await;
+                reply
+                    .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                    .await;
             }
         }
         Ok(())
@@ -211,8 +237,12 @@ impl Handler for SessionHandler {
         }
 
         let key = server_public_key.public_key();
-        let (known, changed) =
-            hostkeys::check_at(self.known_hosts_path.as_deref(), &self.host, self.port, &key);
+        let (known, changed) = hostkeys::check_at(
+            self.known_hosts_path.as_deref(),
+            &self.host,
+            self.port,
+            &key,
+        );
         if known {
             return Ok(true);
         }
@@ -227,12 +257,10 @@ impl Handler for SessionHandler {
         if decision.accept && decision.remember {
             let default_path = hostkeys::known_hosts_path().ok();
             let target = self.known_hosts_path.as_ref().or(default_path.as_ref());
-            if let Some(path) = target {
-                if let Err(err) =
-                    hostkeys::remember_at(path, &self.host, self.port, &key, changed)
-                {
-                    tracing::warn!(error = %err, host = %self.host, "记录主机密钥失败");
-                }
+            if let Some(path) = target
+                && let Err(err) = hostkeys::remember_at(path, &self.host, self.port, &key, changed)
+            {
+                tracing::warn!(error = %err, host = %self.host, "记录主机密钥失败");
             }
         }
         Ok(decision.accept)

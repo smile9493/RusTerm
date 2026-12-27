@@ -51,15 +51,11 @@ pub fn error_response(id: Option<Value>, code: i32, message: &str) -> String {
     })
 }
 
-/// 引擎主动推送给前端的事件消息
 pub fn event(name: &str, data: Value) -> String {
     json!({"event": name, "data": data}).to_string()
 }
 
 fn serialize(resp: Response) -> String {
-    serde_json::to_string(&resp).unwrap_or_else(|_| {
-        format!(
-            "{{\"id\":null,\"error\":{{\"code\":{INTERNAL_ERROR},\"message\":\"serialize failed\"}}}}"
-        )
-    })
+    serde_json::to_string(&resp)
+        .unwrap_or_else(|_| format!("{{\"id\":null,\"error\":{{\"code\":{INTERNAL_ERROR},\"message\":\"serialize failed\"}}}}"))
 }

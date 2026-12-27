@@ -1,28 +1,19 @@
-//! RusTerm SSH / SFTP / 隧道核心库。
-//!
-//! M0 仅验证 `russh`（ring 后端）在 MSVC 下无需 CMake/NASM 即可编译；
-//! M1 从 `engine/src` 抽取去 WS 化的连接与通道管理实现。
+//! RusTerm SSH / SFTP / 隧道核心库：进程内类型化 API，不依赖 WebSocket / tungstenite。
 
-pub use russh;
+pub mod auth;
+pub mod commands;
+pub mod context;
+pub mod handler;
+pub mod hostkeys;
+pub mod proxy_cmd;
+pub mod session;
+pub mod sftp;
+pub mod ssh;
+pub mod stats;
+pub mod tunnels;
+pub mod types;
 
-/// 核心引擎句柄占位。M1 将承载后台 Tokio Runtime 与事件 channel。
-#[derive(Debug, Default)]
-pub struct CoreHandle;
+mod handle;
 
-impl CoreHandle {
-    /// 创建核心句柄占位实例。
-    pub fn new() -> Self {
-        Self
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn core_handle_placeholder_constructs() {
-        let _handle = CoreHandle::new();
-        let _config = russh::client::Config::default();
-    }
-}
+pub use handle::CoreHandle;
+pub use types::{AuthReply, CoreCommand, CoreEvent};

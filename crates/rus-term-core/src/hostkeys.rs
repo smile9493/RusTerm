@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use data_encoding::BASE64_MIME;
 use hmac::{Hmac, KeyInit, Mac};
-use russh::keys::known_hosts::learn_known_hosts_path;
 use russh::keys::PublicKey;
+use russh::keys::known_hosts::learn_known_hosts_path;
 use sha1::Sha1;
 
 /// 与 russh 内部 std::env::home_dir() 完全一致：Windows 用 USERPROFILE，Unix 用 HOME。
@@ -26,6 +26,9 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 pub fn known_hosts_path() -> anyhow::Result<PathBuf> {
+    if let Some(custom) = std::env::var_os("RUS_TERM_KNOWN_HOSTS").filter(|s| !s.is_empty()) {
+        return Ok(PathBuf::from(custom));
+    }
     let home = home_dir().context("no home directory for known_hosts")?;
     Ok(home.join(".ssh").join("known_hosts"))
 }
@@ -53,7 +56,10 @@ fn hash_matches(entry: &str, target: &str) -> bool {
     let Some((salt_b64, hash_b64)) = rest.split_once('|') else {
         return false;
     };
-    let (Ok(salt), Ok(hash)) = (BASE64_MIME.decode(salt_b64.as_bytes()), BASE64_MIME.decode(hash_b64.as_bytes())) else {
+    let (Ok(salt), Ok(hash)) = (
+        BASE64_MIME.decode(salt_b64.as_bytes()),
+        BASE64_MIME.decode(hash_b64.as_bytes()),
+    ) else {
         return false;
     };
     Hmac::<Sha1>::new_from_slice(&salt)
@@ -96,12 +102,7 @@ fn drop_host_lines(path: &Path, host: &str, port: u16) -> io::Result<usize> {
 }
 
 /// 检查指定（或默认）known_hosts：返回 (known, changed)
-pub fn check_at(
-    path: Option<&Path>,
-    host: &str,
-    port: u16,
-    key: &PublicKey,
-) -> (bool, bool) {
+pub fn check_at(path: Option<&Path>, host: &str, port: u16, key: &PublicKey) -> (bool, bool) {
     match path {
         Some(p) => match russh::keys::check_known_hosts_path(host, port, key, p) {
             Ok(true) => (true, false),
@@ -143,7 +144,10 @@ mod tests {
 
     #[test]
     fn parses_plain_and_marked_hostspecs() {
-        assert_eq!(line_hostspec("example.com ssh-ed25519 AAAA"), Some("example.com"));
+        assert_eq!(
+            line_hostspec("example.com ssh-ed25519 AAAA"),
+            Some("example.com")
+        );
         assert_eq!(
             line_hostspec("[example.com]:2222 ssh-ed25519 AAAA"),
             Some("[example.com]:2222")

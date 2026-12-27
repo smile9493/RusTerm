@@ -7,9 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use russh::server::{Auth, ChannelOpenHandle, Config as ServerConfig, Handler, Server};
-use russh::keys::{Algorithm, PrivateKey, PublicKey};
 use russh::ChannelId;
+use russh::keys::{Algorithm, PrivateKey, PublicKey};
+use russh::server::{Auth, ChannelOpenHandle, Config as ServerConfig, Handler, Server};
 use serde_json::{Value, json};
 use tokio::io::AsyncBufReadExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -241,7 +241,9 @@ impl russh::server::Server for DemoServer {
     }
 }
 
-pub async fn start_ssh_server(mode: AuthMode) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+pub async fn start_ssh_server(
+    mode: AuthMode,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
     let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();
     let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
@@ -308,8 +310,14 @@ pub fn write_key_pair(dir: &Path, name: &str, pass: Option<&str>) -> (PathBuf, P
     let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
     let pub_key = key.public_key().clone();
     let openssh = match pass {
-        Some(p) => key.encrypt(&mut rand::rng(), p).unwrap().to_openssh(russh::keys::ssh_key::LineEnding::LF).unwrap(),
-        None => key.to_openssh(russh::keys::ssh_key::LineEnding::LF).unwrap(),
+        Some(p) => key
+            .encrypt(&mut rand::rng(), p)
+            .unwrap()
+            .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+            .unwrap(),
+        None => key
+            .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+            .unwrap(),
     };
     let path = dir.join(name);
     std::fs::write(&path, openssh.as_bytes()).unwrap();
@@ -317,9 +325,7 @@ pub fn write_key_pair(dir: &Path, name: &str, pass: Option<&str>) -> (PathBuf, P
 }
 
 pub struct WsTest {
-    ws: tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<TcpStream>,
-    >,
+    ws: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
     next_id: u64,
     responses: HashMap<String, Value>,
     pub events: Vec<Value>,
@@ -333,7 +339,9 @@ pub struct WsTest {
 impl WsTest {
     pub async fn connect(port: u16, token: &str) -> Self {
         let url = format!("ws://127.0.0.1:{port}/?token={token}");
-        let (ws, _) = tokio_tungstenite::connect_async(&url).await.expect("ws connect");
+        let (ws, _) = tokio_tungstenite::connect_async(&url)
+            .await
+            .expect("ws connect");
         Self {
             ws,
             next_id: 1,
@@ -353,25 +361,46 @@ impl WsTest {
             self.kbd_seen.push(data.clone());
             if let Some((_, answers)) = self.kbd_script.pop_front() {
                 let id = data["id"].as_str().unwrap_or("").to_string();
-                let _ = self.ws.send(Message::Text(json!({
-                    "id": format!("r-{}", id), "method": "auth.kbdinteractive.respond",
-                    "params": {"id": id, "responses": answers},
-                }).to_string().into())).await;
+                let _ = self
+                    .ws
+                    .send(Message::Text(
+                        json!({
+                            "id": format!("r-{}", id), "method": "auth.kbdinteractive.respond",
+                            "params": {"id": id, "responses": answers},
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await;
             }
         } else if name == "auth.passphrase" {
             if let Some(pass) = self.pass_script.pop_front() {
                 let id = data["id"].as_str().unwrap_or("").to_string();
-                let _ = self.ws.send(Message::Text(json!({
-                    "id": format!("r-{}", id), "method": "auth.passphrase.respond",
-                    "params": {"id": id, "passphrase": pass},
-                }).to_string().into())).await;
+                let _ = self
+                    .ws
+                    .send(Message::Text(
+                        json!({
+                            "id": format!("r-{}", id), "method": "auth.passphrase.respond",
+                            "params": {"id": id, "passphrase": pass},
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await;
             }
         } else if name == "hostkey.verify" {
             let id = data["id"].as_str().unwrap_or("").to_string();
-            let _ = self.ws.send(Message::Text(json!({
-                "id": format!("r-{}", id), "method": "hostkey.respond",
-                "params": {"id": id, "accept": true, "remember": false},
-            }).to_string().into())).await;
+            let _ = self
+                .ws
+                .send(Message::Text(
+                    json!({
+                        "id": format!("r-{}", id), "method": "hostkey.respond",
+                        "params": {"id": id, "accept": true, "remember": false},
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await;
         }
         self.events.push(msg);
     }
@@ -383,7 +412,11 @@ impl WsTest {
                 let msg: Value = serde_json::from_str(&text).unwrap();
                 if msg.get("event").is_some() {
                     self.handle_event(msg).await;
-                } else if let Some(id) = msg.get("id").and_then(|i| i.as_str().map(str::to_string).or_else(|| i.as_u64().map(|n| n.to_string()))) {
+                } else if let Some(id) = msg.get("id").and_then(|i| {
+                    i.as_str()
+                        .map(str::to_string)
+                        .or_else(|| i.as_u64().map(|n| n.to_string()))
+                }) {
                     self.responses.insert(id, msg);
                 }
                 true
@@ -437,7 +470,10 @@ impl WsTest {
     }
 
     pub fn event_names(&self) -> Vec<String> {
-        self.events.iter().filter_map(|e| e["event"].as_str().map(str::to_string)).collect()
+        self.events
+            .iter()
+            .filter_map(|e| e["event"].as_str().map(str::to_string))
+            .collect()
     }
 
     pub async fn close(self) {
