@@ -1,357 +1,204 @@
-//! SSH 认证与主机密钥确认弹窗：基于 `gpui-component` 模态对话框，经 `CoreCommand` 回填结果。
+//! 串行弹窗队列：并行恢复多个标签时密码、主机密钥、2FA、私钥口令与 tmux 选择依次弹出。
+//! 弹窗 UI 构建见 `dialogs_modals.rs`，统一从此模块重导出。
 
-use gpui_kit::component::WindowExt;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::dialog::{Dialog, DialogContent};
-use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::{
-    App, AppContext, Entity, FontWeight, Hsla, IntoElement, ParentElement, Styled, Window, div, px,
-};
+use std::collections::VecDeque;
+
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::dialog::DialogId;
+use gpui_kit::{App, Window};
+use rus_term_core::CoreHandle;
 use rus_term_core::types::AuthReply;
-use rus_term_core::{CoreCommand, CoreHandle};
+use rus_term_view_logic::tmux::TmuxSessionEntry;
 
-use crate::theme::{AppTheme, color};
+pub use crate::dialogs_modals::{
+    ClosedCallback, HostKeyDialogData, KbdDialogData, reply_auth, reply_hostkey,
+};
 
-/// 主机密钥确认弹窗数据。
-pub struct HostKeyDialogData {
-    pub id: String,
-    pub host: String,
-    pub port: u16,
-    pub fingerprint: String,
-    pub algorithm: String,
-    pub changed: bool,
+pub enum QueuedPrompt {
+    HostKey {
+        key: String,
+        data: HostKeyDialogData,
+    },
+    Kbd {
+        key: String,
+        data: KbdDialogData,
+    },
+    Passphrase {
+        key: String,
+        id: String,
+        prompt: String,
+    },
+    TmuxPick {
+        pane_id: String,
+        target_name: String,
+        sessions: Vec<TmuxSessionEntry>,
+        tx: tokio::sync::oneshot::Sender<Option<String>>,
+    },
 }
 
-/// keyboard-interactive 弹窗数据。
-pub struct KbdDialogData {
-    pub id: String,
-    pub name: String,
-    pub instructions: String,
-    pub prompts: Vec<(String, bool)>,
-}
-
-/// 打开主机密钥确认弹窗：展示算法与 SHA256 指纹，支持接受/拒绝与记住写入 `known_hosts`。
-pub fn open_hostkey_dialog(
-    core: CoreHandle,
-    theme: &AppTheme,
-    dark: bool,
-    data: HostKeyDialogData,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let HostKeyDialogData {
-        id,
-        host,
-        port,
-        fingerprint,
-        algorithm,
-        changed,
-    } = data;
-    let pal = theme.palette(dark).clone();
-    let mono = theme.mono_font.clone();
-    window.open_dialog(cx, move |d: Dialog, _window, _cx| {
-        let prompt_id_refuse = id.clone();
-        let prompt_id_once = id.clone();
-        let prompt_id_ok = id.clone();
-        let core_refuse = core.clone();
-        let core_once = core.clone();
-        let core_ok = core.clone();
-        d.title(if changed {
-            "主机密钥已变更（风险警告）"
-        } else {
-            "确认 SSH 主机密钥"
-        })
-        .w(px(520.))
-        .overlay_closable(false)
-        .content({
-            let host = host.clone();
-            let fingerprint = fingerprint.clone();
-            let algorithm = algorithm.clone();
-            let pal = pal.clone();
-            let mono = mono.clone();
-            move |content: DialogContent, _window, _cx| {
-                let mut c = content
-                    .child(info_row(
-                        "服务器".into(),
-                        format!("{host}:{port}"),
-                        color(&pal.ink2),
-                        &mono,
-                    ))
-                    .child(info_row(
-                        "密钥算法".into(),
-                        algorithm.clone(),
-                        color(&pal.ink2),
-                        &mono,
-                    ))
-                    .child(info_row(
-                        "SHA256 指纹".into(),
-                        fingerprint.clone(),
-                        color(&pal.ink),
-                        &mono,
-                    ));
-                if changed {
-                    c = c.child(
-                        div()
-                            .mt(px(6.))
-                            .p(px(8.))
-                            .rounded(px(4.))
-                            .bg(color(&pal.hover))
-                            .text_xs()
-                            .text_color(color(&pal.danger))
-                            .child(
-                                "警告：该主机密钥与 known_hosts 中已保存的不一致，请核实后再信任！",
-                            ),
-                    );
-                }
-                c
+impl QueuedPrompt {
+    pub fn matches_pane(&self, pane_id: &str) -> bool {
+        match self {
+            Self::HostKey { key, .. } | Self::Kbd { key, .. } | Self::Passphrase { key, .. } => {
+                key == pane_id || key.starts_with(&format!("{pane_id}:"))
             }
-        })
-        .footer(
-            div()
-                .flex()
-                .justify_end()
-                .gap_2()
-                .child(
-                    Button::new("hk-reject")
-                        .label("拒绝连接")
-                        .outline()
-                        .on_click(move |_, window, cx| {
-                            send_hostkey(&core_refuse, &prompt_id_refuse, false, false);
-                            window.close_dialog(cx);
-                        }),
-                )
-                .child(
-                    Button::new("hk-accept-once")
-                        .label("仅本次信任")
-                        .outline()
-                        .on_click(move |_, window, cx| {
-                            send_hostkey(&core_once, &prompt_id_once, true, false);
-                            window.close_dialog(cx);
-                        }),
-                )
-                .child(
-                    Button::new("hk-accept-remember")
-                        .label("信任并记住")
-                        .primary()
-                        .on_click(move |_, window, cx| {
-                            send_hostkey(&core_ok, &prompt_id_ok, true, true);
-                            window.close_dialog(cx);
-                        }),
-                ),
-        )
-    });
+            Self::TmuxPick { pane_id: id, .. } => id == pane_id,
+        }
+    }
+
+    fn same_request(&self, other: &QueuedPrompt) -> bool {
+        match (self, other) {
+            (Self::HostKey { data: a, .. }, Self::HostKey { data: b, .. }) => a.id == b.id,
+            (Self::Kbd { data: a, .. }, Self::Kbd { data: b, .. }) => a.id == b.id,
+            (Self::Passphrase { id: a, .. }, Self::Passphrase { id: b, .. }) => a == b,
+            (Self::TmuxPick { pane_id: a, .. }, Self::TmuxPick { pane_id: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+
+    fn detached_copy(&self) -> Self {
+        match self {
+            Self::HostKey { key, data } => Self::HostKey {
+                key: key.clone(),
+                data: data.clone(),
+            },
+            Self::Kbd { key, data } => Self::Kbd {
+                key: key.clone(),
+                data: data.clone(),
+            },
+            Self::Passphrase { key, id, prompt } => Self::Passphrase {
+                key: key.clone(),
+                id: id.clone(),
+                prompt: prompt.clone(),
+            },
+            Self::TmuxPick {
+                pane_id,
+                target_name,
+                sessions,
+                ..
+            } => Self::TmuxPick {
+                pane_id: pane_id.clone(),
+                target_name: target_name.clone(),
+                sessions: sessions.clone(),
+                tx: tokio::sync::oneshot::channel().0,
+            },
+        }
+    }
 }
 
-/// 打开 keyboard-interactive 多轮问答弹窗（2FA / 动态口令）。
-pub fn open_kbd_dialog(
+pub struct DialogQueue {
+    pending: VecDeque<QueuedPrompt>,
+    active: Option<QueuedPrompt>,
+    active_dialog_id: Option<DialogId>,
+}
+
+impl Default for DialogQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DialogQueue {
+    pub fn new() -> Self {
+        Self {
+            pending: VecDeque::new(),
+            active: None,
+            active_dialog_id: None,
+        }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub fn push_unique(&mut self, item: QueuedPrompt) {
+        if self.active.as_ref().is_some_and(|q| q.same_request(&item)) {
+            return;
+        }
+        if self.pending.iter().any(|q| q.same_request(&item)) {
+            return;
+        }
+        self.pending.push_back(item);
+    }
+
+    /// 移除指定窗格尚未展示的排队项并回复取消；若正显示该窗格弹窗则关闭并取消，返回剩余项是否非空。
+    pub fn remove_for_pane(&mut self, pane_id: &str) -> Vec<QueuedPrompt> {
+        let mut cancelled = Vec::new();
+        self.pending.retain(|item| {
+            if item.matches_pane(pane_id) {
+                cancelled.push(item.detached_copy());
+                false
+            } else {
+                true
+            }
+        });
+        cancelled
+    }
+
+    /// 关闭当前活跃的指定窗格弹窗（由 ShellView 在持有 Window 时调用）。
+    pub fn close_active_for_pane(
+        &mut self,
+        pane_id: &str,
+        core: &CoreHandle,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|q| q.matches_pane(pane_id))
+        {
+            if let Some(id) = self.active_dialog_id.take() {
+                window.close_dialog_by_id(id, cx);
+            }
+            self.on_closed(core);
+        }
+    }
+
+    pub fn pop_next(&mut self) -> Option<QueuedPrompt> {
+        let next = self.pending.pop_front()?;
+        self.active = Some(next.detached_copy());
+        Some(next)
+    }
+
+    /// 关闭当前弹窗时兜底取消尚未回复的核心请求，然后推进队列。
+    pub fn on_closed(&mut self, core: &CoreHandle) -> bool {
+        if let Some(active) = self.active.take() {
+            cancel_queued_prompt(core, active);
+        }
+        self.active_dialog_id = None;
+        !self.pending.is_empty()
+    }
+
+    pub fn set_active_dialog_id(&mut self, id: DialogId) {
+        self.active_dialog_id = Some(id);
+    }
+}
+
+/// 回复尚未完成的认证/主机密钥请求；若 waiter 已被按钮消费则核心静默忽略，幂等安全。
+pub fn cancel_queued_prompt(core: &CoreHandle, item: QueuedPrompt) {
+    match item {
+        QueuedPrompt::HostKey { data, .. } => {
+            reply_hostkey(core, &data.id, false, false);
+        }
+        QueuedPrompt::Kbd { data, .. } => {
+            reply_auth(core, &data.id, AuthReply::Kbd(None));
+        }
+        QueuedPrompt::Passphrase { id, .. } => {
+            reply_auth(core, &id, AuthReply::Passphrase(None));
+        }
+        QueuedPrompt::TmuxPick { tx, .. } => drop(tx),
+    }
+}
+
+pub fn present_queued_prompt(
+    item: QueuedPrompt,
     core: CoreHandle,
-    theme: &AppTheme,
+    theme: &crate::theme::AppTheme,
     dark: bool,
-    data: KbdDialogData,
     window: &mut Window,
     cx: &mut App,
-) {
-    let KbdDialogData {
-        id,
-        name,
-        instructions,
-        prompts,
-    } = data;
-    let pal = theme.palette(dark).clone();
-    let fields: Vec<(Entity<InputState>, String)> = prompts
-        .into_iter()
-        .map(|(label, masked)| {
-            let label_for_state = label.clone();
-            let entity = cx.new(|cx| {
-                let mut s = InputState::new(window, cx).placeholder(label_for_state);
-                if masked {
-                    s = s.masked(true);
-                }
-                s
-            });
-            (entity, label)
-        })
-        .collect();
-    window.open_dialog(cx, move |d: Dialog, _window, _cx| {
-        let title = if name.is_empty() {
-            "二次认证".to_string()
-        } else {
-            name.clone()
-        };
-        let id_cancel = id.clone();
-        let id_ok = id.clone();
-        let core_cancel = core.clone();
-        let core_ok = core.clone();
-        d.title(title)
-            .w(px(480.))
-            .overlay_closable(false)
-            .content({
-                let instructions = instructions.clone();
-                let fields = fields.clone();
-                let pal = pal.clone();
-                move |content: DialogContent, _window, _cx| {
-                    let mut c = content;
-                    if !instructions.is_empty() {
-                        c = c.child(
-                            div()
-                                .mb(px(8.))
-                                .text_xs()
-                                .text_color(color(&pal.ink2))
-                                .child(instructions.clone()),
-                        );
-                    }
-                    for (entity, label) in &fields {
-                        c = c.child(
-                            div()
-                                .mb(px(8.))
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(color(&pal.ink))
-                                        .child(label.clone()),
-                                )
-                                .child(Input::new(entity)),
-                        );
-                    }
-                    c
-                }
-            })
-            .footer(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(Button::new("kbd-cancel").label("取消").outline().on_click(
-                        move |_, window, cx| {
-                            send_auth_reply(&core_cancel, &id_cancel, AuthReply::Kbd(None));
-                            window.close_dialog(cx);
-                        },
-                    ))
-                    .child(Button::new("kbd-ok").label("确定").primary().on_click({
-                        let fields = fields.clone();
-                        move |_, window, cx| {
-                            let answers: Vec<String> = fields
-                                .iter()
-                                .map(|(e, _)| e.read(cx).value().to_string())
-                                .collect();
-                            send_auth_reply(&core_ok, &id_ok, AuthReply::Kbd(Some(answers)));
-                            window.close_dialog(cx);
-                        }
-                    })),
-            )
-    });
-}
-
-/// 打开加密私钥口令输入弹窗。
-pub fn open_passphrase_dialog(
-    core: CoreHandle,
-    theme: &AppTheme,
-    dark: bool,
-    id: String,
-    prompt: String,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let pal = theme.palette(dark).clone();
-    let field = cx.new(|cx| {
-        InputState::new(window, cx)
-            .placeholder("输入私钥口令")
-            .masked(true)
-    });
-    window.open_dialog(cx, move |d: Dialog, _window, _cx| {
-        let id_cancel = id.clone();
-        let id_ok = id.clone();
-        let core_cancel = core.clone();
-        let core_ok = core.clone();
-        d.title("私钥已加密")
-            .w(px(460.))
-            .overlay_closable(false)
-            .content({
-                let prompt = prompt.clone();
-                let field = field.clone();
-                let pal = pal.clone();
-                move |content: DialogContent, _window, _cx| {
-                    content.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(color(&pal.ink2))
-                                    .child(prompt.clone()),
-                            )
-                            .child(Input::new(&field).mask_toggle()),
-                    )
-                }
-            })
-            .footer(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(Button::new("pass-cancel").label("取消").outline().on_click(
-                        move |_, window, cx| {
-                            send_auth_reply(&core_cancel, &id_cancel, AuthReply::Passphrase(None));
-                            window.close_dialog(cx);
-                        },
-                    ))
-                    .child(
-                        Button::new("pass-ok")
-                            .label("解锁并连接")
-                            .primary()
-                            .on_click({
-                                let field = field.clone();
-                                move |_, window, cx| {
-                                    let pass = field.read(cx).value().to_string();
-                                    send_auth_reply(
-                                        &core_ok,
-                                        &id_ok,
-                                        AuthReply::Passphrase(Some(pass)),
-                                    );
-                                    window.close_dialog(cx);
-                                }
-                            }),
-                    ),
-            )
-    });
-}
-
-fn info_row(label: String, value: String, fg: Hsla, mono: &str) -> impl IntoElement + use<> {
-    let mono = mono.to_string();
-    div()
-        .mb(px(6.))
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(div().text_xs().text_color(fg).child(label))
-        .child(
-            div()
-                .font_family(mono)
-                .text_sm()
-                .text_color(fg)
-                .font_weight(FontWeight::MEDIUM)
-                .child(value),
-        )
-}
-
-fn send_hostkey(core: &CoreHandle, id: &str, accept: bool, remember: bool) {
-    let _ = core.try_send(CoreCommand::RespondHostKey {
-        prompt_id: id.to_string(),
-        accept,
-        remember,
-        reply: tokio::sync::oneshot::channel().0,
-    });
-}
-
-fn send_auth_reply(core: &CoreHandle, id: &str, reply_to_auth: AuthReply) {
-    let _ = core.try_send(CoreCommand::RespondAuth {
-        prompt_id: id.to_string(),
-        reply_to_auth,
-        reply: tokio::sync::oneshot::channel().0,
-    });
+    closed_cb: ClosedCallback,
+) -> DialogId {
+    crate::dialogs_modals::present_queued_prompt(item, core, theme, dark, window, cx, closed_cb)
 }

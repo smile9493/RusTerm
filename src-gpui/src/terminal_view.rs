@@ -16,6 +16,8 @@ use crate::terminal_element::{
 use crate::theme::{AppTheme, color};
 
 /// 单个终端面板实体（实现 `EntityInputHandler` 由 `terminal_ime.rs` 提供）。
+type ActivatePaneCallback = std::rc::Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>;
+
 pub struct TerminalView {
     pub focus_handle: FocusHandle,
     pub term: TermHandle,
@@ -27,6 +29,8 @@ pub struct TerminalView {
     pub grid_bounds: Bounds<Pixels>,
     pub core: CoreHandle,
     pub dark: bool,
+    pub on_activated: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    pub on_activate_pane: Option<ActivatePaneCallback>,
     dragging_selection: bool,
 }
 
@@ -43,6 +47,8 @@ impl TerminalView {
             grid_bounds: Bounds::new(Point::default(), size(px(800.), px(500.))),
             core,
             dark: false,
+            on_activated: None,
+            on_activate_pane: None,
             dragging_selection: false,
         }
     }
@@ -53,9 +59,18 @@ impl TerminalView {
 
     pub fn on_pty_opened(&mut self, session_id: String, cx: &mut Context<Self>) {
         self.pending_session_id = None;
-        self.session_id = Some(session_id);
+        self.session_id = Some(session_id.clone());
         self.ime_marked = None;
+        let _ = self.core.pty_resize(
+            &session_id,
+            u32::from(self.grid_size.cols),
+            u32::from(self.grid_size.rows),
+        );
         cx.notify();
+    }
+
+    pub fn title(&self) -> &str {
+        self.term.title()
     }
 
     pub fn clear_session(&mut self) {
@@ -150,6 +165,12 @@ impl TerminalView {
     }
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(cb) = &self.on_activated {
+            cb();
+        }
+        if let Some(cb) = &self.on_activate_pane {
+            cb(window, cx);
+        }
         self.focus_handle.focus(window, cx);
         self.clear_ime_marked();
         if ev.button != GpuiMouseButton::Left {

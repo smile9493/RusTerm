@@ -6497,7 +6497,9 @@ name = "rus-term-desktop"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytes",
  "embed-resource",
+ "futures-util",
  "gpui-base",
  "gpui-component",
  "gpui-kit",
@@ -6509,6 +6511,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -6548,8 +6551,12 @@ version = "0.1.0"
 name = "rus-term-view-logic"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.3.4",
  "serde",
  "serde_json",
+ "thiserror 2.0.24",
+ "tracing",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

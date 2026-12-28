@@ -549,6 +549,12 @@ impl EventListener for EventProxy {
 
 ### M2：侧栏连接、标签、分屏与 tmux 接回（预计 4–5 天）
 
+> **状态（2026-12-28）：已完成并通过验收。**
+> - `rus-term-view-logic` 新增 `model.rs`、`split_layout.rs`、`tabs_model.rs`、`workspace.rs`、`tmux.rs`、`storage.rs`（纯逻辑无 GPUI 依赖），覆盖分屏树比例 0.15–0.85 钳制、几何导航、序列化往返、tmux 脚本生成、工作区脱敏与原子写入。
+> - 原生 UI 拆分为 `shell.rs` + `shell/`（标签/窗格/侧栏回调/工作区恢复/断线重连）、`sidebar` / `right_toolbar` 面板、`tabs.rs`、`split_view.rs`（含分隔线拖动 overlay 与最大化）、`dialogs_modals.rs`（连接编辑、tmux 多会话选择、确认框）、`tmux_flow.rs`（启动命令 / tmux auto·create 探测 / 会话名固化接回 / 无 tmux 回退）。
+> - 修复「信任并记住」后主线程卡死：根因是 `start_pane_boot` 在已持有 `ShellView` 可变借用的调用栈里再次 `weak.update(cx, ...)` 触发 GPUI EntityMap 二次租借 panic；改为直接传 `&mut ShellView` 解析启动配置。同时修复右键菜单同步开弹窗被 `PopupMenu::dismiss` 立即关闭、tmux 选择弹窗「新建」按钮未写入选择值的问题。
+> - 自动化与实机验收：`cargo test --workspace --features rus-term-core/test-server` 全绿，`cargo clippy --workspace --all-targets --features rus-term-core/test-server -- -D warnings` 零告警；Windows 实机非侵入式 E2E（仅 `PostMessageW` 后台投递鼠标/键盘消息，不移动物理光标、不抢前台）38/38 通过（侧栏增删改查/克隆/搜索、信任主机密钥、启动命令、4 窗格共享连接、分割线拖动与钳制、最大化/还原、tmux 弹窗、重启恢复）；另在真实 OpenSSH + tmux 3.5a 环境完成接回冒烟验证。
+
 **任务清单**
 1. `rus-term-view-logic` 完成 `model.rs`（`Profile`/`TunnelSpec`/元数据字段）、`split_layout.rs`、`tmux.rs` 及高覆盖率单测（直接对照现有 TS 单测/行为写用例）。
 2. 左侧连接栏：分组显示、搜索过滤（名称/主机/用户名/标签/国家码）、国旗 emoji、单击复用已有标签（断开则原地重连）、`Ctrl+点击` 或右键「新建标签打开」、右键菜单（连接 / 新标签连接 / 编辑 / 克隆 / 删除确认）、「+ 新建连接」编辑表单弹窗。
