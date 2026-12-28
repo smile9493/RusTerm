@@ -137,6 +137,38 @@ impl CoreHandle {
         })
     }
 
+    pub async fn sftp_connect(
+        &self,
+        params: crate::sftp::SftpConnectParams,
+    ) -> Result<crate::sftp::SftpConnectResult, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(CoreCommand::SftpConnect { params, reply: tx })?;
+        await_reply(rx).await
+    }
+
+    pub async fn sftp_disconnect(&self, id: &str) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(CoreCommand::SftpDisconnect {
+            id: id.to_string(),
+            reply: tx,
+        })?;
+        await_reply(rx).await
+    }
+
+    pub async fn sftp_list(
+        &self,
+        id: &str,
+        path: &str,
+    ) -> Result<crate::sftp::SftpListResult, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(CoreCommand::SftpList {
+            id: id.to_string(),
+            path: path.to_string(),
+            reply: tx,
+        })?;
+        await_reply(rx).await
+    }
+
     pub async fn exec(
         &self,
         id: &str,
