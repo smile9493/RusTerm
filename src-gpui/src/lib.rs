@@ -18,6 +18,7 @@ mod terminal_ime;
 mod terminal_view;
 mod theme;
 mod tmux_flow;
+pub(crate) mod vault_bridge;
 
 use std::path::PathBuf;
 

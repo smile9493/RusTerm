@@ -1,6 +1,8 @@
 //! 原生多会话工作区主视图 `ShellView`：组合侧栏、标签条、二叉树分屏终端、弹窗队列、
 //! 工作区持久化、tmux 启动流程与断线自动重连。
 
+mod chrome;
+mod legacy_import_ui;
 mod persistence;
 mod sessions;
 mod splits;
@@ -10,17 +12,14 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gpui_kit::component::TitleBar;
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogId;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, SharedString, Styled, Window, div, px,
+    AnyWindowHandle, App, AppContext, Context, Entity, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, Render, Styled, Window, div, px,
 };
 use rus_term_core::{CoreEvent, CoreHandle};
-use rus_term_view_logic::model::{AppSettings, ConnectionProfile, TabTitleMode};
-use rus_term_view_logic::split_layout::{NavDir, SplitDir};
+use rus_term_view_logic::model::{AppSettings, ConnectionProfile};
 use rus_term_view_logic::storage::{DataPaths, DebouncedStorage, StoredConnection};
 use rus_term_view_logic::tabs_model::{TabModel, TabsModel};
 
@@ -30,9 +29,8 @@ use crate::dialogs::{
     present_queued_prompt,
 };
 use crate::panels::sidebar::{SidebarState, render_sidebar};
-use crate::session_controller::{PanePhase, SessionController};
+use crate::session_controller::SessionController;
 use crate::split_resize_overlay::{BoundsCell, DragSlot, new_bounds_cell, new_drag_slot};
-use crate::tabs::{TabEntry, render_tab_bar};
 use crate::terminal_view::TerminalView;
 use crate::theme::{AppTheme, color};
 
@@ -60,6 +58,10 @@ pub struct ShellView {
     pub status: String,
     pub error: Option<String>,
     pub reconnecting_tabs: HashSet<String>,
+    pub vault_locked: bool,
+    pub passphrase_cache: HashMap<String, String>,
+    pub import_overlay: Option<legacy_import_ui::ImportOverlayState>,
+    pub import_dir_input: Option<gpui_kit::Entity<gpui_kit::component::input::InputState>>,
 }
 
 impl ShellView {
@@ -127,6 +129,10 @@ impl ShellView {
             status: "就绪".into(),
             error,
             reconnecting_tabs: HashSet::new(),
+            vault_locked: false,
+            passphrase_cache: HashMap::new(),
+            import_overlay: None,
+            import_dir_input: None,
         };
         view.ensure_terminals_for_existing_tabs(cx);
         let restored: Vec<(String, Vec<String>, HashMap<String, String>)> = view
@@ -396,292 +402,6 @@ impl ShellView {
         });
     }
 
-    fn title_bar(
-        &self,
-        pal: &rus_term_view_logic::Palette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        TitleBar::new()
-            .h(px(44.))
-            .bg(color(&pal.layer_strong))
-            .border_b_1()
-            .border_color(color(&pal.stroke_strong))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new("toggle-sidebar")
-                            .label(if self.sidebar_visible {
-                                "侧栏 ◀"
-                            } else {
-                                "侧栏 ▶"
-                            })
-                            .compact()
-                            .ghost()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.sidebar_visible = !this.sidebar_visible;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_sm()
-                            .text_color(color(&pal.ink))
-                            .child("RusTerm"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(color(&pal.ink3))
-                            .child("原生多会话工作区"),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new("toggle-quick-bar")
-                            .label("快速连接")
-                            .compact()
-                            .outline()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.connect_bar_visible = !this.connect_bar_visible;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("toggle-auto-reconnect")
-                            .label(if self.settings.auto_reconnect {
-                                "自动重连：开"
-                            } else {
-                                "自动重连：关"
-                            })
-                            .compact()
-                            .outline()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.settings.auto_reconnect = !this.settings.auto_reconnect;
-                                this.persist_settings_now();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("toggle-title-mode")
-                            .label(match self.settings.tab_title_mode {
-                                TabTitleMode::Osc => "标题：OSC",
-                                TabTitleMode::Profile => "标题：连接名",
-                            })
-                            .compact()
-                            .outline()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.settings.tab_title_mode = match this.settings.tab_title_mode {
-                                    TabTitleMode::Osc => TabTitleMode::Profile,
-                                    TabTitleMode::Profile => TabTitleMode::Osc,
-                                };
-                                this.persist_settings_now();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("split-row-btn")
-                            .label("左右分屏")
-                            .compact()
-                            .outline()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.split_active_pane(SplitDir::Row, window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("split-col-btn")
-                            .label("上下分屏")
-                            .compact()
-                            .outline()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.split_active_pane(SplitDir::Col, window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("toggle-theme")
-                            .label(if self.dark { "浅色" } else { "深色" })
-                            .compact()
-                            .outline()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.dark = !this.dark;
-                                this.settings.theme_mode =
-                                    Some(if this.dark { "dark" } else { "light" }.into());
-                                this.persist_settings_now();
-                                cx.notify();
-                            })),
-                    ),
-            )
-    }
-
-    fn tab_strip_bar(
-        &self,
-        pal: &rus_term_view_logic::Palette,
-        cx: &mut Context<Self>,
-    ) -> gpui_kit::AnyElement {
-        let entries: Vec<TabEntry> = self
-            .tabs
-            .tabs
-            .iter()
-            .map(|t| {
-                let connected = self.controller.is_tab_connected(&t.id);
-                let connecting = self
-                    .controller
-                    .tabs
-                    .get(&t.id)
-                    .is_some_and(|tc| tc.connecting);
-                let osc = t.osc_titles.get(&t.active_pane_key).cloned().or_else(|| {
-                    self.terminals
-                        .get(&t.active_pane_key)
-                        .map(|term| term.read(cx).title().to_string())
-                });
-                TabEntry {
-                    id: t.id.clone(),
-                    profile_name: t.profile.name.clone(),
-                    custom_title: t.custom_title.clone(),
-                    group_tag: t.group_tag.clone(),
-                    osc_title: osc,
-                    connected,
-                    connecting,
-                }
-            })
-            .collect();
-        let actions = self.tab_actions(cx);
-        div()
-            .h(px(36.))
-            .w_full()
-            .flex()
-            .items_center()
-            .bg(color(&pal.layer_strong))
-            .border_b_1()
-            .border_color(color(&pal.stroke))
-            .child(div().flex_1().min_w(px(0.)).h_full().child(render_tab_bar(
-                &entries,
-                self.tabs.active_tab_id().as_deref(),
-                self.settings.tab_title_mode,
-                self.settings.tab_group_tags,
-                pal,
-                actions,
-            )))
-            .into_any_element()
-    }
-
-    fn status_bar(&self, pal: &rus_term_view_logic::Palette, cx: &App) -> impl IntoElement {
-        let active = self.tabs.active_tab();
-        let mut size_text = String::from("80×24");
-        let mut rtt_text = String::from("RTT -");
-        let mut state_text = String::from("未连接");
-        if let Some(tab) = active {
-            if let Some(term) = self.terminals.get(&tab.active_pane_key) {
-                let g = term.read(cx).grid_size;
-                size_text = format!("{}×{}", g.cols, g.rows);
-            }
-            if let Some(p) = self.controller.panes.get(&tab.active_pane_key) {
-                state_text = match &p.phase {
-                    PanePhase::Open => "已连接".into(),
-                    PanePhase::Connecting => "连接中…".into(),
-                    PanePhase::Disconnected(_) => "已断线".into(),
-                    PanePhase::Exited => "Shell 已退出".into(),
-                    PanePhase::Failed(_) => "连接失败".into(),
-                };
-            }
-            let rtt = self
-                .controller
-                .panes
-                .get(&tab.active_pane_key)
-                .and_then(|p| p.rtt_ms)
-                .or_else(|| self.controller.tabs.get(&tab.id).and_then(|t| t.rtt_ms));
-            if let Some(r) = rtt {
-                rtt_text = format!("RTT {r} ms");
-            }
-        }
-        let left = self.error.clone().unwrap_or_else(|| self.status.clone());
-        div()
-            .h(px(28.))
-            .px(px(14.))
-            .flex()
-            .items_center()
-            .justify_between()
-            .border_t_1()
-            .border_color(color(&pal.stroke))
-            .bg(color(&pal.layer))
-            .text_xs()
-            .text_color(color(&pal.ink3))
-            .child(div().child(SharedString::from(left)))
-            .child(div().child(format!(
-                "{state_text} · {size_text} · {rtt_text} · {} 标签",
-                self.tabs.tabs.len()
-            )))
-    }
-
-    fn handle_workspace_key(
-        &mut self,
-        ev: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if window.has_active_dialog(cx) {
-            return;
-        }
-        let k = ev.keystroke.key.as_str();
-        let m = ev.keystroke.modifiers;
-        if m.control && m.shift {
-            match k {
-                "d" => {
-                    cx.stop_propagation();
-                    self.split_active_pane(SplitDir::Row, window, cx);
-                    return;
-                }
-                "e" => {
-                    cx.stop_propagation();
-                    self.split_active_pane(SplitDir::Col, window, cx);
-                    return;
-                }
-                "t" => {
-                    cx.stop_propagation();
-                    self.reopen_closed_tab(window, cx);
-                    return;
-                }
-                "b" => {
-                    cx.stop_propagation();
-                    self.sidebar_visible = !self.sidebar_visible;
-                    cx.notify();
-                    return;
-                }
-                _ => {}
-            }
-        }
-        if m.control && !m.alt && k == "tab" {
-            cx.stop_propagation();
-            self.cycle_tab(if m.shift { -1 } else { 1 }, window, cx);
-            return;
-        }
-        if m.alt && !m.control {
-            let nav = match k {
-                "left" => Some(NavDir::Left),
-                "right" => Some(NavDir::Right),
-                "up" => Some(NavDir::Up),
-                "down" => Some(NavDir::Down),
-                _ => None,
-            };
-            if let Some(dir) = nav {
-                cx.stop_propagation();
-                self.navigate_active_pane(dir, window, cx);
-                return;
-            }
-            if k == "enter" {
-                cx.stop_propagation();
-                self.toggle_maximize_active(cx);
-            }
-        }
-    }
-
     pub fn save_all_now(&mut self) {
         self.storage.flush_now();
         let _ = self.persist_connections_now();
@@ -695,6 +415,44 @@ impl ShellView {
             .iter()
             .find(|c| c.profile.id.as_deref() == Some(profile_id))
             .map(|c| c.profile.clone())
+    }
+
+    pub fn is_shell_locked(&self) -> bool {
+        self.vault_locked
+    }
+
+    pub fn profile_has_stored_password(&self, profile: &ConnectionProfile) -> bool {
+        crate::vault_bridge::profile_has_resolved_auth(
+            &self.paths.root,
+            &self.stored_connections,
+            profile,
+            None,
+            !self.vault_locked,
+        )
+    }
+
+    pub fn resolved_auth_for(
+        &self,
+        profile: &ConnectionProfile,
+    ) -> rus_term_core::auth::AuthParams {
+        let runtime_pass = if self.vault_locked {
+            None
+        } else {
+            self.controller.secret_for(profile)
+        };
+        let mut resolved = crate::vault_bridge::resolve_secrets(
+            &self.paths.root,
+            &self.stored_connections,
+            profile,
+            self.passphrase_cache
+                .get(&profile.stable_id())
+                .map(String::as_str),
+            !self.vault_locked,
+        );
+        resolved.password = runtime_pass
+            .map(|s| zeroize::Zeroizing::new(s.to_string()))
+            .or(resolved.password);
+        crate::vault_bridge::auth_params_with_vault(profile, None, &resolved)
     }
 
     pub(crate) fn close_pane_internal(&mut self, pane_id: &str, cx: &mut Context<Self>) {
@@ -731,10 +489,17 @@ impl Render for ShellView {
         let show_quick = self.connect_bar_visible;
         let show_sidebar = self.sidebar_visible;
 
-        let mut root = div()
+        let body = if show_sidebar {
+            render_sidebar(&self.sidebar, &sidebar_input, cx)
+        } else {
+            div().w(px(0.)).into_any_element()
+        };
+        let workspace_area = self.render_workspace_body(&pal, cx);
+        let mut root_with_body = div()
+            .relative()
+            .size_full()
             .flex()
             .flex_col()
-            .size_full()
             .bg(color(&pal.window_bg))
             .text_color(color(&pal.ink))
             .font_family(theme.sans_font.clone())
@@ -752,29 +517,26 @@ impl Render for ShellView {
             let on_submit = cx.listener(|this, _, window, cx| {
                 this.quick_connect_new_tab(window, cx);
             });
-            let quick_bar: gpui_kit::AnyElement = connect_bar_entity.read(cx).render_bar(
+            let quick_bar = connect_bar_entity.read(cx).render_bar(
                 &theme,
                 dark,
                 connecting_any,
                 on_toggle_auth,
                 on_submit,
             );
-            root = root.child(quick_bar);
+            root_with_body = root_with_body.child(quick_bar);
         }
-        let body = if show_sidebar {
-            render_sidebar(&self.sidebar, &sidebar_input, cx)
-        } else {
-            div().w(px(0.)).into_any_element()
-        };
-        let workspace_area = self.render_workspace_body(&pal, cx);
-        root.child(
-            div()
-                .flex_1()
-                .min_h(px(0.))
-                .flex()
-                .child(body)
-                .child(div().flex_1().min_w(px(0.)).h_full().child(workspace_area)),
-        )
-        .child(self.status_bar(&pal, cx))
+        root_with_body
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .flex()
+                    .child(body)
+                    .child(div().flex_1().min_w(px(0.)).h_full().child(workspace_area)),
+            )
+            .child(self.status_bar(&pal, cx))
+            .children(self.render_import_overlay(cx))
+            .into_any_element()
     }
 }

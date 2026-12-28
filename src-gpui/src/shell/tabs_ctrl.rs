@@ -8,8 +8,9 @@ use rus_term_view_logic::model::{AuthKind, ConnectionProfile, new_uuid_v4};
 use rus_term_view_logic::tabs_model::TabModel;
 
 use crate::dialogs_extra::{
-    ConfirmDialogSpec, ProfileEditorOptions, RenameDialogSpec, open_confirm_dialog,
-    open_profile_editor_dialog, open_rename_dialog, open_secret_input_dialog,
+    ConfirmDialogSpec, ProfileEditorOptions, ProfileEditorVaultData, ProfileSecretBinding,
+    RenameDialogSpec, open_confirm_dialog, open_profile_editor_with_vault, open_rename_dialog,
+    open_secret_input_dialog,
 };
 use crate::panels::sidebar::{EntryConnState, SidebarCallbacks, SidebarRenderInput};
 use crate::tabs::TabRenderActions;
@@ -284,23 +285,17 @@ impl ShellView {
             delete,
             new_profile,
             toggle_group,
-            import_hint: Self::sidebar_import_hint_callback(),
+            import_hint: Self::sidebar_import_hint_callback(cx.weak_entity()),
         }
     }
 
-    fn sidebar_import_hint_callback() -> crate::panels::sidebar::WindowCallback {
+    fn sidebar_import_hint_callback(
+        weak: gpui_kit::WeakEntity<ShellView>,
+    ) -> crate::panels::sidebar::WindowCallback {
         Arc::new(move |window: &mut Window, cx: &mut App| {
-            open_confirm_dialog(
-                ConfirmDialogSpec {
-                    title: "旧版凭据迁移说明",
-                    message: "M2 支持直接使用私钥路径、Agent 与自动认证连接；旧版凭据库密文/密码的自动导入将在 M3 凭据库中提供。当前可在连接编辑弹窗输入密码临时连接（仅存内存）。",
-                    confirm_label: "知道了",
-                    danger: false,
-                },
-                Arc::new(|_| {}),
-                window,
-                cx,
-            );
+            if let Some(view) = weak.upgrade() {
+                view.update(cx, |this, cx| this.open_legacy_import_overlay(window, cx));
+            }
         })
     }
 
@@ -349,6 +344,7 @@ impl ShellView {
             && profile.auth_kind == AuthKind::Password
             && secret.as_deref().is_none_or(str::is_empty)
             && self.controller.secret_for(&profile).is_none()
+            && !self.profile_has_stored_password(&profile)
         {
             self.prompt_for_new_tab(profile, None, window, cx);
             return;
@@ -411,6 +407,7 @@ impl ShellView {
                 .controller
                 .secret_for(&profile)
                 .is_none_or(str::is_empty)
+            && !self.profile_has_stored_password(&profile)
         {
             self.prompt_for_new_tab(profile, Some(tab_id.to_string()), window, cx);
             return;
@@ -447,7 +444,7 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) {
         let existing = profile_id.and_then(|id| self.profile_by_id(id));
-        let has_secret_ref = existing
+        let raw_fields = existing
             .as_ref()
             .and_then(|p| p.id.as_deref())
             .and_then(|id| {
@@ -455,28 +452,61 @@ impl ShellView {
                     .iter()
                     .find(|c| c.profile.id.as_deref() == Some(id))
             })
-            .is_some_and(|s| {
-                s.raw_field("secretId").is_some() || s.raw_field("secretEnc").is_some()
+            .map(|s| {
+                (
+                    s.raw_field("secretId"),
+                    s.raw_field("passphraseId"),
+                    s.raw_field("privateKeyId"),
+                    s.raw_field("secretEnc"),
+                )
             });
+        let as_str = |v: Option<&serde_json::Value>| {
+            v.and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let (init_secret, init_pp, init_key, has_secret_ref) =
+            raw_fields.map_or((None, None, None, false), |(a, b, c, d)| {
+                (
+                    as_str(a),
+                    as_str(b),
+                    as_str(c),
+                    a.is_some() || b.is_some() || c.is_some() || d.is_some(),
+                )
+            });
+        let data_dir = self.paths.root.clone();
         let weak = cx.weak_entity();
         let win = self.window_handle;
-        let on_saved = Arc::new(
-            move |profile: ConnectionProfile, pass: Option<String>, cx: &mut App| {
-                let prof = profile.clone();
+        let on_saved_refs: crate::dialogs_extra::ProfileWithRefsSavedCallback = Arc::new(
+            move |profile: ConnectionProfile, binding: ProfileSecretBinding, cx: &mut App| {
                 update_in_window(&weak, win, cx, move |this, _window, cx| {
-                    this.upsert_profile(prof.clone(), pass.clone());
+                    if this.vault_locked {
+                        this.status = "锁屏状态下禁止修改凭据绑定".into();
+                        cx.notify();
+                        return;
+                    }
+                    this.upsert_profile_with_binding(profile, binding, true);
                     cx.notify();
                 });
             },
         );
-        open_profile_editor_dialog(
+        let vd = ProfileEditorVaultData {
+            credentials: rus_term_vault::list_credential_summaries(&data_dir).unwrap_or_default(),
+            keys: rus_term_vault::list_keys(&data_dir).unwrap_or_default(),
+            initial_secret_id: init_secret,
+            initial_passphrase_id: init_pp,
+            initial_key_id: init_key,
+            save_to_vault_default: !self.vault_locked,
+            on_saved_refs,
+        };
+        open_profile_editor_with_vault(
             ProfileEditorOptions {
                 theme: self.theme.clone(),
                 dark: self.dark,
                 existing,
                 has_secret_ref,
             },
-            on_saved,
+            vd,
             window,
             cx,
         );

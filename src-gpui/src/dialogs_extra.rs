@@ -12,8 +12,21 @@ use rus_term_view_logic::model::{AuthKind, ConnectionProfile, EnvLevel, TmuxMode
 
 use crate::theme::{AppTheme, color};
 
-pub type ProfileSavedCallback =
-    Arc<dyn Fn(ConnectionProfile, Option<String>, &mut App) + Send + Sync>;
+/// 连接保存后的凭据引用变更（由 `ShellView` 写入 `connections.json` raw 字段）。
+#[derive(Clone, Default)]
+pub struct ProfileSecretBinding {
+    pub secret_id: Option<String>,
+    pub passphrase_id: Option<String>,
+    pub private_key_id: Option<String>,
+    pub clear_secret: bool,
+    pub clear_passphrase: bool,
+    pub clear_key: bool,
+    pub save_new_password: Option<String>,
+    pub save_new_passphrase: Option<String>,
+}
+
+pub type ProfileWithRefsSavedCallback =
+    Arc<dyn Fn(ConnectionProfile, ProfileSecretBinding, &mut App) + Send + Sync>;
 
 pub struct ProfileEditorFields {
     pub name: Entity<InputState>,
@@ -31,6 +44,12 @@ pub struct ProfileEditorFields {
     pub tmux_mode: TmuxMode,
     pub env_prod: bool,
     pub password: Entity<InputState>,
+    pub passphrase: Entity<InputState>,
+    pub secret_id: Option<String>,
+    pub passphrase_id: Option<String>,
+    pub private_key_id: Option<String>,
+    pub save_password_to_vault: bool,
+    pub save_passphrase_to_vault: bool,
 }
 
 impl ProfileEditorFields {
@@ -124,7 +143,25 @@ impl ProfileEditorFields {
             auth_kind: p.auth_kind,
             tmux_mode: p.tmux_mode,
             env_prod: p.env_level == Some(EnvLevel::Prod),
-            password: mk_input(String::new(), "仅内存缓存，不写盘", true, window, cx),
+            password: mk_input(
+                String::new(),
+                "留空则使用已绑定的共享密码",
+                true,
+                window,
+                cx,
+            ),
+            passphrase: mk_input(
+                String::new(),
+                "输入私钥口令，或绑定已存口令",
+                true,
+                window,
+                cx,
+            ),
+            secret_id: None,
+            passphrase_id: None,
+            private_key_id: None,
+            save_password_to_vault: true,
+            save_passphrase_to_vault: true,
         }
     }
 
@@ -262,31 +299,70 @@ pub struct ProfileEditorOptions {
     pub has_secret_ref: bool,
 }
 
-pub fn open_profile_editor_dialog(
+pub struct ProfileEditorVaultData {
+    pub credentials: Vec<rus_term_vault::CredentialSummary>,
+    pub keys: Vec<rus_term_vault::KeyMeta>,
+    pub initial_secret_id: Option<String>,
+    pub initial_passphrase_id: Option<String>,
+    pub initial_key_id: Option<String>,
+    pub save_to_vault_default: bool,
+    pub on_saved_refs: ProfileWithRefsSavedCallback,
+}
+
+pub fn open_profile_editor_with_vault(
     opts: ProfileEditorOptions,
-    on_saved: ProfileSavedCallback,
+    vault_data: ProfileEditorVaultData,
     window: &mut Window,
     cx: &mut App,
 ) {
     let pal = opts.theme.palette(opts.dark).clone();
-    let fields = cx.new(|cx| ProfileEditorFields::new(opts.existing.as_ref(), window, cx));
-    let base = opts.existing.clone();
-    let hint_text = opts.has_secret_ref.then(|| {
-        "该连接关联旧版凭据库引用：M3 提供自动解锁；M2 可在上方临时输入密码或直接选私钥/Agent。"
-            .to_string()
+    let fields = cx.new(|cx| {
+        let mut f = ProfileEditorFields::new(opts.existing.as_ref(), window, cx);
+        f.secret_id = vault_data.initial_secret_id.clone();
+        f.passphrase_id = vault_data.initial_passphrase_id.clone();
+        f.private_key_id = vault_data.initial_key_id.clone();
+        f.save_password_to_vault = vault_data.save_to_vault_default;
+        f.save_passphrase_to_vault = vault_data.save_to_vault_default;
+        f
     });
+    let base = opts.existing.clone();
+    let vault_data = Arc::new(vault_data);
+    let hint_text = opts
+        .has_secret_ref
+        .then(|| "该连接已关联保管库凭据：连接、分屏与重连会自动读取已保存秘密。".to_string());
     window.open_dialog(cx, move |d: Dialog, _window, _cx| {
         let error_slot = Arc::new(Mutex::new(None::<String>));
         let err_body = error_slot.clone();
         let f_body = fields.clone();
         let base_for_submit = base.clone();
-        let saved_for_submit = on_saved.clone();
+        let vd_for_submit = vault_data.clone();
         let fields_for_cb = fields.clone();
         let submit: Rc<dyn Fn(&mut App) -> bool> = Rc::new(move |app: &mut App| {
             let f_read = fields_for_cb.read(app);
             match f_read.build(base_for_submit.as_ref(), app) {
                 Ok((profile, pass)) => {
-                    saved_for_submit(profile, pass, app);
+                    let binding = ProfileSecretBinding {
+                        secret_id: f_read.secret_id.clone(),
+                        passphrase_id: f_read.passphrase_id.clone(),
+                        private_key_id: f_read.private_key_id.clone(),
+                        clear_secret: f_read.secret_id.is_none() && pass.is_none(),
+                        clear_passphrase: f_read.passphrase_id.is_none()
+                            && f_read.passphrase.read(app).value().is_empty(),
+                        clear_key: f_read.private_key_id.is_none()
+                            && !f_read.private_key.read(app).value().trim().is_empty(),
+                        save_new_password: if f_read.save_password_to_vault {
+                            pass.clone()
+                        } else {
+                            None
+                        },
+                        save_new_passphrase: if f_read.save_passphrase_to_vault {
+                            let pp = f_read.passphrase.read(app).value().to_string();
+                            (!pp.is_empty()).then_some(pp)
+                        } else {
+                            None
+                        },
+                    };
+                    (vd_for_submit.on_saved_refs)(profile, binding, app);
                     true
                 }
                 Err(e) => {
@@ -311,8 +387,17 @@ pub fn open_profile_editor_dialog(
         .content({
             let pal_c = pal.clone();
             let hint_c = hint_text.clone();
+            let vd_c = vault_data.clone();
             move |content: DialogContent, _window, cx| {
-                profile_form(content, &pal_c, &f_body, &err_body, hint_c.as_deref(), cx)
+                profile_form_vault(
+                    content,
+                    &pal_c,
+                    &f_body,
+                    &err_body,
+                    hint_c.as_deref(),
+                    &vd_c,
+                    cx,
+                )
             }
         })
         .footer(
@@ -379,13 +464,18 @@ fn profile_form(
             Input::new(&f.country_code).into_any_element(),
         ))
         .child(auth_mode_buttons(fields, f, pal));
-    if f.auth_kind == AuthKind::Password {
+    if f.auth_kind == AuthKind::Password || f.auth_kind == AuthKind::Auto {
         form = form.child(form_item(
-            "连接密码（仅当前进程内存缓存，不落盘）",
+            "连接密码（勾选下方「入库」可加密保存）",
             Input::new(&f.password).mask_toggle().into_any_element(),
             pal,
         ));
     }
+    form = form.child(form_item(
+        "私钥口令（加密私钥时填写）",
+        Input::new(&f.passphrase).mask_toggle().into_any_element(),
+        pal,
+    ));
     form = form
         .child(form_item(
             "私钥路径（可选，Key 认证必填）",
@@ -427,6 +517,188 @@ fn profile_form(
         );
     }
     content.child(form)
+}
+
+fn profile_form_vault(
+    mut content: DialogContent,
+    pal: &rus_term_view_logic::Palette,
+    fields: &Entity<ProfileEditorFields>,
+    err_slot: &Arc<Mutex<Option<String>>>,
+    hint: Option<&str>,
+    vd: &Arc<ProfileEditorVaultData>,
+    cx: &mut App,
+) -> DialogContent {
+    content = profile_form(content, pal, fields, err_slot, hint, cx);
+    let mut vault_box = div().flex().flex_col().gap_2().child(
+        div()
+            .text_xs()
+            .font_weight(gpui_kit::FontWeight::BOLD)
+            .text_color(color(&pal.ink2))
+            .child("凭据库绑定（密码 / 私钥 / 私钥口令）"),
+    );
+    vault_box = vault_box.child(render_secret_ref_row(
+        fields,
+        vd,
+        CredentialRefKind::Password,
+        pal,
+        cx,
+    ));
+    vault_box = vault_box.child(render_secret_ref_row(
+        fields,
+        vd,
+        CredentialRefKind::PrivateKey,
+        pal,
+        cx,
+    ));
+    vault_box = vault_box.child(render_secret_ref_row(
+        fields,
+        vd,
+        CredentialRefKind::Passphrase,
+        pal,
+        cx,
+    ));
+    content.child(div().child(vault_box).into_any_element())
+}
+
+#[derive(Clone, Copy)]
+enum CredentialRefKind {
+    Password,
+    PrivateKey,
+    Passphrase,
+}
+
+fn render_secret_ref_row(
+    fields: &Entity<ProfileEditorFields>,
+    vd: &Arc<ProfileEditorVaultData>,
+    kind: CredentialRefKind,
+    pal: &rus_term_view_logic::Palette,
+    cx: &App,
+) -> gpui_kit::AnyElement {
+    let f = fields.read(cx);
+    let (label, bound_name, items): (&str, Option<String>, Vec<(String, String)>) = match kind {
+        CredentialRefKind::Password => (
+            "密码",
+            f.secret_id.as_ref().and_then(|id| {
+                vd.credentials
+                    .iter()
+                    .find(|c| &c.id == id && c.kind == rus_term_vault::CredentialKind::Password)
+                    .map(|c| c.name.clone())
+            }),
+            vd.credentials
+                .iter()
+                .filter(|c| c.kind == rus_term_vault::CredentialKind::Password)
+                .map(|c| {
+                    (
+                        c.id.clone(),
+                        format!("{} (被 {} 处引用)", c.name, c.used_by.len()),
+                    )
+                })
+                .collect(),
+        ),
+        CredentialRefKind::PrivateKey => (
+            "密钥库私钥",
+            f.private_key_id.as_ref().and_then(|id| {
+                vd.keys
+                    .iter()
+                    .find(|k| &k.id == id)
+                    .map(|k| format!("{} ({})", k.name, k.algorithm))
+            }),
+            vd.keys
+                .iter()
+                .map(|k| {
+                    (
+                        k.id.clone(),
+                        format!(
+                            "{} [{}] {}",
+                            k.name,
+                            k.algorithm,
+                            if k.encrypted { "加密" } else { "无口令" }
+                        ),
+                    )
+                })
+                .collect(),
+        ),
+        CredentialRefKind::Passphrase => (
+            "私钥口令",
+            f.passphrase_id.as_ref().and_then(|id| {
+                vd.credentials
+                    .iter()
+                    .find(|c| &c.id == id && c.kind == rus_term_vault::CredentialKind::Passphrase)
+                    .map(|c| c.name.clone())
+            }),
+            vd.credentials
+                .iter()
+                .filter(|c| c.kind == rus_term_vault::CredentialKind::Passphrase)
+                .map(|c| (c.id.clone(), c.name.to_string()))
+                .collect(),
+        ),
+    };
+    let mut row = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p_2()
+        .rounded_md()
+        .bg(color(&pal.layer));
+    row = row.child(
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(div().text_xs().text_color(color(&pal.ink)).child(format!(
+                "{label}：{}",
+                bound_name.unwrap_or_else(|| "未绑定共享凭据".into())
+            )))
+            .child(
+                Button::new(format!("clear-ref-{label}"))
+                    .label("解绑")
+                    .compact()
+                    .ghost()
+                    .on_click({
+                        let fields = fields.clone();
+                        move |_, _window, cx| {
+                            fields.update(cx, |f, fcx| {
+                                match kind {
+                                    CredentialRefKind::Password => {
+                                        f.secret_id = None;
+                                    }
+                                    CredentialRefKind::PrivateKey => {
+                                        f.private_key_id = None;
+                                    }
+                                    CredentialRefKind::Passphrase => {
+                                        f.passphrase_id = None;
+                                    }
+                                }
+                                fcx.notify();
+                            });
+                        }
+                    }),
+            ),
+    );
+    for (id, text) in items.into_iter().take(8) {
+        row = row.child(
+            Button::new(format!("pick-{label}-{id}"))
+                .label(text)
+                .compact()
+                .outline()
+                .on_click({
+                    let fields = fields.clone();
+                    move |_, _window, cx| {
+                        fields.update(cx, |f, fcx| {
+                            match kind {
+                                CredentialRefKind::Password => f.secret_id = Some(id.clone()),
+                                CredentialRefKind::PrivateKey => {
+                                    f.private_key_id = Some(id.clone())
+                                }
+                                CredentialRefKind::Passphrase => f.passphrase_id = Some(id.clone()),
+                            }
+                            fcx.notify();
+                        });
+                    }
+                }),
+        );
+    }
+    row.into_any_element()
 }
 
 fn form_item(

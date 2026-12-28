@@ -7,6 +7,49 @@ use rus_term_view_logic::storage::{
 
 use super::ShellView;
 
+fn set_or_clear(
+    raw: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    id: &Option<String>,
+    clear: bool,
+) {
+    if let Some(id) = id.as_ref().filter(|s| !s.is_empty()) {
+        raw.insert(key.to_string(), serde_json::Value::String(id.clone()));
+    } else if clear {
+        raw.remove(key);
+    }
+}
+
+fn apply_binding_to_raw(
+    raw: &mut serde_json::Map<String, serde_json::Value>,
+    binding: &crate::dialogs_extra::ProfileSecretBinding,
+) {
+    let apply_refs = !binding.clear_secret
+        || binding.secret_id.is_some()
+        || binding.private_key_id.is_some()
+        || binding.passphrase_id.is_some();
+    if binding.secret_id.is_some() || binding.clear_secret {
+        set_or_clear(raw, "secretId", &binding.secret_id, true);
+    } else if !apply_refs && binding.private_key_id.is_none() {
+        // 纯私钥编辑不动密码绑定
+    }
+    set_or_clear(
+        raw,
+        "privateKeyId",
+        &binding.private_key_id,
+        binding.clear_key,
+    );
+    if binding.private_key_id.is_some() {
+        raw.remove("privateKeyPath");
+    }
+    set_or_clear(
+        raw,
+        "passphraseId",
+        &binding.passphrase_id,
+        binding.clear_passphrase,
+    );
+}
+
 impl ShellView {
     pub fn schedule_persist_workspace(&self) {
         let ws = self.tabs.to_workspace_state();
@@ -36,26 +79,70 @@ impl ShellView {
         Ok(())
     }
 
-    /// 保存或更新连接配置。凭据引用字段（secretId/privateKeyId 等）保留原 raw 对象；克隆则生成新 UUID 且不复制凭据。
-    pub fn upsert_profile(&mut self, profile: ConnectionProfile, secret: Option<String>) -> String {
+    pub fn upsert_profile_with_binding(
+        &mut self,
+        profile: ConnectionProfile,
+        mut binding: crate::dialogs_extra::ProfileSecretBinding,
+        apply_explicit_refs: bool,
+    ) -> String {
         let mut p = profile.sanitized().unwrap_or(profile);
         let pid = p.id.clone().unwrap_or_else(new_uuid_v4);
         p.id = Some(pid.clone());
-        if let Some(sec) = secret.filter(|s| !s.is_empty()) {
-            self.controller.cache_secret(&p.stable_id(), sec);
+        let root = self.paths.root.clone();
+        if !self.vault_locked {
+            if let Some(sec) = binding
+                .save_new_password
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                && let Ok(c) = rus_term_vault::upsert_credential(
+                    &root,
+                    None,
+                    &format!("{} 的密码", p.name),
+                    rus_term_vault::CredentialKind::Password,
+                    sec,
+                )
+            {
+                binding.secret_id = Some(c.id);
+                self.controller
+                    .cache_secret(&p.stable_id(), sec.to_string());
+            }
+            if let Some(pp) = binding
+                .save_new_passphrase
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                && let Ok(c) = rus_term_vault::upsert_credential(
+                    &root,
+                    None,
+                    &format!("{} 的私钥口令", p.name),
+                    rus_term_vault::CredentialKind::Passphrase,
+                    pp,
+                )
+            {
+                binding.passphrase_id = Some(c.id);
+                self.passphrase_cache.insert(p.stable_id(), pp.to_string());
+            }
         }
         if let Some(existing) = self
             .stored_connections
             .iter_mut()
             .find(|c| c.profile.id.as_deref() == Some(pid.as_str()))
         {
-            let merged = existing.with_profile(p.clone());
+            let mut merged = existing
+                .with_profile(p.clone())
+                .with_raw_entry("secretEnc", None)
+                .with_raw_entry("passphraseEnc", None);
+            if apply_explicit_refs {
+                for k in ["secretId", "privateKeyId", "passphraseId", "privateKeyPath"] {
+                    merged = merged.with_raw_entry(k, None);
+                }
+                apply_binding_to_raw(merged.raw_mut(), &binding);
+            }
             *existing = merged;
-        } else {
-            if let Ok(json) = serde_json::to_value(&p)
-                && let Some(obj) = json.as_object().cloned()
-                && let Some(stored) = StoredConnection::from_raw(obj)
-            {
+        } else if let Ok(json) = serde_json::to_value(&p)
+            && let Some(mut obj) = json.as_object().cloned()
+        {
+            apply_binding_to_raw(&mut obj, &binding);
+            if let Some(stored) = StoredConnection::from_raw(obj) {
                 self.stored_connections.push(stored);
             }
         }

@@ -87,7 +87,7 @@ impl ShellView {
         else {
             return;
         };
-        let secret = self.controller.secret_for(&profile).map(str::to_string);
+        let auth = self.resolved_auth_for(&profile);
         let (cid, generation, need_connect) = self.controller.ensure_tab_connection(tab_id, None);
         self.controller.pending_close_panes.remove(new_pane);
         let pty_id = self
@@ -102,11 +102,8 @@ impl ShellView {
         let pid = new_pane.to_string();
         cx.spawn(async move |_this, app| {
             if need_connect {
-                let params = crate::session_controller::build_conn_open_params(
-                    &cid,
-                    &profile,
-                    secret.as_deref(),
-                );
+                let params =
+                    crate::session_controller::build_conn_open_params(&cid, &profile, auth.clone());
                 if let Err(err) = core.connection_open(params).await {
                     let _ = weak.update(app, |this, cx| {
                         this.status = format!("分屏连接失败：{err}");
@@ -117,13 +114,8 @@ impl ShellView {
                     return;
                 }
             }
-            let params = crate::session_controller::build_pane_pty_params(
-                &cid,
-                &profile,
-                secret.as_deref(),
-                cols,
-                rows,
-            );
+            let params =
+                crate::session_controller::build_pane_pty_params(&cid, &profile, auth, cols, rows);
             match core.pty_open(&pty_id, params).await {
                 Ok(info) => {
                     let _ = weak.update(app, |this, cx| {

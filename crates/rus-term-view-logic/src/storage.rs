@@ -106,6 +106,26 @@ impl StoredConnection {
         self.raw.get(key)
     }
 
+    pub fn raw_object(&self) -> &Map<String, Value> {
+        &self.raw
+    }
+
+    pub fn raw_mut(&mut self) -> &mut Map<String, Value> {
+        &mut self.raw
+    }
+
+    pub fn with_raw_entry(mut self, key: &str, value: Option<Value>) -> Self {
+        match value {
+            Some(v) => {
+                self.raw.insert(key.to_string(), v);
+            }
+            None => {
+                self.raw.remove(key);
+            }
+        }
+        self
+    }
+
     pub fn has_legacy_key_only(&self) -> bool {
         self.raw_field("privateKeyId")
             .and_then(Value::as_str)

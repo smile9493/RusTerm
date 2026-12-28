@@ -22,7 +22,7 @@ struct TabLaunchSpec {
     connection_id: String,
     generation: u64,
     profile: ConnectionProfile,
-    secret: Option<String>,
+    auth: rus_term_core::auth::AuthParams,
     need_connect: bool,
     /// `(pane_id, pty_id, cols, rows)`
     ptys: Vec<(String, String, u16, u16)>,
@@ -65,11 +65,13 @@ impl ShellView {
                 self.remember_tmux_target(tab_id, pid, &t);
             }
         }
-        if profile.auth_kind == AuthKind::Password
+        if !self.is_shell_locked()
+            && profile.auth_kind == AuthKind::Password
             && self
                 .controller
                 .secret_for(&profile)
                 .is_none_or(str::is_empty)
+            && !self.profile_has_stored_password(&profile)
         {
             self.prompt_tab_password(tab_id, &profile, pane_ids, targets, cx);
             return;
@@ -135,7 +137,7 @@ impl ShellView {
         targets: &HashMap<String, String>,
         cx: &mut Context<Self>,
     ) -> TabLaunchSpec {
-        let secret = self.controller.secret_for(profile).map(str::to_string);
+        let auth = self.resolved_auth_for(profile);
         let (cid, generation, need_connect) = self.controller.ensure_tab_connection(tab_id, None);
         let mut ptys = Vec::new();
         for pid in pane_ids {
@@ -174,7 +176,7 @@ impl ShellView {
             connection_id: cid,
             generation,
             profile: profile.clone(),
-            secret,
+            auth,
             need_connect,
             ptys,
         }
@@ -296,7 +298,10 @@ impl ShellView {
         last_error: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        if !self.settings.auto_reconnect || self.reconnecting_tabs.contains(tab_id) {
+        if self.vault_locked
+            || !self.settings.auto_reconnect
+            || self.reconnecting_tabs.contains(tab_id)
+        {
             return;
         }
         if let Some(err) = last_error
@@ -411,7 +416,7 @@ impl ShellView {
             .find(|t| t.id == tab_id)
             .map(|t| t.tmux_targets.clone())
             .unwrap_or_default();
-        let secret = self.controller.secret_for(&profile).map(str::to_string);
+        let auth = self.resolved_auth_for(&profile);
         let ptys: Vec<_> = leaves
             .iter()
             .filter(|pid| {
@@ -449,7 +454,7 @@ impl ShellView {
                     connection_id: cid,
                     generation,
                     profile,
-                    secret,
+                    auth,
                     ptys,
                     targets,
                     cols,
@@ -500,7 +505,7 @@ struct ReconnectTask {
     connection_id: String,
     generation: u64,
     profile: ConnectionProfile,
-    secret: Option<String>,
+    auth: rus_term_core::auth::AuthParams,
     ptys: Vec<(String, String)>,
     targets: HashMap<String, String>,
     cols: u16,
@@ -513,7 +518,7 @@ async fn reconnect_async(
     weak: gpui_kit::WeakEntity<ShellView>,
     app: &mut gpui_kit::AsyncApp,
 ) {
-    let params = build_conn_open_params(&task.connection_id, &task.profile, task.secret.as_deref());
+    let params = build_conn_open_params(&task.connection_id, &task.profile, task.auth.clone());
     if let Err(err) = task.core.connection_open(params).await {
         let _ = weak.update(app, |this, cx| {
             if this.controller.tab_connection_matches_gen(
@@ -536,13 +541,13 @@ async fn reconnect_async(
             let core_t = task.core.clone();
             let cid_t = task.connection_id.clone();
             let prof_t = task.profile.clone();
-            let sec_t = task.secret.clone();
+            let auth_t = task.auth.clone();
             let pid_c = pid.clone();
             let pty_c = pty_id.clone();
             let rows = task.rows;
             let cols = task.cols;
             async move {
-                let params = build_pane_pty_params(&cid_t, &prof_t, sec_t.as_deref(), cols, rows);
+                let params = build_pane_pty_params(&cid_t, &prof_t, auth_t, cols, rows);
                 let res = core_t.pty_open(&pty_c, params).await;
                 (pid_c, res)
             }
@@ -587,8 +592,7 @@ async fn run_tab_launch(
     app: &mut gpui_kit::AsyncApp,
 ) {
     if spec.need_connect {
-        let params =
-            build_conn_open_params(&spec.connection_id, &spec.profile, spec.secret.as_deref());
+        let params = build_conn_open_params(&spec.connection_id, &spec.profile, spec.auth.clone());
         if let Err(err) = core.connection_open(params).await {
             let _ = weak.update(app, |this, cx| {
                 if this.controller.tab_connection_matches_gen(
@@ -612,12 +616,12 @@ async fn run_tab_launch(
             let core_t = core.clone();
             let cid_t = spec.connection_id.clone();
             let prof_t = spec.profile.clone();
-            let sec_t = spec.secret.clone();
+            let auth_t = spec.auth.clone();
             let pid_c = pid.clone();
             let pty_c = pty_id.clone();
             let (c, r) = (*cols, *rows);
             async move {
-                let params = build_pane_pty_params(&cid_t, &prof_t, sec_t.as_deref(), c, r);
+                let params = build_pane_pty_params(&cid_t, &prof_t, auth_t, c, r);
                 let res = core_t.pty_open(&pty_c, params).await;
                 (pid_c, pty_c, res)
             }

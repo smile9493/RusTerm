@@ -24,6 +24,8 @@ serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 rus-term-core = { path = "../crates/rus-term-core" }
+rus-term-vault = { path = "../crates/rus-term-vault" }
+zeroize = "1"
 rus-term-view-logic = { path = "../crates/rus-term-view-logic" }
 rus-term-terminal = { path = "../crates/rus-term-terminal" }
 gpui-kit = "=1.0.0"

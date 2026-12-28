@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use rus_term_core::auth::AuthParams;
 use rus_term_core::types::{ConnectionParams, PtyInfo, PtyOpenParams};
 use rus_term_core::{CoreEvent, CoreHandle};
-use rus_term_view_logic::model::{AuthKind, ConnectionProfile, new_uuid_v4};
+use rus_term_view_logic::model::{ConnectionProfile, new_uuid_v4};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PanePhase {
@@ -520,33 +520,17 @@ impl Drop for SessionController {
     }
 }
 
-pub fn auth_params_for_profile(profile: &ConnectionProfile, secret: Option<&str>) -> AuthParams {
-    match profile.auth_kind {
-        AuthKind::Password => AuthParams::password {
-            password: secret.unwrap_or("").to_string(),
-        },
-        AuthKind::Key => AuthParams::Key {
-            private_key: None,
-            private_key_path: profile.private_key_path.clone(),
-            passphrase: None,
-        },
-        AuthKind::Agent => AuthParams::Agent { fingerprint: None },
-        AuthKind::KeyboardInteractive => AuthParams::KeyboardInteractive,
-        AuthKind::Auto => AuthParams::Auto,
-    }
-}
-
 pub fn build_conn_open_params(
     cid: &str,
     profile: &ConnectionProfile,
-    secret: Option<&str>,
+    auth: AuthParams,
 ) -> ConnectionParams {
     ConnectionParams {
         id: Some(cid.to_string()),
         host: profile.host.clone(),
         port: Some(profile.port.unwrap_or(22)),
         username: profile.username.clone(),
-        auth: Some(auth_params_for_profile(profile, secret)),
+        auth: Some(auth),
         use_ssh_config: true,
         keepalive_secs: 15,
         proxy_jump: profile.proxy_jump.clone(),
@@ -556,7 +540,7 @@ pub fn build_conn_open_params(
 pub fn build_pane_pty_params(
     connection_id: &str,
     profile: &ConnectionProfile,
-    secret: Option<&str>,
+    auth: AuthParams,
     cols: u16,
     rows: u16,
 ) -> PtyOpenParams {
@@ -565,7 +549,7 @@ pub fn build_pane_pty_params(
         host: profile.host.clone(),
         port: Some(profile.port.unwrap_or(22)),
         username: profile.username.clone(),
-        auth: Some(auth_params_for_profile(profile, secret)),
+        auth: Some(auth),
         use_ssh_config: true,
         keepalive_secs: 0,
         proxy_jump: profile.proxy_jump.clone(),

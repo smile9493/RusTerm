@@ -6507,11 +6507,13 @@ dependencies = [
  "gpui_platform_windows",
  "rus-term-core",
  "rus-term-terminal",
+ "rus-term-vault",
  "rus-term-view-logic",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -6546,6 +6548,19 @@ dependencies = [
 [[package]]
 name = "rus-term-vault"
 version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "base64 0.22.1",
+ "getrandom 0.3.4",
+ "scrypt",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "ssh-key",
+ "thiserror 2.0.24",
+ "windows-sys 0.59.0",
+ "zeroize",
+]
 
 [[package]]
 name = "rus-term-view-logic"
