@@ -204,3 +204,143 @@ fn profile_secret_lookup_and_usage_guard() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn in_memory_keygen_encrypted_public_and_usage_guard() {
+    let root = temp_root("keygen");
+    let (meta, pub_line) = generate_key_pair(
+        &root,
+        GeneratedKeyKind::Ed25519,
+        "运维密钥",
+        Some("kp-pass-123"),
+    )
+    .unwrap();
+    assert!(pub_line.starts_with("ssh-ed25519 "));
+    assert!(meta.encrypted);
+    assert!(meta.fingerprint.starts_with("SHA256:"));
+
+    // 不提供口令时私钥保持加密、公钥派生报错；提供口令后可导出公钥与解出明文 PEM。
+    assert!(export_public_key(&root, &meta.id, None).is_err());
+    let exported_pub = export_public_key(&root, &meta.id, Some("kp-pass-123")).unwrap();
+    assert_eq!(exported_pub.trim(), pub_line.trim());
+    assert!(export_public_key(&root, &meta.id, Some("wrong")).is_err());
+    let pem = read_key_pem(&root, &meta.id, Some("kp-pass-123")).unwrap();
+    let parsed = ssh_key::PrivateKey::from_openssh(&pem).unwrap();
+    assert!(!parsed.is_encrypted());
+
+    let renamed = rename_key(&root, &meta.id, "新名字").unwrap();
+    assert_eq!(renamed.name, "新名字");
+
+    // 被连接引用时拒绝删除并返回 usedBy。
+    let conns = serde_json::json!([
+        { "id": "p9", "name": "生产节点9", "host": "192.0.2.9", "privateKeyId": meta.id }
+    ]);
+    std::fs::write(
+        root.join("connections.json"),
+        serde_json::to_vec(&conns).unwrap(),
+    )
+    .unwrap();
+    let err = delete_key(&root, &meta.id).unwrap_err();
+    assert!(matches!(err, VaultError::InUse(_)));
+    assert!(err.to_string().contains("生产节点9"));
+
+    std::fs::write(root.join("connections.json"), b"[]").unwrap();
+    delete_key(&root, &meta.id).unwrap();
+    assert!(list_keys(&root).unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn restore_backup_rollback_on_invalid_payload() {
+    let root = temp_root("rollback");
+    let cred = upsert_credential(&root, None, "已有", CredentialKind::Password, "keep-me").unwrap();
+    let conns = serde_json::json!([
+        { "id": "p1", "name": "原连接", "host": "192.0.2.1", "secretId": cred.id }
+    ]);
+    std::fs::write(
+        root.join("connections.json"),
+        serde_json::to_vec_pretty(&conns).unwrap(),
+    )
+    .unwrap();
+    let before_conns = std::fs::read(root.join("connections.json")).unwrap();
+    let before_vault = std::fs::read(native_vault_file(&root)).unwrap_or_default();
+    let before_creds = std::fs::read(root.join("credentials.json")).unwrap_or_default();
+
+    let bad_payload = BackupPayload {
+        keys: vec![BackupKey {
+            id: "k-bad".into(),
+            name: "损坏密钥".into(),
+            source_file_name: String::new(),
+            pem: "not a pem key".into(),
+        }],
+        credentials: vec![BackupCredential {
+            id: "c-new".into(),
+            name: "备份凭据".into(),
+            kind: CredentialKind::Password,
+            secret: "should-not-persist".into(),
+        }],
+        profiles: vec![BackupProfile {
+            id: "p-new".into(),
+            name: "新导入连接".into(),
+            host: "198.51.100.7".into(),
+            port: Some(22),
+            username: Some("ops".into()),
+            auth_kind: "password".into(),
+            group: None,
+            private_key_id: None,
+            secret_id: Some("c-new".into()),
+            passphrase_id: None,
+        }],
+    };
+    assert!(restore_backup_payload(&root, &bad_payload).is_err());
+    assert_eq!(
+        std::fs::read(root.join("connections.json")).unwrap(),
+        before_conns
+    );
+    assert_eq!(
+        std::fs::read(root.join("credentials.json")).unwrap_or_default(),
+        before_creds
+    );
+    assert_eq!(
+        std::fs::read(native_vault_file(&root)).unwrap_or_default(),
+        before_vault
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn ssh_config_aliases_and_deploy_script_safety() {
+    let root = temp_root("sshconfig");
+    let ssh_dir = root.join(".ssh");
+    std::fs::create_dir_all(&ssh_dir).unwrap();
+    let cfg = ssh_dir.join("config");
+    std::fs::write(
+        &cfg,
+        "Host *\n  ServerAliveInterval 30\nHost web-prod\n  HostName 198.51.100.20\n  User ops\n  Port 2222\n  IdentityFile ~/.ssh/id_ed25519\nHost bastion dev\n  HostName 192.0.2.44\n  ProxyJump jump@203.0.113.1\n",
+    )
+    .unwrap();
+    let existing = vec![(
+        "p-web".to_string(),
+        "Web".to_string(),
+        "web-prod".to_string(),
+    )];
+    let aliases = parse_ssh_config_file(&cfg, &root, &existing);
+    assert_eq!(aliases.len(), 3);
+    let web = aliases.iter().find(|a| a.alias == "web-prod").unwrap();
+    assert_eq!(web.host_name, "198.51.100.20");
+    assert_eq!(web.user, "ops");
+    assert_eq!(web.port, 2222);
+    assert!(web.identity_files[0].ends_with("id_ed25519"));
+    assert_eq!(web.matched_profile_id.as_deref(), Some("p-web"));
+    assert!(aliases.iter().any(|a| a.alias == "dev"));
+
+    let (ed_meta, real_pub) =
+        generate_key_pair(&root, GeneratedKeyKind::Ed25519, "deploy", None).unwrap();
+    let _ = ed_meta;
+    let pub_line = real_pub.as_str();
+    let script = build_deploy_command(pub_line).unwrap();
+    assert!(script.contains("authorized_keys"));
+    assert!(script.contains(DEPLOY_OK_MARKER));
+    assert!(build_deploy_command("echo pwned").is_err());
+    let _ = std::fs::remove_dir_all(&root);
+}

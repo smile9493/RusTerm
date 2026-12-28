@@ -271,7 +271,19 @@ pub fn restore_backup_payload(
     let mut report = RestoreReport::default();
     let mut key_map = std::collections::HashMap::new();
     let mut cred_map = std::collections::HashMap::new();
-    let old_conns = std::fs::read(root.join("connections.json")).ok();
+    let rollback_files = [
+        "connections.json",
+        "credentials.json",
+        "native-vault.json",
+        "keys/index.json",
+    ]
+    .into_iter()
+    .map(|rel| {
+        let p = root.join(rel);
+        let prev = std::fs::read(&p).ok();
+        (p, prev)
+    })
+    .collect::<Vec<_>>();
 
     let mut conn_arr: Vec<serde_json::Value> =
         std::fs::read_to_string(root.join("connections.json"))
@@ -378,13 +390,16 @@ pub fn restore_backup_payload(
     })();
 
     if let Err(err) = op {
-        let _ = match old_conns {
-            Some(bytes) => std::fs::write(root.join("connections.json"), bytes),
-            None => {
-                let _ = std::fs::remove_file(root.join("connections.json"));
-                Ok(())
+        for (path, previous) in &rollback_files {
+            match previous {
+                Some(bytes) => {
+                    let _ = std::fs::write(path, bytes);
+                }
+                None => {
+                    let _ = std::fs::remove_file(path);
+                }
             }
-        };
+        }
         return Err(err);
     }
     Ok(report)

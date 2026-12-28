@@ -8,6 +8,6 @@ pub mod snapshot;
 
 pub use input::{Modifiers, TermKey, encode_key, encode_paste};
 pub use mouse::{MouseButton, mouse_reporting_enabled, sgr_mouse_seq};
-pub use session::{FeedOutcome, TermHandle};
+pub use session::{FeedOutcome, TermHandle, TermOptions};
 pub use size::TermSize;
 pub use snapshot::{CellSnapshot, TermSnapshot, TerminalPalette};

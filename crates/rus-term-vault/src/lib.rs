@@ -3,9 +3,11 @@
 //! 所有函数只读写显式传入的 `root` 数据目录；导入旧目录时绝不写入源目录。
 
 mod backup;
+mod deploy;
 mod dpapi;
 mod import;
 mod key_store;
+mod ssh_config;
 mod store;
 
 pub use backup::{
@@ -13,6 +15,7 @@ pub use backup::{
     BackupProfile, RestoreReport, build_backup_payload, decrypt_backup_payload,
     encrypt_backup_payload, restore_backup_payload,
 };
+pub use deploy::{DEPLOY_OK_MARKER, build_deploy_command};
 pub use dpapi::{decrypt_rt01, encrypt_rt01, protect_user_blob, unprotect_user_blob};
 pub use import::{
     ImportReport, LegacyDecryptor, LegacyPreview, encrypt_v10_for_test_with_key, import_legacy_dir,
@@ -21,7 +24,9 @@ pub use import::{
 pub use key_store::{
     GeneratedKeyKind, KeyMeta, delete_key, export_public_key, fingerprint_from_public_line,
     generate_key_pair, import_key_bytes, import_key_file, key_usage, list_keys, read_key_pem,
+    rename_key,
 };
+pub use ssh_config::{SshConfigAlias, parse_ssh_config_file, read_home_ssh_config};
 pub use store::{
     CredentialKind, CredentialSummary, NativeVault, SecretSlot, StoredCredential, VaultEntry,
     VaultEntryKind, credential_usage, decrypt_credential_secret, decrypt_profile_secret,

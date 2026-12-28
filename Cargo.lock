@@ -6551,7 +6551,7 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "scrypt",
  "serde",
  "serde_json",
@@ -6567,6 +6567,7 @@ name = "rus-term-view-logic"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.3.4",
+ "regex",
  "serde",
  "serde_json",
  "thiserror 2.0.24",

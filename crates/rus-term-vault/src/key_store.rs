@@ -4,7 +4,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -156,13 +155,13 @@ fn describe_with_passphrase(
     passphrase: Option<&str>,
 ) -> (String, String, bool, Option<String>) {
     let mut pem = ssh_key::PrivateKey::from_openssh(text).ok();
+    let encrypted = is_encrypted_key(text, pem.as_ref());
     if let (Some(k), Some(pass)) = (pem.clone(), passphrase)
         && k.is_encrypted()
         && let Ok(dec) = k.decrypt(pass)
     {
         pem = Some(dec);
     }
-    let encrypted = is_encrypted_key(text, pem.as_ref());
     if let Some(k) = &pem {
         let pub_openssh = k.public_key().to_openssh().unwrap_or_default();
         if let Some((algo, fp)) = fingerprint_from_public_line(&pub_openssh) {
@@ -320,100 +319,52 @@ pub fn delete_key(root: &Path, key_id: &str) -> Result<(), VaultError> {
     crate::save_native_vault(root, &vault)
 }
 
+/// 在纯内存中生成 Ed25519 或 RSA 密钥对（可选口令加密 PEM），私钥明文绝不落盘。
 pub fn generate_key_pair(
     root: &Path,
     kind: GeneratedKeyKind,
     name: &str,
     passphrase: Option<&str>,
 ) -> Result<(KeyMeta, String), VaultError> {
-    let tmp_dir = keys_dir(root).join(".tmp");
-    fs::create_dir_all(&tmp_dir).map_err(|e| io_err(&tmp_dir, e))?;
-    let base = tmp_dir.join(format!("gen-{}", new_id()));
-    let pass = passphrase.unwrap_or("");
-    let mut args: Vec<String> = match kind {
-        GeneratedKeyKind::Ed25519 => vec!["-t".into(), "ed25519".into()],
+    let mut rng = getrandom::rand_core::UnwrapErr(getrandom::SysRng);
+    let plain_key = match kind {
+        GeneratedKeyKind::Ed25519 => {
+            ssh_key::PrivateKey::from(ssh_key::private::Ed25519Keypair::random(&mut rng))
+        }
         GeneratedKeyKind::Rsa(bits) => {
-            vec![
-                "-t".into(),
-                "rsa".into(),
-                "-b".into(),
-                bits.clamp(3072, 4096).to_string(),
-            ]
+            let size = bits.clamp(3072, 4096) as usize;
+            let kp = ssh_key::private::RsaKeypair::random(&mut rng, size)
+                .map_err(|e| VaultError::Crypto(format!("RSA 密钥生成失败: {e}")))?;
+            ssh_key::PrivateKey::from(kp)
         }
     };
-    args.extend([
-        "-N".into(),
-        pass.to_string(),
-        "-q".into(),
-        "-f".into(),
-        base.to_string_lossy().into_owned(),
-    ]);
-    let output = run_keygen(&args)?;
-    if !output.status.success() {
-        cleanup_temp(&base);
-        return Err(VaultError::Crypto(format!(
-            "ssh-keygen 失败: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    let result = (|| {
-        let pem = fs::read_to_string(&base).map_err(|e| io_err(&base, e))?;
-        let pub_line = fs::read_to_string(base.with_extension("pub")).map(|s| s.trim().to_string());
-        let label = if name.trim().is_empty() {
-            "generated-key"
-        } else {
-            name
-        };
-        let (meta, _) = import_key_bytes(
-            root,
-            pem.as_bytes(),
-            label,
-            Some("generated.openssh"),
-            Some(pass),
-        )?;
-        let public = pub_line
-            .or_else(|_| derive_public_key_line(root, &meta.id, Some(pass)))
-            .unwrap_or_default();
-        Ok((meta, public))
-    })();
-    cleanup_temp(&base);
-    result
-}
-
-fn cleanup_temp(base: &Path) {
-    let _ = fs::remove_file(base);
-    let _ = fs::remove_file(base.with_extension("pub"));
-}
-
-fn derive_public_key_line(
-    root: &Path,
-    key_id: &str,
-    passphrase: Option<&str>,
-) -> Result<String, VaultError> {
-    let pem = read_key_pem(root, key_id, passphrase)?;
-    let tmp_dir = keys_dir(root).join(".tmp");
-    fs::create_dir_all(&tmp_dir).map_err(|e| io_err(&tmp_dir, e))?;
-    let tmp_key = tmp_dir.join(format!("pub-{}", new_id()));
-    fs::write(&tmp_key, &pem).map_err(|e| io_err(&tmp_key, e))?;
-    let out = run_keygen(&[
-        "-y".to_string(),
-        "-P".to_string(),
-        passphrase.unwrap_or("").to_string(),
-        "-f".to_string(),
-        tmp_key.to_string_lossy().into_owned(),
-    ]);
-    let _ = fs::remove_file(&tmp_key);
-    let out = out?;
-    if !out.status.success() {
-        return Err(VaultError::Crypto(
-            "该私钥带有口令，请提供口令后重试".into(),
-        ));
-    }
-    let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if !is_pub_algo(line.split_whitespace().next().unwrap_or("")) {
-        return Err(VaultError::Format("推导出的公钥格式不正确".into()));
-    }
-    Ok(line)
+    let pub_openssh = plain_key
+        .public_key()
+        .to_openssh()
+        .map_err(|e| VaultError::Format(e.to_string()))?;
+    let final_key = if let Some(pass) = passphrase.filter(|p| !p.is_empty()) {
+        plain_key
+            .encrypt(&mut rng, pass.as_bytes())
+            .map_err(|e| VaultError::Crypto(format!("私钥口令加密失败: {e}")))?
+    } else {
+        plain_key
+    };
+    let pem = final_key
+        .to_openssh(ssh_key::LineEnding::LF)
+        .map_err(|e| VaultError::Format(e.to_string()))?;
+    let label = if name.trim().is_empty() {
+        "generated-key"
+    } else {
+        name
+    };
+    let (meta, _) = import_key_bytes(
+        root,
+        pem.to_string().as_bytes(),
+        label,
+        Some("generated.openssh"),
+        passphrase.filter(|p| !p.is_empty()),
+    )?;
+    Ok((meta, pub_openssh))
 }
 
 pub fn export_public_key(
@@ -421,42 +372,33 @@ pub fn export_public_key(
     key_id: &str,
     passphrase: Option<&str>,
 ) -> Result<String, VaultError> {
-    if let Ok(pem) = read_key_pem(root, key_id, passphrase)
-        && let Ok(k) = ssh_key::PrivateKey::from_openssh(&pem)
-        && !k.is_encrypted()
-        && let Ok(line) = k.public_key().to_openssh()
-    {
-        return Ok(line);
+    let pem = read_key_pem(root, key_id, passphrase)?;
+    let key = ssh_key::PrivateKey::from_openssh(&pem)
+        .map_err(|e| VaultError::Format(format!("私钥解析失败: {e}")))?;
+    if key.is_encrypted() {
+        return Err(VaultError::Crypto(
+            "该私钥带有口令，请提供口令后重试".into(),
+        ));
     }
-    derive_public_key_line(root, key_id, passphrase)
+    key.public_key()
+        .to_openssh()
+        .map_err(|e| VaultError::Format(e.to_string()))
 }
 
-pub(crate) fn ssh_keygen_path() -> PathBuf {
-    if cfg!(windows)
-        && let Ok(sys) = std::env::var("SystemRoot")
-    {
-        let p = PathBuf::from(sys)
-            .join("System32")
-            .join("OpenSSH")
-            .join("ssh-keygen.exe");
-        if p.exists() {
-            return p;
-        }
+/// 重命名密钥（只改公开索引元数据，不动私钥密文）。
+pub fn rename_key(root: &Path, key_id: &str, new_name: &str) -> Result<KeyMeta, VaultError> {
+    let clean = new_name.trim().chars().take(80).collect::<String>();
+    if clean.is_empty() {
+        return Err(VaultError::Format("密钥名称不能为空".into()));
     }
-    PathBuf::from("ssh-keygen")
-}
-
-fn run_keygen(args: &[String]) -> Result<std::process::Output, VaultError> {
-    let mut cmd = Command::new(ssh_keygen_path());
-    cmd.args(args);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    cmd.output()
-        .map_err(|e| VaultError::Crypto(format!("无法调用 ssh-keygen: {e}")))
+    let mut keys = list_keys(root)?;
+    let Some(item) = keys.iter_mut().find(|k| k.id == key_id) else {
+        return Err(VaultError::NotFound(format!("密钥 {key_id}")));
+    };
+    item.name = clean;
+    let out = item.clone();
+    save_keys(root, &keys)?;
+    Ok(out)
 }
 
 fn iso_now() -> String {
