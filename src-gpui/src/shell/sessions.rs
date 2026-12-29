@@ -50,6 +50,11 @@ impl ShellView {
         if pane_ids.is_empty() {
             return;
         }
+        if self.lock_state.locked {
+            self.status = "锁屏状态下禁止发起新连接，请先解锁".into();
+            cx.notify();
+            return;
+        }
         let Some(profile) = self
             .tabs
             .tabs
@@ -298,7 +303,8 @@ impl ShellView {
         last_error: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        if self.vault_locked
+        if self.lock_state.locked
+            || self.vault_locked
             || !self.settings.auto_reconnect
             || self.reconnecting_tabs.contains(tab_id)
         {
@@ -382,6 +388,11 @@ impl ShellView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.lock_state.locked {
+            self.status = "锁屏状态下禁止重连".into();
+            cx.notify();
+            return;
+        }
         self.cancel_tab_prompts(tab_id, cx);
         self.close_tab_ptys_only(tab_id, cx);
         self.controller.close_tab(tab_id);

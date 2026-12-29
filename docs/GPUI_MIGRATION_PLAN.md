@@ -568,6 +568,13 @@ impl EventListener for EventProxy {
 
 ### M3：凭据库、安全护栏、指令包、历史与设置（预计 5–7 天）
 
+> **状态（2026-12-29）：功能与自动化门禁完成，实机 E2E 尚未全绿。**
+> - 已实现：DPAPI 原生凭据库与旧版数据导入、密钥库与加密备份、Agent/SSH 配置、认证重试、prod 护栏与锁屏、片段包与历史、五分区设置（`settings_view.rs` + `settings_view/`）。
+> - 自动化：`cargo test --workspace --features rus-term-core/test-server`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all --check`、`node scripts/check-repo-hygiene.mjs` 全部通过。
+> - 稳定性修复：`render()` 内不再同步调用 `focus_pane`（改为 `cx.defer`）；2FA/私钥口令弹窗补 `on_ok`，Enter 提交而非被当作取消；弹窗不得在 `Root` 挂载前打开。
+> - 未完成：`scripts/e2e-m3-win.ps1` 最近一次（对应修复前的构建）43 通过、14 失败，其中护栏后历史写入、片段编辑器、PIN 解锁等项原因未定位，需在手动或加日志后复测。该脚本的鼠标/前台焦点判定不可靠，应改为仅记录。
+> - 已知遗留：`src-gpui/src/dialogs_extra.rs` 为 M2 遗留超过 800 行硬上限，待后续拆分。
+
 **任务清单**
 1. `rus-term-vault`：DPAPI `RT01` 加解密、`native-vault.json`、旧版 `v10` AES-GCM（`Local State` + `CryptUnprotectData`）导入器、`keys/` 密钥库（导入私钥、生成新密钥、查看公钥/指纹、部署公钥到远端并检查 `usedBy` 引用）、`vault-backup.ts` 兼容的加密备份/恢复。
 2. 安全弹窗与守卫：keyboard-interactive 多轮、私钥口令缓存与重试、prod 环境 `input_tracker.rs` 高危命令回车前拦截确认；锁屏（`Ctrl+Shift+L` 高斯模糊/深色遮罩 + 可选 4–16 位 PIN scrypt 校验）清空内存口令缓存并拒绝凭据写入与批量操作。

@@ -88,7 +88,7 @@ impl TerminalView {
         if m.control && key.chars().count() == 1 {
             if let Some(ch) = key.chars().next() {
                 if let Some(bytes) = self.term.key_bytes(TermKey::Char(ch), mods) {
-                    self.send_pty_bytes(bytes);
+                    self.send_user_input(&String::from_utf8_lossy(&bytes), cx.weak_entity());
                     self.term.clear_selection();
                     cx.notify();
                 }
@@ -100,12 +100,12 @@ impl TerminalView {
             if let Some(ch) = key.chars().next()
                 && let Some(bytes) = self.term.key_bytes(TermKey::Char(ch), mods)
             {
-                self.send_pty_bytes(bytes);
+                self.send_user_input(&String::from_utf8_lossy(&bytes), cx.weak_entity());
             }
             cx.stop_propagation();
         } else if let Some(tk) = map_special_key(key) {
             if let Some(bytes) = self.term.key_bytes(tk, mods) {
-                self.send_pty_bytes(bytes);
+                self.send_user_input(&String::from_utf8_lossy(&bytes), cx.weak_entity());
                 self.term.clear_selection();
                 cx.notify();
             }
@@ -117,8 +117,7 @@ impl TerminalView {
     pub(crate) fn apply_text_commit(&mut self, text: &str, cx: &mut Context<Self>) {
         self.ime_marked = None;
         if !text.is_empty() {
-            let bytes = text.as_bytes().to_vec();
-            self.send_pty_bytes(bytes);
+            self.send_user_input(text, cx.weak_entity());
         }
         self.term.scroll_to_bottom();
         cx.notify();
@@ -185,7 +184,7 @@ impl EntityInputHandler for TerminalView {
     fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = item.text() {
             let bytes = self.term.paste_bytes(&text);
-            self.send_pty_bytes(bytes);
+            self.send_user_input(&String::from_utf8_lossy(&bytes), cx.weak_entity());
             self.ime_marked = None;
             self.term.scroll_to_bottom();
             window.notify_text_input_changed(&self.focus_handle);

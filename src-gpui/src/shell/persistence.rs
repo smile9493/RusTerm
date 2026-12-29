@@ -85,6 +85,10 @@ impl ShellView {
         mut binding: crate::dialogs_extra::ProfileSecretBinding,
         apply_explicit_refs: bool,
     ) -> String {
+        if self.lock_state.locked {
+            self.status = "锁屏状态下禁止写入连接与凭据".into();
+            return profile.stable_id();
+        }
         let mut p = profile.sanitized().unwrap_or(profile);
         let pid = p.id.clone().unwrap_or_else(new_uuid_v4);
         p.id = Some(pid.clone());
@@ -151,6 +155,9 @@ impl ShellView {
     }
 
     pub fn clone_profile_action(&mut self, profile_id: &str) {
+        if self.lock_state.locked {
+            return;
+        }
         let Some(src) = self
             .stored_connections
             .iter()
@@ -178,6 +185,10 @@ impl ShellView {
     }
 
     pub fn delete_profile_action(&mut self, profile_id: &str) {
+        if self.lock_state.locked {
+            self.status = "锁屏状态下禁止删除连接".into();
+            return;
+        }
         self.stored_connections
             .retain(|c| c.profile.id.as_deref() != Some(profile_id));
         self.controller.secrets.remove(profile_id);

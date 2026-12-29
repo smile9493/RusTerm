@@ -850,6 +850,10 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn mouse_position(&self) -> Point<Pixels> {
+        // 非抢占自动化模式：保留窗口内部通过 PostMessage 同步的指针位置，避免被真实光标覆盖。
+        if std::env::var("RUS_TERM_NO_FOCUS_ON_OPEN").as_deref() == Ok("1") {
+            return self.state.mouse_position.get();
+        }
         // Argus patch: windows that leave the system's pointer out do not
         // read it either (`windows_system_pointer_ignored`): the window
         // refreshes its pointer from here when it is created, moved to
@@ -986,6 +990,12 @@ impl PlatformWindow for WindowsWindow {
             .executor
             .spawn(async move {
                 this.set_window_placement().log_err();
+
+                // 非抢占自动化/后台模式：只恢复窗口内键盘焦点，禁止 SendInput 模拟 Alt 与抢前台。
+                if std::env::var("RUS_TERM_NO_FOCUS_ON_OPEN").as_deref() == Ok("1") {
+                    unsafe { SetFocus(Some(hwnd)).ok() };
+                    return;
+                }
 
                 unsafe {
                     // If the window is minimized, restore it.

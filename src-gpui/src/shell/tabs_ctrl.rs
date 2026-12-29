@@ -123,6 +123,9 @@ impl ShellView {
     }
 
     pub fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.lock_state.locked {
+            return;
+        }
         let Some(tab_id) = self.tabs.reopen_last_closed() else {
             return;
         };
@@ -140,6 +143,11 @@ impl ShellView {
     }
 
     pub fn quick_connect_new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.lock_state.locked {
+            self.status = "锁屏状态下禁止新建连接".into();
+            cx.notify();
+            return;
+        }
         let (profile, secret) = match self.connect_bar.read(cx).build_profile(cx) {
             Ok(v) => v,
             Err(err) => {
@@ -306,6 +314,11 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.lock_state.locked {
+            self.status = "锁屏状态下禁止连接".into();
+            cx.notify();
+            return;
+        }
         self.sidebar.selected_profile_id = Some(profile_id.to_string());
         let Some(profile) = self.profile_by_id(profile_id) else {
             return;
@@ -340,6 +353,11 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.lock_state.locked {
+            self.status = "锁屏状态下禁止新建连接".into();
+            cx.notify();
+            return;
+        }
         if check_password_prompt
             && profile.auth_kind == AuthKind::Password
             && secret.as_deref().is_none_or(str::is_empty)
@@ -424,6 +442,9 @@ impl ShellView {
     ) {
         if let Some(sec) = secret.filter(|s| !s.is_empty()) {
             self.controller.cache_secret(&profile.stable_id(), sec);
+        }
+        if self.lock_state.locked {
+            return;
         }
         let pane_id = new_uuid_v4();
         let mut tab = TabModel::new(profile, pane_id.clone());

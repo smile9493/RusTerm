@@ -14,6 +14,96 @@ pub use crate::dialogs_modals::{
     ClosedCallback, HostKeyDialogData, KbdDialogData, reply_auth, reply_hostkey,
 };
 
+/// 会话期私钥口令缓存（按提示标签或 key_id 索引），锁屏时 zeroize 清除，不落盘。
+pub static PASSPHRASE_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, zeroize::Zeroizing<String>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+pub fn extract_key_hint_key(prompt: &str) -> Option<String> {
+    let open = prompt.rfind('（')? + '（'.len_utf8();
+    let close = prompt.rfind('）')?;
+    if close <= open {
+        return None;
+    }
+    let inner = prompt[open..close].trim();
+    (!inner.is_empty()).then(|| format!("label:{inner}"))
+}
+
+pub fn cached_passphrase_for(key_id: &str) -> Option<String> {
+    if key_id.is_empty() {
+        return None;
+    }
+    PASSPHRASE_CACHE
+        .lock()
+        .ok()?
+        .get(key_id)
+        .map(|s| s.to_string())
+}
+
+pub fn cache_passphrase_for(key_id: &str, pass: &str) {
+    if key_id.is_empty() || pass.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = PASSPHRASE_CACHE.lock() {
+        map.insert(
+            key_id.to_string(),
+            zeroize::Zeroizing::new(pass.to_string()),
+        );
+    }
+}
+
+pub fn clear_passphrase_cache() {
+    if let Ok(mut map) = PASSPHRASE_CACHE.lock() {
+        for v in map.values_mut() {
+            zeroize::Zeroize::zeroize(v);
+        }
+        map.clear();
+    }
+}
+
+/// 私钥口令失败后剔除内存缓存中的错误口令，确保下一轮弹窗重新询问而不是死循环用坏口令。
+pub fn invalidate_passphrase_for(key_id: &str) {
+    if key_id.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = PASSPHRASE_CACHE.lock()
+        && let Some(mut v) = map.remove(key_id)
+    {
+        zeroize::Zeroize::zeroize(&mut v);
+    }
+}
+
+pub fn save_passphrase_hint_for_key(key_id: &str, pass: &str, root: &std::path::Path) {
+    cache_passphrase_for(key_id, pass);
+    if let Some(cred_id) = key_id.strip_prefix("cred:") {
+        let _ = rus_term_vault::upsert_credential(
+            root,
+            Some(cred_id),
+            "私钥口令",
+            rus_term_vault::CredentialKind::Passphrase,
+            pass,
+        );
+        return;
+    }
+    if let Some(label) = key_id.strip_prefix("label:") {
+        let existing = rus_term_vault::list_credential_summaries(root)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|c| {
+                c.kind == rus_term_vault::CredentialKind::Passphrase
+                    && c.name == format!("私钥口令 {label}")
+            });
+        let id = existing.map(|c| c.id);
+        let _ = rus_term_vault::upsert_credential(
+            root,
+            id.as_deref(),
+            &format!("私钥口令 {label}"),
+            rus_term_vault::CredentialKind::Passphrase,
+            pass,
+        );
+    }
+}
+
 pub enum QueuedPrompt {
     HostKey {
         key: String,
@@ -27,7 +117,13 @@ pub enum QueuedPrompt {
         key: String,
         id: String,
         prompt: String,
+        key_id: String,
+        /// 连接已绑定的 `passphraseId`（若存在），供勾选“加密保存”时直接更新对应凭据。
+        passphrase_id: Option<String>,
+        /// 原生数据目录（默认 `resolve_data_dir()`，测试与隔离环境显式传入）。
+        root: Option<std::path::PathBuf>,
     },
+
     TmuxPick {
         pane_id: String,
         target_name: String,
@@ -66,10 +162,20 @@ impl QueuedPrompt {
                 key: key.clone(),
                 data: data.clone(),
             },
-            Self::Passphrase { key, id, prompt } => Self::Passphrase {
+            Self::Passphrase {
+                key,
+                id,
+                prompt,
+                key_id,
+                passphrase_id,
+                root,
+            } => Self::Passphrase {
                 key: key.clone(),
                 id: id.clone(),
                 prompt: prompt.clone(),
+                key_id: key_id.clone(),
+                passphrase_id: passphrase_id.clone(),
+                root: root.clone(),
             },
             Self::TmuxPick {
                 pane_id,
@@ -90,6 +196,8 @@ pub struct DialogQueue {
     pending: VecDeque<QueuedPrompt>,
     active: Option<QueuedPrompt>,
     active_dialog_id: Option<DialogId>,
+    locked: bool,
+    deferred: VecDeque<QueuedPrompt>,
 }
 
 impl Default for DialogQueue {
@@ -104,6 +212,8 @@ impl DialogQueue {
             pending: VecDeque::new(),
             active: None,
             active_dialog_id: None,
+            locked: false,
+            deferred: VecDeque::new(),
         }
     }
 
@@ -111,7 +221,17 @@ impl DialogQueue {
         self.active.is_some()
     }
 
+    pub fn is_locked(&self) -> bool {
+        self.locked
+    }
+
     pub fn push_unique(&mut self, item: QueuedPrompt) {
+        if self.locked {
+            if !self.deferred.iter().any(|q| q.same_request(&item)) {
+                self.deferred.push_back(item);
+            }
+            return;
+        }
         if self.active.as_ref().is_some_and(|q| q.same_request(&item)) {
             return;
         }
@@ -172,6 +292,40 @@ impl DialogQueue {
 
     pub fn set_active_dialog_id(&mut self, id: DialogId) {
         self.active_dialog_id = Some(id);
+    }
+
+    /// 进入锁屏：停止弹出队列并把当前活跃项放回延后队列（锁屏关闭弹窗会取消核心请求，重连/手动重试时重新触发）。
+    pub fn defer_all_for_lock(&mut self) {
+        self.locked = true;
+        if let Some(active) = self.active.take() {
+            self.deferred.push_front(active);
+        }
+        while let Some(item) = self.pending.pop_front() {
+            self.deferred.push_back(item);
+        }
+        self.active_dialog_id = None;
+    }
+
+    pub fn clear_active_state(&mut self) {
+        self.active = None;
+        self.active_dialog_id = None;
+    }
+
+    /// 解锁后把锁屏期间延后未弹出的认证请求放回待弹队列，再触发泵送；
+    /// 返回被去重剔除的过期请求以便回复取消，避免后台核心线程无限等待。
+    pub fn release_deferred_after_lock(&mut self) -> Vec<QueuedPrompt> {
+        self.locked = false;
+        let mut stale = Vec::new();
+        while let Some(item) = self.deferred.pop_back() {
+            let dup = self.pending.iter().any(|q| q.same_request(&item))
+                || self.active.as_ref().is_some_and(|q| q.same_request(&item));
+            if !dup {
+                self.pending.push_front(item);
+            } else {
+                stale.push(item);
+            }
+        }
+        stale
     }
 }
 

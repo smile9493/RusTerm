@@ -82,15 +82,34 @@ pub fn present_queued_prompt(
         crate::dialogs::QueuedPrompt::Kbd { data, .. } => {
             open_kbd_dialog(core, theme, dark, data, window, cx, closed)
         }
-        crate::dialogs::QueuedPrompt::Passphrase { id, prompt, .. } => open_passphrase_dialog(
-            core,
-            theme,
-            dark,
-            PassphrasePromptData { id, prompt },
-            window,
-            cx,
-            closed,
-        ),
+        crate::dialogs::QueuedPrompt::Passphrase {
+            id,
+            prompt,
+            key_id,
+            passphrase_id,
+            root,
+            ..
+        } => {
+            let has_bound = passphrase_id.is_some();
+            let key_id = passphrase_id
+                .map(|id| format!("cred:{id}"))
+                .unwrap_or(key_id);
+            open_passphrase_dialog(
+                core,
+                theme,
+                dark,
+                PassphrasePromptData {
+                    id,
+                    prompt,
+                    key_id,
+                    root: root.unwrap_or_else(crate::resolve_data_dir),
+                    already_bound: has_bound,
+                },
+                window,
+                cx,
+                closed,
+            )
+        }
         crate::dialogs::QueuedPrompt::TmuxPick {
             target_name,
             sessions,
@@ -333,11 +352,23 @@ pub fn open_kbd_dialog(
         let (ccl2, icl2, clcl2) = (ccl.clone(), icl.clone(), clcl.clone());
         let (cr2, ir2, clr2) = (cr.clone(), ir.clone(), clr.clone());
         let (co2, io2, clo2) = (co.clone(), io.clone(), clo.clone());
+        let (co3, io3, clo3) = (co.clone(), io.clone(), clo.clone());
+        let fields_enter = fields.clone();
         d.title(title_c)
             .w(px(480.))
             .centered()
             .overlay_closable(false)
             .keyboard(true)
+            // Enter 触发 Dialog 的 Confirm：必须按「确定」提交，而不是落入 on_close 当成取消。
+            .on_ok(move |_, window, cx| {
+                let answers: Vec<String> = fields_enter
+                    .iter()
+                    .map(|(e, _)| e.read(cx).value().to_string())
+                    .collect();
+                reply_auth(&co3, &io3, AuthReply::Kbd(Some(answers)));
+                clo3(true, window, cx);
+                true
+            })
             .on_cancel(move |_, window, cx| {
                 kbd_cancel(&cc2, &ic2, &clc2, window, cx);
                 true
@@ -411,6 +442,9 @@ fn kbd_body(
 pub struct PassphrasePromptData {
     pub id: String,
     pub prompt: String,
+    pub key_id: String,
+    pub root: std::path::PathBuf,
+    pub already_bound: bool,
 }
 
 pub fn open_passphrase_dialog(
@@ -422,13 +456,22 @@ pub fn open_passphrase_dialog(
     cx: &mut App,
     closed_cb: ClosedCallback,
 ) -> DialogId {
-    let PassphrasePromptData { id, prompt } = data;
+    let PassphrasePromptData {
+        id,
+        prompt,
+        key_id,
+        root,
+        already_bound,
+    } = data;
+    let already_saved = already_bound;
     let pal = theme.palette(dark).clone();
     let field = cx.new(|cx| {
         InputState::new(window, cx)
             .placeholder("输入私钥口令")
             .masked(true)
     });
+    // 默认不勾选持久化保存：错误口令若自动入库会被后续重试反复静默重发。
+    let save_choice = std::rc::Rc::new(std::cell::Cell::new(false));
     let closed = make_once_closed(closed_cb);
     let (cc, ic, clc) = (core.clone(), id.clone(), closed.clone());
     let (ccl, icl, clcl) = (core.clone(), id.clone(), closed.clone());
@@ -443,11 +486,32 @@ pub fn open_passphrase_dialog(
         let (ccl2, icl2, clcl2) = (ccl.clone(), icl.clone(), clcl.clone());
         let (cr2, ir2, clr2) = (cr.clone(), ir.clone(), clr.clone());
         let (co2, io2, clo2) = (co.clone(), io.clone(), clo.clone());
+        let choice_b = save_choice.clone();
+        let choice_o = save_choice.clone();
+        let kid_b = key_id.clone();
+        let root_for_save = root.clone();
+        let (co3, io3, clo3) = (co.clone(), io.clone(), clo.clone());
+        let (f_enter, choice_e, kid_e, root_e) = (
+            field.clone(),
+            save_choice.clone(),
+            key_id.clone(),
+            root.clone(),
+        );
         d.title("私钥已加密")
             .w(px(460.))
             .centered()
             .overlay_closable(false)
             .keyboard(true)
+            // Enter 触发 Confirm：与「解锁并连接」按钮同一提交逻辑，避免被当成取消。
+            .on_ok(move |_, window, cx| {
+                let pass = f_enter.read(cx).value().to_string();
+                if !pass.is_empty() && choice_e.get() {
+                    crate::dialogs::save_passphrase_hint_for_key(&kid_e, &pass, &root_e);
+                }
+                reply_auth(&co3, &io3, AuthReply::Passphrase(Some(pass)));
+                clo3(true, window, cx);
+                true
+            })
             .on_cancel(move |_, window, cx| {
                 reply_auth(&cc2, &ic2, AuthReply::Passphrase(None));
                 clc2(false, window, cx);
@@ -458,19 +522,29 @@ pub fn open_passphrase_dialog(
                 clcl2(false, window, cx);
             })
             .content(move |content: DialogContent, _window, _cx| {
-                content.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(color(&pal_b.ink2))
-                                .child(prompt_c.clone()),
-                        )
-                        .child(Input::new(&f_body).mask_toggle()),
-                )
+                let mut col = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(color(&pal_b.ink2))
+                            .child(prompt_c.clone()),
+                    )
+                    .child(Input::new(&f_body).mask_toggle());
+                if !already_saved {
+                    let sc = choice_b.clone();
+                    col = col.child(
+                        gpui_kit::component::checkbox::Checkbox::new("save-passphrase")
+                            .label("同时加密保存到原生凭据库")
+                            .checked(sc.get())
+                            .on_click(move |val, _, _cx| {
+                                sc.set(*val);
+                            }),
+                    );
+                }
+                content.child(col)
             })
             .footer(
                 div()
@@ -490,6 +564,13 @@ pub fn open_passphrase_dialog(
                             .primary()
                             .on_click(move |_, window, cx| {
                                 let pass = f_ok.read(cx).value().to_string();
+                                if !pass.is_empty() && choice_o.get() {
+                                    crate::dialogs::save_passphrase_hint_for_key(
+                                        &kid_b,
+                                        &pass,
+                                        &root_for_save,
+                                    );
+                                }
                                 reply_auth(&co2, &io2, AuthReply::Passphrase(Some(pass)));
                                 clo2(true, window, cx);
                                 window.close_dialog(cx);

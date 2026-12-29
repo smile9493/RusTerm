@@ -1,14 +1,19 @@
 #![cfg(windows)]
 
 mod async_runtime;
+mod automation_bridge;
 mod connect_bar;
 mod dialogs;
 mod dialogs_extra;
 mod dialogs_modals;
+mod lock_overlay;
+mod settings_view;
 mod panels {
+    pub mod history;
     pub mod sidebar;
+    pub mod snippets;
 }
-mod session_controller;
+pub mod session_controller;
 mod shell;
 mod split_resize_overlay;
 mod split_view;
@@ -18,7 +23,8 @@ mod terminal_ime;
 mod terminal_view;
 mod theme;
 mod tmux_flow;
-pub(crate) mod vault_bridge;
+pub mod vault_actions;
+pub mod vault_bridge;
 
 use std::path::PathBuf;
 
@@ -103,7 +109,9 @@ pub fn run() -> anyhow::Result<()> {
                 }
             };
             let minimum = size(px(min_width), px(min_height));
+            let no_focus = std::env::var("RUS_TERM_NO_FOCUS_ON_OPEN").as_deref() == Ok("1");
             let options = WindowOptions {
+                focus: !no_focus,
                 window_bounds: Some(WindowBounds::centered(
                     None,
                     size(px(width), px(height)),
@@ -137,7 +145,10 @@ pub fn run() -> anyhow::Result<()> {
                 let Ok((window_handle, view)) = opened.await else {
                     return;
                 };
-                app.update(|cx| wire_core_events(event_rx, view, window_handle, cx));
+                app.update(|cx| {
+                    automation_bridge::start(&data_dir, window_handle, cx);
+                    wire_core_events(event_rx, view, window_handle, cx);
+                });
             })
             .detach();
         });

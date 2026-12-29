@@ -192,7 +192,7 @@ pub fn render_sidebar(
                 )
                 .child(
                     Button::new("sidebar-legacy-hint")
-                        .label("导入提示")
+                        .label("导入旧版")
                         .outline()
                         .compact()
                         .on_click(move |_, window, cx| {

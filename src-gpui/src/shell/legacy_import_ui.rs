@@ -2,8 +2,10 @@
 
 use std::path::PathBuf;
 
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::InputState;
-use gpui_kit::{AppContext as _, IntoElement as _};
+use gpui_kit::{AppContext as _, IntoElement as _, ParentElement as _, Styled as _, div, px};
 use rus_term_vault::{ImportReport, LegacyPreview, import_legacy_dir, preview_legacy_dir};
 
 use super::ShellView;
@@ -32,7 +34,7 @@ impl ShellView {
         window: &mut gpui_kit::Window,
         cx: &mut gpui_kit::Context<Self>,
     ) {
-        if self.vault_locked {
+        if self.vault_locked || self.lock_state.locked {
             self.status = "锁屏状态下禁止导入数据".into();
             cx.notify();
             return;
@@ -62,6 +64,102 @@ impl ShellView {
         });
         self.import_dir_input = Some(dir_input);
         cx.notify();
+    }
+
+    /// 首次启动检测到 `%APPDATA%\\RusTerm` 旧数据时提示导入（标记文件保证只询问一次）。
+    pub fn check_first_start_legacy_prompt(
+        &mut self,
+        _window: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
+        let marker = self.paths.root.join(".legacy-import-checked");
+        if marker.exists() || !self.stored_connections.is_empty() {
+            return;
+        }
+        let _ = std::fs::write(&marker, b"1");
+        let src = default_legacy_dir_hint();
+        if src.is_empty() {
+            return;
+        }
+        let Ok(preview) = preview_legacy_dir(&PathBuf::from(&src)) else {
+            return;
+        };
+        if !preview.source_exists {
+            return;
+        }
+        self.status = format!(
+            "检测到旧版数据（{} 个连接），可从侧栏「导入旧版」预览导入",
+            preview.profiles
+        );
+        // 延后到首个 Root 挂载完成后再打开弹窗，避免在 ShellView::new（Root 插件注册前）调用 open_dialog。
+        let win = self.window_handle;
+        let weak = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = cx.update_window(win, move |_, window, cx| {
+                if let Some(view) = weak.upgrade() {
+                    view.update(cx, |this, cx| {
+                        this.present_first_start_legacy_dialog(src, preview, window, cx);
+                    });
+                }
+            });
+        });
+    }
+
+    fn present_first_start_legacy_dialog(
+        &mut self,
+        src: String,
+        preview: LegacyPreview,
+        window: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
+        if self.lock_state.locked || self.import_overlay.is_some() {
+            return;
+        }
+        let weak = cx.weak_entity();
+        window.open_dialog(cx, move |d, _window, _cx| {
+            let weak_yes = weak.clone();
+            let dir_yes = src.clone();
+            let msg = format!(
+                "检测到旧版 Electron 数据目录：\n{src}\n\n\
+                 其中约 {} 个连接、{} 条凭据。是否现在预览并导入？源目录始终只读。",
+                preview.profiles, preview.credentials
+            );
+            d.title("检测到旧版 RusTerm 数据")
+                .w(px(500.))
+                .centered()
+                .content(move |content, _window, _cx| {
+                    content.child(div().text_sm().child(msg.clone()))
+                })
+                .footer(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("first-start-skip-import")
+                                .label("暂不导入")
+                                .outline()
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("first-start-run-import")
+                                .label("预览并导入")
+                                .primary()
+                                .on_click(move |_, window, cx| {
+                                    let _ = weak_yes.update(cx, |this, cx| {
+                                        this.open_legacy_import_overlay(window, cx);
+                                        if let Some(inp) = this.import_dir_input.clone() {
+                                            inp.update(cx, |s, cx| {
+                                                s.set_value(dir_yes.clone(), window, cx)
+                                            });
+                                        }
+                                        this.refresh_legacy_preview(cx);
+                                    });
+                                    window.close_dialog(cx);
+                                }),
+                        ),
+                )
+        });
     }
 
     pub fn close_legacy_import_overlay(&mut self, cx: &mut gpui_kit::Context<Self>) {
@@ -134,8 +232,9 @@ impl ShellView {
     }
 
     pub fn run_legacy_import(&mut self, cx: &mut gpui_kit::Context<Self>) {
-        if self.vault_locked {
+        if self.vault_locked || self.lock_state.locked {
             self.status = "锁屏状态下禁止导入".into();
+            cx.notify();
             return;
         }
         // 先冲刷本地防抖队列，避免旧内存快照覆盖导入后的 JSON。
@@ -158,6 +257,7 @@ impl ShellView {
                 self.reload_connections_from_disk();
                 self.settings = rus_term_view_logic::storage::load_settings(&self.paths)
                     .unwrap_or(self.settings.clone());
+                self.apply_settings_to_terminals(cx);
                 if let Some(st) = self.import_overlay.as_mut() {
                     st.status = summary;
                     st.report = Some(report);

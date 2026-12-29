@@ -3,9 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use rus_term_core::auth::AuthParams;
-use rus_term_vault::{
-    SecretSlot, decrypt_profile_secret, read_key_pem,
-};
+use rus_term_vault::{SecretSlot, decrypt_profile_secret, read_key_pem};
 use rus_term_view_logic::model::{AuthKind, ConnectionProfile};
 use rus_term_view_logic::storage::StoredConnection;
 use serde_json::Value;

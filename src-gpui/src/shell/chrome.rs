@@ -135,7 +135,44 @@ impl ShellView {
                                 this.settings.theme_mode =
                                     Some(if this.dark { "dark" } else { "light" }.into());
                                 this.persist_settings_now();
+                                this.apply_settings_to_terminals(cx);
                                 cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("toggle-snippets-panel")
+                            .label("片段")
+                            .compact()
+                            .outline()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_right_panel(super::RightPanelKind::Snippets, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("toggle-history-panel")
+                            .label("历史")
+                            .compact()
+                            .outline()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_right_panel(super::RightPanelKind::History, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("open-settings-btn")
+                            .label("设置")
+                            .compact()
+                            .outline()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_settings_overlay(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("lock-workspace-btn")
+                            .label("锁屏")
+                            .compact()
+                            .outline()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.lock_workspace(window, cx);
                             })),
                     ),
             )
@@ -250,8 +287,47 @@ impl ShellView {
         if window.has_active_dialog(cx) {
             return;
         }
+        if self.lock_state.locked {
+            let m = ev.keystroke.modifiers;
+            if ev.keystroke.key.as_str() == "l" && m.control && m.shift && !m.alt {
+                cx.stop_propagation();
+                self.unlock_workspace(window, cx);
+            }
+            return;
+        }
         let k = ev.keystroke.key.as_str();
         let m = ev.keystroke.modifiers;
+        if m.control && m.shift && k == "l" && !m.alt {
+            cx.stop_propagation();
+            self.lock_workspace(window, cx);
+            return;
+        }
+        if self.settings_view.open {
+            if k == "escape" {
+                cx.stop_propagation();
+                self.close_settings_overlay(cx);
+                return;
+            }
+            if !(m.control && !m.alt && !m.shift && k == ",") {
+                return;
+            }
+        }
+        if self.right_panels.cross_history.is_some() && k == "escape" {
+            cx.stop_propagation();
+            self.close_cross_history_search(cx);
+            return;
+        }
+        if m.control && m.alt {
+            if k == "h" {
+                cx.stop_propagation();
+                self.open_cross_history_search(window, cx);
+                return;
+            }
+            if self.dispatch_snippet_shortcut(ev, cx) {
+                cx.stop_propagation();
+                return;
+            }
+        }
         if m.control && m.shift {
             match k {
                 "d" => {
@@ -275,8 +351,23 @@ impl ShellView {
                     cx.notify();
                     return;
                 }
+                "l" => {
+                    cx.stop_propagation();
+                    self.lock_workspace(window, cx);
+                    return;
+                }
                 _ => {}
             }
+        }
+        if self.settings_view.open && k == "escape" {
+            cx.stop_propagation();
+            self.close_settings_overlay(cx);
+            return;
+        }
+        if m.control && !m.alt && !m.shift && k == "," {
+            cx.stop_propagation();
+            self.toggle_settings_overlay(window, cx);
+            return;
         }
         if m.control && !m.alt && k == "tab" {
             cx.stop_propagation();

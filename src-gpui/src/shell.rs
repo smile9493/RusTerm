@@ -1,10 +1,13 @@
 //! 原生多会话工作区主视图 `ShellView`：组合侧栏、标签条、二叉树分屏终端、弹窗队列、
 //! 工作区持久化、tmux 启动流程与断线自动重连。
 
+mod auth_prompts;
 mod chrome;
+mod guards;
 mod legacy_import_ui;
 mod persistence;
 mod sessions;
+mod snippets_ctrl;
 mod splits;
 mod tabs_ctrl;
 
@@ -24,17 +27,16 @@ use rus_term_view_logic::storage::{DataPaths, DebouncedStorage, StoredConnection
 use rus_term_view_logic::tabs_model::{TabModel, TabsModel};
 
 use crate::connect_bar::ConnectBarState;
-use crate::dialogs::{
-    DialogQueue, HostKeyDialogData, KbdDialogData, QueuedPrompt, cancel_queued_prompt,
-    present_queued_prompt,
-};
+use crate::dialogs::{DialogQueue, cancel_queued_prompt, present_queued_prompt};
 use crate::panels::sidebar::{SidebarState, render_sidebar};
 use crate::session_controller::SessionController;
 use crate::split_resize_overlay::{BoundsCell, DragSlot, new_bounds_cell, new_drag_slot};
 use crate::terminal_view::TerminalView;
 use crate::theme::{AppTheme, color};
 
-pub struct ShellView {
+pub use snippets_ctrl::{RightPanelKind, RightPanels};
+
+pub(crate) struct ShellView {
     pub dark: bool,
     pub theme: AppTheme,
     pub paths: DataPaths,
@@ -60,8 +62,14 @@ pub struct ShellView {
     pub reconnecting_tabs: HashSet<String>,
     pub vault_locked: bool,
     pub passphrase_cache: HashMap<String, String>,
+    pub passphrase_prompt_counts: HashMap<String, u32>,
     pub import_overlay: Option<legacy_import_ui::ImportOverlayState>,
     pub import_dir_input: Option<gpui_kit::Entity<gpui_kit::component::input::InputState>>,
+    pub lock_state: crate::lock_overlay::LockState,
+    pub lock_focus_handle: gpui_kit::FocusHandle,
+    pub right_panels: RightPanels,
+    pub settings_view: crate::settings_view::SettingsState,
+    pub(crate) had_overlay_open: bool,
 }
 
 impl ShellView {
@@ -131,9 +139,16 @@ impl ShellView {
             reconnecting_tabs: HashSet::new(),
             vault_locked: false,
             passphrase_cache: HashMap::new(),
+            passphrase_prompt_counts: HashMap::new(),
             import_overlay: None,
             import_dir_input: None,
+            lock_state: crate::lock_overlay::LockState::new(),
+            lock_focus_handle: cx.focus_handle(),
+            right_panels: RightPanels::new(window, cx),
+            settings_view: crate::settings_view::SettingsState::new(window, cx),
+            had_overlay_open: false,
         };
+        view.check_first_start_legacy_prompt(window, cx);
         view.ensure_terminals_for_existing_tabs(cx);
         let restored: Vec<(String, Vec<String>, HashMap<String, String>)> = view
             .tabs
@@ -171,11 +186,20 @@ impl ShellView {
             return;
         }
         let core = self.controller.core.clone();
+        let profile = self
+            .profile_for_pane(pane_id)
+            .unwrap_or_else(|| self.default_shell_profile());
+        let hooks = self.build_term_input_hooks(profile, cx);
+        let log_root = self.paths.root.clone();
+        let settings = self.settings.clone();
+        let dark = self.dark;
         let weak = cx.weak_entity();
         let pid = pane_id.to_string();
         let term = cx.new(move |cx| {
             let mut t = TerminalView::new_with_core(core, cx);
-            t.dark = false;
+            t.dark = dark;
+            t.hooks = Some(hooks);
+            t.apply_live_settings(&settings, dark, &log_root);
             let weak_cb = weak.clone();
             let pid_cb = pid.clone();
             t.on_activate_pane = Some(std::rc::Rc::new(move |_window, app| {
@@ -229,6 +253,9 @@ impl ShellView {
     ) {
         for ev in events {
             self.handle_prompt_event(&ev);
+            if self.lock_state.locked {
+                continue;
+            }
             let effects = self.controller.handle_event(&ev);
             self.apply_pane_effects(effects, window, cx);
         }
@@ -238,88 +265,6 @@ impl ShellView {
         cx.notify();
     }
 
-    fn handle_prompt_event(&mut self, ev: &CoreEvent) {
-        match ev {
-            CoreEvent::HostKeyPrompt {
-                id,
-                session_id,
-                host,
-                port,
-                fingerprint,
-                algorithm,
-                changed,
-                ..
-            } => {
-                let pane_id = self
-                    .pane_for_session_or_conn(session_id)
-                    .unwrap_or_default();
-                self.dialog_queue.push_unique(QueuedPrompt::HostKey {
-                    key: format!("{pane_id}:{session_id}"),
-                    data: HostKeyDialogData {
-                        id: id.clone(),
-                        host: host.clone(),
-                        port: *port,
-                        fingerprint: fingerprint.clone(),
-                        algorithm: algorithm.clone(),
-                        changed: *changed,
-                    },
-                });
-            }
-            CoreEvent::KbdPrompt {
-                id,
-                session_id,
-                name,
-                instructions,
-                prompts,
-            } => {
-                let pane_id = self
-                    .pane_for_session_or_conn(session_id)
-                    .unwrap_or_default();
-                self.dialog_queue.push_unique(QueuedPrompt::Kbd {
-                    key: format!("{pane_id}:{session_id}"),
-                    data: KbdDialogData {
-                        id: id.clone(),
-                        name: name.clone(),
-                        instructions: instructions.clone(),
-                        prompts: prompts.clone(),
-                    },
-                });
-            }
-            CoreEvent::PassphrasePrompt {
-                id,
-                session_id,
-                prompt,
-            } => {
-                let pane_id = self
-                    .pane_for_session_or_conn(session_id)
-                    .unwrap_or_default();
-                self.dialog_queue.push_unique(QueuedPrompt::Passphrase {
-                    key: format!("{pane_id}:{session_id}"),
-                    id: id.clone(),
-                    prompt: prompt.clone(),
-                });
-            }
-            _ => {}
-        }
-    }
-
-    fn pane_for_session_or_conn(&self, session_or_conn: &str) -> Option<String> {
-        if let Some((pid, _)) = self.controller.pty_to_pane.get(session_or_conn) {
-            return Some(pid.clone());
-        }
-        for (tid, tc) in &self.controller.tabs {
-            if tc.connection_id == session_or_conn {
-                return self
-                    .tabs
-                    .tabs
-                    .iter()
-                    .find(|t| &t.id == tid)
-                    .map(|t| t.active_pane_key.clone());
-            }
-        }
-        None
-    }
-
     pub fn pump_dialog_queue(&mut self, cx: &mut Context<Self>) {
         let weak = cx.weak_entity();
         let win = self.window_handle;
@@ -327,7 +272,11 @@ impl ShellView {
             let busy_or_opened = cx.update_window(win, |_, window, app| {
                 if let Some(view) = weak.upgrade() {
                     view.update(app, |this, app_cx| {
-                        if this.dialog_queue.is_busy() || window.has_active_dialog(app_cx) {
+                        if this.lock_state.locked
+                            || this.dialog_queue.is_locked()
+                            || this.dialog_queue.is_busy()
+                            || window.has_active_dialog(app_cx)
+                        {
                             return true;
                         }
                         let Some(item) = this.dialog_queue.pop_next() else {
@@ -476,7 +425,34 @@ impl ShellView {
 }
 
 impl Render for ShellView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.lock_state.locked {
+            self.had_overlay_open = true;
+            return self.render_lock_screen(cx);
+        }
+        let overlay_open = self.settings_view.open
+            || self.import_overlay.is_some()
+            || window.has_active_dialog(cx);
+        if self.had_overlay_open && !overlay_open {
+            // 渲染期间不得修改实体状态：延后到本帧结束后再恢复终端焦点。
+            let weak = cx.weak_entity();
+            let win = self.window_handle;
+            cx.defer(move |cx| {
+                let _ = cx.update_window(win, move |_, window, app| {
+                    if let Some(view) = weak.upgrade() {
+                        view.update(app, |this, cx| {
+                            if let Some(ap) =
+                                this.tabs.active_tab().map(|t| t.active_pane_key.clone())
+                            {
+                                this.focus_pane(&ap, window, cx);
+                            }
+                        });
+                    }
+                });
+            });
+        }
+        self.had_overlay_open = overlay_open;
+        let _window = window;
         for term in self.terminals.values() {
             term.update(cx, |t, _| t.dark = self.dark);
         }
@@ -526,17 +502,21 @@ impl Render for ShellView {
             );
             root_with_body = root_with_body.child(quick_bar);
         }
-        root_with_body
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .flex()
-                    .child(body)
-                    .child(div().flex_1().min_w(px(0.)).h_full().child(workspace_area)),
-            )
+        let right_panel = self.render_right_panel(cx);
+        let mut with_body = root_with_body.child(
+            div()
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .child(body)
+                .child(div().flex_1().min_w(px(0.)).h_full().child(workspace_area))
+                .children(right_panel),
+        );
+        with_body = with_body
             .child(self.status_bar(&pal, cx))
             .children(self.render_import_overlay(cx))
-            .into_any_element()
+            .children(self.render_cross_history_if_open(_window, cx))
+            .children(self.render_settings_overlay(_window, cx));
+        with_body.into_any_element()
     }
 }

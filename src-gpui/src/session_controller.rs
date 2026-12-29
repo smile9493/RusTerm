@@ -98,7 +98,7 @@ impl SessionController {
 
     pub fn clear_secrets(&mut self) {
         for value in self.secrets.values_mut() {
-            value.clear();
+            zeroize::Zeroize::zeroize(value);
         }
         self.secrets.clear();
     }

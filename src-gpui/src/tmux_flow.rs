@@ -50,6 +50,7 @@ pub fn start_pane_boot(
             cx.spawn(async move |_this, cx| {
                 timer_exec.timer(Duration::from_millis(80)).await;
                 if let Some(core) = core_if_alive(&weak_task, &boot, cx) {
+                    record_boot_history(&weak_task, &boot, &cmd, cx);
                     let _ = core.pty_write(&boot.session_id, format!("{cmd}\r").into_bytes());
                 }
             })
@@ -132,6 +133,19 @@ fn pane_alive_in_view(view: &ShellView, boot: &BootContext) -> bool {
             && p.session_id.as_deref() == Some(boot.session_id.as_str())
             && p.phase == PanePhase::Open
     })
+}
+
+fn record_boot_history(
+    weak: &WeakEntity<ShellView>,
+    boot: &BootContext,
+    cmd: &str,
+    cx: &mut gpui_kit::AsyncApp,
+) {
+    let _ = weak.update(cx, |view, _cx| {
+        if let Some(profile) = view.profile_for_pane(&boot.pane_id) {
+            view.record_startup_for_profile(cmd, &profile);
+        }
+    });
 }
 
 fn core_if_alive(
@@ -243,6 +257,7 @@ impl TmuxFlowTask {
         if let Some(cmd) = &self.boot_cmd
             && let Some(core_now) = core_if_alive(&self.weak, &self.boot, cx)
         {
+            record_boot_history(&self.weak, &self.boot, cmd, cx);
             let _ = core_now.pty_write(&self.boot.session_id, format!("{cmd}\r").into_bytes());
         }
     }
