@@ -572,8 +572,14 @@ impl EventListener for EventProxy {
 > - 已实现：DPAPI 原生凭据库与旧版数据导入、密钥库与加密备份、Agent/SSH 配置、认证重试、prod 护栏与锁屏、片段包与历史、五分区设置（`settings_view.rs` + `settings_view/`）。
 > - 自动化：`cargo test --workspace --features rus-term-core/test-server`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all --check`、`node scripts/check-repo-hygiene.mjs` 全部通过。
 > - 稳定性修复：`render()` 内不再同步调用 `focus_pane`（改为 `cx.defer`）；2FA/私钥口令弹窗补 `on_ok`，Enter 提交而非被当作取消；弹窗不得在 `Root` 挂载前打开。
-> - 未完成：`scripts/e2e-m3-win.ps1` 最近一次（对应修复前的构建）43 通过、14 失败，其中护栏后历史写入、片段编辑器、PIN 解锁等项原因未定位，需在手动或加日志后复测。该脚本的鼠标/前台焦点判定不可靠，应改为仅记录。
-> - 已知遗留：`src-gpui/src/dialogs_extra.rs` 为 M2 遗留超过 800 行硬上限，待后续拆分。
+> - **遗留问题（M3 实机验收未闭环，进入 M4 前需处理）**：
+>   1. `scripts/e2e-m3-win.ps1` 最近一次（对应修复前构建）43 通过、14 失败，上述修复后未复测。
+>   2. 护栏弹窗关闭后紧随输入的命令（`ssh -p 22 ...`、`rm -rf /tmp/nonexistent_m3` 确认路径）未写入 `command-history.json`，而之后的 `sshpass -p` 命令能写入；怀疑弹窗关闭后焦点未回终端或 `guard_in_flight` 未清除，尚无证据，需在 `ask_guard_confirm` / `guard_in_flight` 处加 `tracing` 日志后复现。「跨机搜索命中 `ssh -p 22`」是该问题的连带失败。
+>   3. 片段面板点「+ 新建片段」后辅助功能树中找不到编辑器输入框（`Edit count=0`），导致保存新片段、卡片查找、片段运行 3 项连带失败；内置 `linux-ops` 数据层默认启用，UI 层原因未定位。
+>   4. 正确 PIN 解锁超时：`verify_pin` 用 scrypt（`log_n=14`），debug 构建下耗时可能超过脚本 5 秒等待，未实测；DevVault「已连接」与 EncKeyRetry 连接成功两项超时无应用日志（`app.err`/`app.out` 为空），无法区分连接失败与检测时机问题。
+>   5. E2E 脚本中「物理鼠标坐标未移动」「前台焦点未切换」「启动未抢前台」三项判定不可靠（脚本无相应调用，新进程启动本身会获得前台，也可能是用户手动操作），应改为仅记录不判失败。
+>   6. `src-gpui/src/dialogs_extra.rs` 为 M2 遗留，1013 行超过 800 行硬上限，待拆分。
+>   7. 实机 E2E 须遵守：不移动物理鼠标、不切换前台窗口，且应在卡死时先看日志而非反复重跑。
 
 **任务清单**
 1. `rus-term-vault`：DPAPI `RT01` 加解密、`native-vault.json`、旧版 `v10` AES-GCM（`Local State` + `CryptUnprotectData`）导入器、`keys/` 密钥库（导入私钥、生成新密钥、查看公钥/指纹、部署公钥到远端并检查 `usedBy` 引用）、`vault-backup.ts` 兼容的加密备份/恢复。
