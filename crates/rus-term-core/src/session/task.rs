@@ -107,6 +107,7 @@ async fn session_task(
     implicit: bool,
     mut cmd_rx: mpsc::UnboundedReceiver<SessionCmd>,
 ) {
+    let conn_id = conn.id.clone();
     let mut exit_code: Option<u32> = None;
     let mut clean_close = false;
 
@@ -185,16 +186,28 @@ async fn session_task(
         }
     }
 
-    if !clean_close {
-        let reason = if exit_code.is_some() {
-            "remote closed"
-        } else {
-            "transport closed"
-        };
+    // 只有 PTY 传输意外关闭（非主动 Close、非收到 ExitStatus）才上报会话断线；
+    // 普通 `exit` 仅触发 `PtyExit`，由视图层区分「shell 退出」与「SSH 断开」。
+    let transport_closed = !clean_close && exit_code.is_none();
+    if transport_closed {
+        let reason = "transport closed".to_string();
         let _ = ctx.event_tx.send(CoreEvent::SessionDisconnected {
             session_id: id.clone(),
-            reason: reason.to_string(),
+            reason: reason.clone(),
         });
+        let intentional = ctx
+            .intentional_disconnects
+            .lock()
+            .map(|s| s.contains(&conn_id))
+            .unwrap_or(false);
+        if !intentional && ctx.mark_disconnected_once(&conn_id) {
+            let _ = ctx
+                .event_tx
+                .send(crate::types::CoreEvent::ConnectionDisconnected {
+                    connection_id: conn_id,
+                    reason,
+                });
+        }
     }
     let _ = ctx.event_tx.send(CoreEvent::PtyExit {
         session_id: id,

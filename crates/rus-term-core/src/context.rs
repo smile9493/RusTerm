@@ -22,9 +22,21 @@ pub struct CoreContext {
     pub pass_waiters: PassWaiters,
     pub event_tx: mpsc::UnboundedSender<CoreEvent>,
     pub next_channel: AtomicU32,
+    /// 已上报过整条连接断开的 connection_id，避免 keepalive / transport / 多 PTY 重复上报。
+    pub disconnected_once: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// 用户/控制器主动关闭的连接，PTY 退出时不视为意外断线。
+    pub intentional_disconnects: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 impl CoreContext {
+    /// 尝试标记连接断开；首次返回 true 并由调用方发出事件，后续重复调用返回 false。
+    pub fn mark_disconnected_once(&self, connection_id: &str) -> bool {
+        self.disconnected_once
+            .lock()
+            .map(|mut set| set.insert(connection_id.to_string()))
+            .unwrap_or(false)
+    }
+
     pub fn new(event_tx: mpsc::UnboundedSender<CoreEvent>) -> Arc<Self> {
         Arc::new(Self {
             connections: Default::default(),
@@ -37,6 +49,8 @@ impl CoreContext {
             pass_waiters: Default::default(),
             event_tx,
             next_channel: AtomicU32::new(1),
+            disconnected_once: Default::default(),
+            intentional_disconnects: Default::default(),
         })
     }
 

@@ -33,6 +33,7 @@ bytes = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tracing = "0.1"
+regex = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "fs", "io-util", "io-std", "process", "macros"] }
 russh-config = { git = "https://github.com/Eugeny/russh.git", rev = "44cdd087752f990b02e32ed6558c39050d3bc715" }
 russh-sftp = "4"

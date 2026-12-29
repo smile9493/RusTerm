@@ -168,10 +168,30 @@ pub struct SessionHandler {
     pub strict_host_key: bool,
     pub known_hosts_path: Option<PathBuf>,
     pub remote_forwards: crate::tunnels::ForwardTable,
+    pub disconnect_notify: Option<crate::ssh::DisconnectNotify>,
 }
 
 impl Handler for SessionHandler {
     type Error = russh::Error;
+
+    async fn disconnected(
+        &mut self,
+        reason: russh::client::DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        if let Some(cb) = &self.disconnect_notify {
+            let text = match &reason {
+                russh::client::DisconnectReason::ReceivedDisconnect(info) => {
+                    format!(
+                        "remote disconnect ({:?}): {}",
+                        info.reason_code, info.message
+                    )
+                }
+                russh::client::DisconnectReason::Error(err) => format!("transport error: {err}"),
+            };
+            cb(&text);
+        }
+        Ok(())
+    }
 
     async fn server_channel_open_forwarded_tcpip(
         &mut self,

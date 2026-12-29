@@ -61,11 +61,11 @@ pub async fn data_in_tmux(
     Ok(())
 }
 
-fn try_enter_tmux(sess: &TestSession, channel: ChannelId, trimmed: &str) -> Option<String> {
+async fn try_enter_tmux(sess: &TestSession, channel: ChannelId, trimmed: &str) -> Option<String> {
     if !trimmed.starts_with("tmux attach-session") && !trimmed.starts_with("tmux new-session") {
         return None;
     }
-    let mut st = sess.tmux.blocking_lock();
+    let mut st = sess.tmux.lock().await;
     if !st.installed {
         return None;
     }
@@ -88,9 +88,7 @@ fn try_enter_tmux(sess: &TestSession, channel: ChannelId, trimmed: &str) -> Opti
     if trimmed.contains("set-option") && trimmed.contains("mouse on") && !fail_mouse {
         entry.mouse_on = true;
     }
-    sess.active_tmux
-        .blocking_lock()
-        .insert(channel, name.clone());
+    sess.active_tmux.lock().await.insert(channel, name.clone());
     drop(st);
     let tag = if is_attach {
         "ATTACHED"
@@ -111,7 +109,7 @@ pub async fn run_line(
     session: &mut Session,
 ) -> Result<(), russh::Error> {
     let trimmed = line.trim().to_string();
-    if let Some(out) = try_enter_tmux(sess, channel, &trimmed) {
+    if let Some(out) = try_enter_tmux(sess, channel, &trimmed).await {
         let _ = session.data(channel, bytes::Bytes::from(out.into_bytes()));
         return Ok(());
     }

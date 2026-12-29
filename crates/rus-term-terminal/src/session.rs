@@ -5,7 +5,7 @@ use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
-use alacritty_terminal::term::{Config, Osc52, TermMode};
+use alacritty_terminal::term::{Config as AlacTermConfig, Osc52, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
 
 use crate::input::{Modifiers, TermKey, encode_key, encode_paste};
@@ -62,6 +62,37 @@ pub struct TermHandle {
     osc7_pending: Vec<u8>,
     title: String,
     cwd: Option<String>,
+    config: TermOptions,
+}
+
+/// 可动态调整的终端行为参数（回滚行数与 OSC 52 开关）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TermOptions {
+    pub scrollback: usize,
+    pub osc52_enabled: bool,
+}
+
+impl Default for TermOptions {
+    fn default() -> Self {
+        Self {
+            scrollback: 10_000,
+            osc52_enabled: true,
+        }
+    }
+}
+
+impl TermOptions {
+    fn to_alacritty(self) -> AlacTermConfig {
+        AlacTermConfig {
+            scrolling_history: self.scrollback.clamp(500, 50_000),
+            osc52: if self.osc52_enabled {
+                Osc52::OnlyCopy
+            } else {
+                Osc52::Disabled
+            },
+            ..AlacTermConfig::default()
+        }
+    }
 }
 
 impl TermHandle {
@@ -70,16 +101,15 @@ impl TermHandle {
     }
 
     pub fn with_palette(size: TermSize, palette: TerminalPalette) -> Self {
+        Self::with_options(size, palette, TermOptions::default())
+    }
+
+    pub fn with_options(size: TermSize, palette: TerminalPalette, options: TermOptions) -> Self {
         let effects = Arc::new(Mutex::new(SideEffects::default()));
         let proxy = EventProxy {
             inner: effects.clone(),
         };
-        let config = Config {
-            scrolling_history: 10_000,
-            osc52: Osc52::OnlyCopy,
-            ..Config::default()
-        };
-        let term = Term::new(config, &size, proxy);
+        let term = Term::new(options.to_alacritty(), &size, proxy);
         Self {
             term,
             processor: Processor::new(),
@@ -88,6 +118,14 @@ impl TermHandle {
             osc7_pending: Vec::new(),
             title: String::new(),
             cwd: None,
+            config: options,
+        }
+    }
+
+    pub fn set_options(&mut self, options: TermOptions) {
+        if self.config != options {
+            self.config = options;
+            self.term.set_options(options.to_alacritty());
         }
     }
 

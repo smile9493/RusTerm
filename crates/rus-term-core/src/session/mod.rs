@@ -87,10 +87,30 @@ pub async fn connect_shared(
     }
     let prompter = ctx.prompter(conn_id);
     let remote_forwards = ctx.new_forward_table();
+    let weak_ctx = Arc::downgrade(ctx);
+    let notify_cid = conn_id.to_string();
+    let disconnect_notify: ssh::DisconnectNotify = Arc::new(move |reason: &str| {
+        if let Some(strong) = weak_ctx.upgrade() {
+            let intentional = strong
+                .intentional_disconnects
+                .lock()
+                .map(|s| s.contains(&notify_cid))
+                .unwrap_or(false);
+            if !intentional && strong.mark_disconnected_once(&notify_cid) {
+                let _ = strong
+                    .event_tx
+                    .send(crate::types::CoreEvent::ConnectionDisconnected {
+                        connection_id: notify_cid.clone(),
+                        reason: reason.to_string(),
+                    });
+            }
+        }
+    });
     let hop_ctx = ssh::HopContext {
         session_id: conn_id,
         prompter: &prompter,
         remote_forwards,
+        disconnect_notify: Some(disconnect_notify),
     };
     let established = ssh::establish(&spec, auth, &hop_ctx).await?;
     let target = format!("{}@{}:{}", spec.username, spec.host, spec.port);
@@ -145,12 +165,19 @@ fn spawn_keepalive(ctx: &Arc<CoreContext>, conn: &Arc<Connection>, keepalive_sec
                     }
                 }
                 Err(err) => {
-                    let _ = ctx
-                        .event_tx
-                        .send(crate::types::CoreEvent::ConnectionDisconnected {
-                            connection_id: conn_id.clone(),
-                            reason: format!("keepalive failed: {err}"),
-                        });
+                    let intentional = ctx
+                        .intentional_disconnects
+                        .lock()
+                        .map(|s| s.contains(&conn_id))
+                        .unwrap_or(false);
+                    if !intentional && ctx.mark_disconnected_once(&conn_id) {
+                        let _ =
+                            ctx.event_tx
+                                .send(crate::types::CoreEvent::ConnectionDisconnected {
+                                    connection_id: conn_id.clone(),
+                                    reason: format!("keepalive failed: {err}"),
+                                });
+                    }
                     break;
                 }
             }
@@ -186,6 +213,12 @@ pub async fn open_connection(
         .lock()
         .await
         .insert(id.clone(), conn.clone());
+    if let Ok(mut set) = ctx.disconnected_once.lock() {
+        set.remove(&id);
+    }
+    if let Ok(mut set) = ctx.intentional_disconnects.lock() {
+        set.remove(&id);
+    }
     spawn_keepalive(ctx, &conn, params.keepalive_secs);
     Ok(ConnectionInfo {
         connection_id: id.clone(),
@@ -195,12 +228,15 @@ pub async fn open_connection(
 }
 
 pub async fn close_connection(ctx: &Arc<CoreContext>, id: &str) -> Result<(), String> {
-    let conn = ctx
-        .connections
-        .lock()
-        .await
-        .remove(id)
-        .ok_or_else(|| format!("unknown connection: {id}"))?;
+    if let Ok(mut set) = ctx.intentional_disconnects.lock() {
+        set.insert(id.to_string());
+    }
+    if let Ok(mut set) = ctx.disconnected_once.lock() {
+        set.insert(id.to_string());
+    }
+    let Some(conn) = ctx.connections.lock().await.remove(id) else {
+        return Ok(());
+    };
     conn.shared.disconnect_all().await;
     Ok(())
 }

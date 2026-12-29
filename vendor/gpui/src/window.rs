@@ -8644,6 +8644,95 @@ impl Window {
         let _ = self.dispatch_event(event, cx);
     }
 
+    /// 自动化辅助：判断当前是否需要重绘以刷新命中测试树。
+    pub fn invalidator_is_dirty_check(&self) -> bool {
+        self.invalidator.is_dirty()
+    }
+
+    /// 自动化辅助：返回给定窗口坐标命中的 hitbox 数量与前几个 id。
+    pub fn hit_test_at(&self, pos: Point<Pixels>) -> Vec<u64> {
+        let ht = self.rendered_frame.hit_test(pos);
+        let ids: Vec<u64> = ht.ids.iter().map(|id| id.0).collect();
+        let detail: Vec<String> = self
+            .rendered_frame
+            .hitboxes
+            .iter()
+            .filter(|h| ht.ids.contains(&h.id))
+            .map(|h| format!("id={} b=({:.0},{:.0}..{:.0},{:.0}) mask={} beh={:?}", h.id.0, h.bounds.origin.x, h.bounds.origin.y, h.bounds.origin.x + h.bounds.size.width, h.bounds.origin.y + h.bounds.size.height, h.content_mask.bounds.contains(&pos), h.behavior))
+            .collect();
+        eprintln!(
+            "[bridge] hit_test pos=({},{}) vp=({},{}) scale={} count={} hover_count={} listeners={} active={} last_kb={}\n  {}",
+            pos.x, pos.y, self.viewport_size.width, self.viewport_size.height, self.scale_factor, ht.ids.len(),
+            ht.hover_hitbox_count, self.rendered_frame.mouse_listeners.len(), self.active.get(), self.last_input_was_keyboard(),
+            detail.join("\n  ")
+        );
+        let small: Vec<String> = self
+            .rendered_frame
+            .hitboxes
+            .iter()
+            .filter(|h| h.id.0 >= 540)
+            .map(|h| {
+                format!(
+                    "id={} b=({:.1},{:.1})..({:.1},{:.1}) mask=({:.1},{:.1})..({:.1},{:.1})",
+                    h.id.0,
+                    h.bounds.origin.x, h.bounds.origin.y,
+                    h.bounds.origin.x + h.bounds.size.width, h.bounds.origin.y + h.bounds.size.height,
+                    h.content_mask.bounds.origin.x, h.content_mask.bounds.origin.y,
+                    h.content_mask.bounds.origin.x + h.content_mask.bounds.size.width,
+                    h.content_mask.bounds.origin.y + h.content_mask.bounds.size.height,
+                )
+            })
+            .collect();
+        eprintln!("[bridge] last hitboxes:\n  {}", small.join("\n  "));
+        eprintln!(
+            "[bridge] window prompt={} active_dialogs_check={} focus={:?} deferred={}",
+            self.has_active_prompt(),
+            self.prompt.is_some(),
+            self.focus.map(|f| f.0),
+            self.rendered_frame.deferred_draws.len()
+        );
+        ids
+    }
+
+    /// 自动化专用：直接向当前聚焦的 input handler 提交文本（等价于 IME / WM_CHAR 上屏）。
+    pub fn simulate_text_input(&mut self, text: &str, cx: &mut App) {
+        if self.invalidator.is_dirty() {
+            self.draw(cx).clear(cx);
+        }
+        if let Some(mut input_handler) = self.platform_window.take_input_handler() {
+            input_handler.dispatch_input(text, self, cx);
+            self.platform_window.set_input_handler(input_handler);
+        }
+    }
+
+    /// 自动化专用：模拟一次按键按下与抬起（走 key bindings 与 key_down 监听）。
+    pub fn simulate_key_press(&mut self, key: impl Into<String>, mut modifiers: Modifiers, cx: &mut App) {
+        let key_str: String = key.into();
+        let key_char = if key_str.chars().count() == 1 && !modifiers.control && !modifiers.platform {
+            modifiers.alt = false;
+            Some(key_str.clone())
+        } else {
+            None
+        };
+        let ks = Keystroke {
+            modifiers,
+            key: key_str,
+            key_char,
+        };
+        let _ = self.dispatch_event(
+            PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: ks.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+        let _ = self.dispatch_event(
+            PlatformInput::KeyUp(crate::KeyUpEvent { keystroke: ks }),
+            cx,
+        );
+    }
+
     #[inline(never)]
     fn take_element_state(
         &mut self,

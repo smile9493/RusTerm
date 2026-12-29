@@ -98,16 +98,20 @@ pub struct Established {
     pub remote_forwards: crate::tunnels::ForwardTable,
 }
 
+pub type DisconnectNotify = Arc<dyn Fn(&str) + Send + Sync>;
+
 pub struct HopContext<'a> {
     pub session_id: &'a str,
     pub prompter: &'a Prompter,
     pub remote_forwards: crate::tunnels::ForwardTable,
+    pub disconnect_notify: Option<DisconnectNotify>,
 }
 
 fn make_handler(
     spec: &TargetSpec,
     prompter: &Prompter,
     remote_forwards: crate::tunnels::ForwardTable,
+    disconnect_notify: Option<DisconnectNotify>,
 ) -> SessionHandler {
     SessionHandler {
         prompter: prompter.clone(),
@@ -116,6 +120,7 @@ fn make_handler(
         strict_host_key: spec.strict_host_key,
         known_hosts_path: spec.known_hosts_path.clone(),
         remote_forwards,
+        disconnect_notify,
     }
 }
 
@@ -175,7 +180,7 @@ pub async fn establish(
     }
     let mut upstream: Vec<client::Handle<SessionHandler>> = Vec::new();
     for (idx, hop) in hops[..total - 1].iter().enumerate() {
-        let handler = make_handler(hop, ctx.prompter, ctx.remote_forwards.clone());
+        let handler = make_handler(hop, ctx.prompter, ctx.remote_forwards.clone(), None);
         let mut handle = connect_hop_transport(hop, &upstream, handler).await?;
         let hop_prompter = Prompter {
             session_id: format!("{}:hop{idx}", ctx.session_id),
@@ -186,7 +191,12 @@ pub async fn establish(
     }
 
     let last = &hops[total - 1];
-    let handler = make_handler(last, ctx.prompter, ctx.remote_forwards.clone());
+    let handler = make_handler(
+        last,
+        ctx.prompter,
+        ctx.remote_forwards.clone(),
+        ctx.disconnect_notify.clone(),
+    );
     let mut handle = connect_hop_transport(last, &upstream, handler).await?;
     login_hop(&mut handle, last, auth, ctx.prompter).await?;
 

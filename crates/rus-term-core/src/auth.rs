@@ -386,3 +386,77 @@ pub async fn run_agent_auth<H: russh::client::Handler>(
 fn key_fingerprint(key: &russh::keys::PublicKey) -> String {
     key.fingerprint(HashAlg::Sha256).to_string()
 }
+
+/// SSH Agent 可用性探测结果（OpenSSH 命名管道与 Pageant 分别检测，供设置页展示）。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentStatus {
+    pub openssh_available: bool,
+    pub pageant_available: bool,
+    pub available: bool,
+    pub identity_count: usize,
+    pub fingerprints: Vec<String>,
+    pub detail: String,
+}
+
+/// 探测 Windows OpenSSH ssh-agent 与 Pageant 是否响应，并列出已加载公钥指纹。
+pub async fn probe_agent_status() -> AgentStatus {
+    let mut fingerprints = Vec::new();
+    let mut openssh_ok = false;
+    #[cfg(windows)]
+    if let Ok(stream) = openssh_pipe_connect().await {
+        let mut client = AgentClient::connect(BoxedStream(Box::new(stream)));
+        if let Ok(ids) = client.request_identities().await {
+            openssh_ok = true;
+            for id in &ids {
+                if let Some(pk) = identity_pubkey(id) {
+                    fingerprints.push(key_fingerprint(&pk));
+                }
+            }
+        }
+    }
+    let mut pageant_ok = false;
+    #[cfg(windows)]
+    if let Ok(stream) = pageant::PageantStream::new().await {
+        let mut client = AgentClient::connect(BoxedStream(Box::new(stream)));
+        if let Ok(ids) = client.request_identities().await {
+            pageant_ok = true;
+            for id in &ids {
+                if let Some(pk) = identity_pubkey(id)
+                    && !fingerprints.contains(&key_fingerprint(&pk))
+                {
+                    fingerprints.push(key_fingerprint(&pk));
+                }
+            }
+        }
+    }
+    #[cfg(unix)]
+    if let Some(var) = std::env::var("SSH_AUTH_SOCK")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        && let Ok(stream) = tokio::net::UnixStream::connect(var).await
+    {
+        let mut client = AgentClient::connect(BoxedStream(Box::new(stream)));
+        if let Ok(ids) = client.request_identities().await {
+            openssh_ok = true;
+            for id in &ids {
+                if let Some(pk) = identity_pubkey(id) {
+                    fingerprints.push(key_fingerprint(&pk));
+                }
+            }
+        }
+    }
+    let detail = if openssh_ok || pageant_ok {
+        format!("Agent 可用（已加载 {} 个公钥）", fingerprints.len())
+    } else {
+        "未检测到可用的 OpenSSH Agent 服务或 Pageant".into()
+    };
+    AgentStatus {
+        openssh_available: openssh_ok,
+        pageant_available: pageant_ok,
+        available: openssh_ok || pageant_ok,
+        identity_count: fingerprints.len(),
+        fingerprints,
+        detail,
+    }
+}
