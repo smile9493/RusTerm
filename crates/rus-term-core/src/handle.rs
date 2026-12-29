@@ -30,6 +30,7 @@ impl Drop for OwnedLoop {
 #[derive(Clone)]
 pub struct CoreHandle {
     cmd_tx: mpsc::UnboundedSender<CoreCommand>,
+    rt_handle: Option<RuntimeHandle>,
     _owned: Option<Arc<OwnedLoop>>,
 }
 
@@ -39,6 +40,7 @@ impl CoreHandle {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let ctx = CoreContext::new(event_tx);
+        let (rt_tx, rt_rx) = std::sync::mpsc::channel::<RuntimeHandle>();
         let thread = std::thread::Builder::new()
             .name("rus-term-core".into())
             .spawn(move || {
@@ -50,10 +52,13 @@ impl CoreHandle {
                 else {
                     return;
                 };
+                let _ = rt_tx.send(rt.handle().clone());
                 rt.block_on(run_command_loop(ctx, cmd_rx));
             })?;
+        let rt_handle = rt_rx.recv().ok();
         let handle = Self {
             cmd_tx: cmd_tx.clone(),
+            rt_handle,
             _owned: Some(Arc::new(OwnedLoop {
                 cmd_tx,
                 thread: std::sync::Mutex::new(Some(thread)),
@@ -71,10 +76,16 @@ impl CoreHandle {
         (
             Self {
                 cmd_tx,
+                rt_handle: Some(rt),
                 _owned: None,
             },
             event_rx,
         )
+    }
+
+    /// 核心后台 Tokio runtime 句柄（供前台把 scrypt 等重 CPU 工作放到 `spawn_blocking` 执行）。
+    pub fn runtime_handle(&self) -> Option<RuntimeHandle> {
+        self.rt_handle.clone()
     }
 
     pub fn command_sender(&self) -> mpsc::UnboundedSender<CoreCommand> {

@@ -1,7 +1,12 @@
 //! 不依赖 GPUI 的纯视图逻辑：主题 token 解析、连接模型、分屏树、工作区与 tmux 决策。
 //! 该 crate 保证可以脱离窗口独立运行单测。
 
+pub mod history;
+pub mod input_tracker;
 pub mod model;
+pub mod pin;
+pub mod snippet_packs;
+pub mod snippets;
 pub mod split_layout;
 pub mod storage;
 pub mod tabs_model;

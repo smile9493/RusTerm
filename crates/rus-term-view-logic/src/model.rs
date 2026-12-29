@@ -299,6 +299,49 @@ pub fn resolve_tab_title_with_preference(
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct HighlightRule {
+    pub id: String,
+    pub pattern: String,
+    pub color: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+pub fn default_guard_patterns() -> Vec<String> {
+    [
+        r"\brm\s+-[^\s]*r[^\s]*f|\brm\s+-[^\s]*f[^\s]*r",
+        r"\bmkfs(?:\.[a-z0-9]+)?\b",
+        r"\bdd\s+[^\n]*of=/dev/",
+        r":\(\)\s*\{.*\};:",
+        r"\b(reboot|poweroff|shutdown)\b",
+        r"\biptables\s+-F\b",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect()
+}
+
+pub fn default_highlight_rules() -> Vec<HighlightRule> {
+    [
+        ("err", r"\b(ERROR|FATAL|CRITICAL|panic)\b", "#f85149"),
+        ("warn", r"\b(WARN|WARNING)\b", "#d29922"),
+        ("ok", r"\b(OK|SUCCESS|DONE)\b", "#3fb950"),
+        ("ip", r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "#58a6ff"),
+        ("http5", r"\b5\d{2}\b", "#f85149"),
+        ("http2", r"\b200\b", "#3fb950"),
+    ]
+    .into_iter()
+    .map(|(id, pattern, color)| HighlightRule {
+        id: id.into(),
+        pattern: pattern.into(),
+        color: color.into(),
+        enabled: true,
+    })
+    .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     #[serde(default = "default_true")]
     pub auto_reconnect: bool,
@@ -306,8 +349,59 @@ pub struct AppSettings {
     pub tab_title_mode: TabTitleMode,
     #[serde(default = "default_true")]
     pub tab_group_tags: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "default_theme_mode")]
     pub theme_mode: Option<String>,
+    #[serde(default = "default_theme_name")]
+    pub theme_name: String,
+    #[serde(default = "default_font_family")]
+    pub font_family: String,
+    #[serde(default = "default_font_size")]
+    pub font_size: f32,
+    #[serde(default = "default_true")]
+    pub stats_enabled: bool,
+    #[serde(default = "default_stats_interval")]
+    pub stats_interval_sec: u32,
+    #[serde(default = "default_scrollback")]
+    pub scrollback: usize,
+    #[serde(default)]
+    pub copy_on_select: bool,
+    #[serde(default)]
+    pub right_click_paste: bool,
+    #[serde(default)]
+    pub session_log_enabled: bool,
+    #[serde(default = "default_true")]
+    pub osc52_enabled: bool,
+    #[serde(default)]
+    pub osc7_follow_enabled: bool,
+    #[serde(default = "default_true")]
+    pub highlight_enabled: bool,
+    #[serde(default = "default_highlight_rules")]
+    pub highlight_rules: Vec<HighlightRule>,
+    #[serde(default = "default_guard_patterns")]
+    pub command_guard_patterns: Vec<String>,
+    #[serde(default)]
+    pub lock_pin_hash: String,
+    #[serde(default)]
+    pub lock_pin_enabled: bool,
+}
+
+fn default_theme_mode() -> Option<String> {
+    Some("system".into())
+}
+fn default_theme_name() -> String {
+    "argus".into()
+}
+fn default_font_family() -> String {
+    "\"Cascadia Mono\", \"Cascadia Code\", Consolas, monospace".into()
+}
+fn default_font_size() -> f32 {
+    13.0
+}
+fn default_stats_interval() -> u32 {
+    5
+}
+fn default_scrollback() -> usize {
+    5000
 }
 
 impl Default for AppSettings {
@@ -316,8 +410,60 @@ impl Default for AppSettings {
             auto_reconnect: true,
             tab_title_mode: TabTitleMode::Osc,
             tab_group_tags: true,
-            theme_mode: None,
+            theme_mode: default_theme_mode(),
+            theme_name: default_theme_name(),
+            font_family: default_font_family(),
+            font_size: default_font_size(),
+            stats_enabled: true,
+            stats_interval_sec: default_stats_interval(),
+            scrollback: default_scrollback(),
+            copy_on_select: false,
+            right_click_paste: false,
+            session_log_enabled: false,
+            osc52_enabled: true,
+            osc7_follow_enabled: false,
+            highlight_enabled: true,
+            highlight_rules: default_highlight_rules(),
+            command_guard_patterns: default_guard_patterns(),
+            lock_pin_hash: String::new(),
+            lock_pin_enabled: false,
         }
+    }
+}
+
+impl AppSettings {
+    /// 与旧版 `sanitizeSettings` 对齐的字段收敛与默认值回退。
+    pub fn sanitized(&self) -> Self {
+        let mut d = self.clone();
+        d.theme_mode = Some(
+            match d.theme_mode.as_deref() {
+                Some("dark") => "dark",
+                Some("light") => "light",
+                _ => "system",
+            }
+            .to_string(),
+        );
+        if !matches!(d.theme_name.as_str(), "argus" | "onedark" | "solarized") {
+            d.theme_name = "argus".into();
+        }
+        if d.font_family.trim().is_empty() {
+            d.font_family = default_font_family();
+        }
+        if !d.font_size.is_finite() {
+            d.font_size = 13.0;
+        }
+        d.font_size = d.font_size.clamp(10.0, 24.0);
+        d.stats_interval_sec = d.stats_interval_sec.clamp(2, 60);
+        d.scrollback = d.scrollback.clamp(500, 50_000);
+        if d.highlight_rules.is_empty() {
+            d.highlight_rules = default_highlight_rules();
+        }
+        d.command_guard_patterns.retain(|p| !p.trim().is_empty());
+        if d.command_guard_patterns.is_empty() {
+            d.command_guard_patterns = default_guard_patterns();
+        }
+        d.lock_pin_enabled = d.lock_pin_enabled && d.lock_pin_hash.contains('$');
+        d
     }
 }
 

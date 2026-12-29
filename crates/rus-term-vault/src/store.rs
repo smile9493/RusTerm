@@ -135,12 +135,16 @@ pub(crate) fn put_raw_secret(
 pub(crate) fn put_raw_secret_batch(
     root: &Path,
     entries: Vec<(String, String, VaultEntryKind, String)>,
-) -> Result<(), VaultError> {
+) -> Result<usize, VaultError> {
     if entries.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let mut vault = load_native_vault(root)?;
+    let mut added = 0;
     for (id, name, kind, plain) in entries {
+        if vault.secrets.contains_key(&id) {
+            continue;
+        }
         vault.secrets.insert(
             id,
             VaultEntry {
@@ -150,8 +154,12 @@ pub(crate) fn put_raw_secret_batch(
                 passphrase: None,
             },
         );
+        added += 1;
     }
-    save_native_vault(root, &vault)
+    if added > 0 {
+        save_native_vault(root, &vault)?;
+    }
+    Ok(added)
 }
 
 pub(crate) fn read_raw_secret(root: &Path, id: &str) -> Result<Option<String>, VaultError> {

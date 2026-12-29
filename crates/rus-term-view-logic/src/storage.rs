@@ -282,8 +282,9 @@ pub fn load_settings(paths: &DataPaths) -> Result<AppSettings, StorageError> {
     if !raw.is_object() {
         return Err(StorageError::Message("settings.json 顶层不是对象".into()));
     }
-    let mut settings: AppSettings = serde_json::from_value(raw.clone())
-        .map_err(|e| StorageError::Json(path.display().to_string(), e))?;
+    let mut settings: AppSettings = serde_json::from_value::<AppSettings>(raw.clone())
+        .map_err(|e| StorageError::Json(path.display().to_string(), e))?
+        .sanitized();
     if raw
         .get("preferProfileTitle")
         .and_then(Value::as_bool)

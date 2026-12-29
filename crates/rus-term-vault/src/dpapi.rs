@@ -9,8 +9,24 @@ use crate::VaultError;
 const RT01_PREFIX: &str = "RT01:";
 const ENTROPY: &[u8] = b"RusTerm.NativeVault.v1";
 
-#[cfg(windows)]
 fn dpapi_call(input: &[u8], encrypt: bool) -> Result<Vec<u8>, VaultError> {
+    dpapi_call_with_entropy(input, encrypt, Some(ENTROPY))
+}
+
+fn dpapi_call_with_entropy(
+    input: &[u8],
+    encrypt: bool,
+    entropy_bytes: Option<&[u8]>,
+) -> Result<Vec<u8>, VaultError> {
+    dpapi_call_inner(input, encrypt, entropy_bytes)
+}
+
+#[cfg(windows)]
+fn dpapi_call_inner(
+    input: &[u8],
+    encrypt: bool,
+    entropy_bytes: Option<&[u8]>,
+) -> Result<Vec<u8>, VaultError> {
     use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
     use windows_sys::Win32::Security::Cryptography::{
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
@@ -19,10 +35,14 @@ fn dpapi_call(input: &[u8], encrypt: bool) -> Result<Vec<u8>, VaultError> {
     if input.len() > u32::MAX as usize {
         return Err(VaultError::Crypto("数据过大".into()));
     }
-    let entropy = CRYPT_INTEGER_BLOB {
-        cbData: ENTROPY.len() as u32,
-        pbData: ENTROPY.as_ptr() as *mut u8,
-    };
+    let entropy = entropy_bytes.map(|bytes| CRYPT_INTEGER_BLOB {
+        cbData: bytes.len() as u32,
+        pbData: bytes.as_ptr() as *mut u8,
+    });
+    let entropy_ptr = entropy
+        .as_ref()
+        .map(|e| e as *const CRYPT_INTEGER_BLOB)
+        .unwrap_or(std::ptr::null());
     let src = CRYPT_INTEGER_BLOB {
         cbData: input.len() as u32,
         pbData: input.as_ptr() as *mut u8,
@@ -37,7 +57,7 @@ fn dpapi_call(input: &[u8], encrypt: bool) -> Result<Vec<u8>, VaultError> {
             CryptProtectData(
                 &src,
                 std::ptr::null(),
-                &entropy,
+                entropy_ptr,
                 std::ptr::null_mut(),
                 std::ptr::null(),
                 CRYPTPROTECT_UI_FORBIDDEN,
@@ -47,7 +67,7 @@ fn dpapi_call(input: &[u8], encrypt: bool) -> Result<Vec<u8>, VaultError> {
             CryptUnprotectData(
                 &src,
                 std::ptr::null_mut(),
-                &entropy,
+                entropy_ptr,
                 std::ptr::null_mut(),
                 std::ptr::null(),
                 CRYPTPROTECT_UI_FORBIDDEN,
@@ -67,7 +87,11 @@ fn dpapi_call(input: &[u8], encrypt: bool) -> Result<Vec<u8>, VaultError> {
 }
 
 #[cfg(not(windows))]
-fn dpapi_call(_input: &[u8], _encrypt: bool) -> Result<Vec<u8>, VaultError> {
+fn dpapi_call_inner(
+    _input: &[u8],
+    _encrypt: bool,
+    _entropy_bytes: Option<&[u8]>,
+) -> Result<Vec<u8>, VaultError> {
     Err(VaultError::UnsupportedPlatform)
 }
 
@@ -77,6 +101,15 @@ pub fn protect_user_blob(bytes: &[u8]) -> Result<Vec<u8>, VaultError> {
 
 pub fn unprotect_user_blob(bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     Ok(Zeroizing::new(dpapi_call(bytes, false)?))
+}
+
+/// Electron `safeStorage` 加密 `Local State` 主密钥时使用不带 entropy 的标准当前用户 DPAPI。
+pub(crate) fn unprotect_electron_dpapi(bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    Ok(Zeroizing::new(dpapi_call_with_entropy(bytes, false, None)?))
+}
+
+pub(crate) fn protect_electron_dpapi_for_test(bytes: &[u8]) -> Result<Vec<u8>, VaultError> {
+    dpapi_call_with_entropy(bytes, true, None)
 }
 
 pub fn encrypt_rt01(plaintext: &str) -> Result<String, VaultError> {

@@ -12,7 +12,6 @@ use base64::engine::general_purpose::STANDARD;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::dpapi::protect_user_blob;
 use crate::key_store::import_key_bytes;
 use crate::store::{
     CredentialKind, VaultEntryKind, put_raw_secret_batch, read_legacy_credentials_file,
@@ -44,7 +43,9 @@ impl LegacyDecryptor {
                 "Local State encrypted_key 缺少 DPAPI 前缀".into(),
             ));
         }
-        let plain = crate::dpapi::unprotect_user_blob(&raw[5..])?;
+        // 标准 Electron safeStorage 无 entropy；若解不开则回退尝试带 RusTerm entropy 的格式。
+        let plain = crate::dpapi::unprotect_electron_dpapi(&raw[5..])
+            .or_else(|_| crate::dpapi::unprotect_user_blob(&raw[5..]))?;
         if plain.len() != 32 {
             return Err(VaultError::Format(
                 "解出的 safeStorage 主密钥不是 32 字节".into(),
@@ -187,8 +188,7 @@ impl SecretCollector {
     }
 
     fn flush(&self, target: &Path) -> Result<usize, VaultError> {
-        put_raw_secret_batch(target, self.pending.clone())?;
-        Ok(self.pending.len())
+        put_raw_secret_batch(target, self.pending.clone())
     }
 }
 
@@ -252,17 +252,22 @@ pub fn import_legacy_dir(source_dir: &Path, target_dir: &Path) -> Result<ImportR
                             .get("sourceFileName")
                             .and_then(Value::as_str)
                             .unwrap_or(name);
-                        if let Ok((meta, added)) = import_key_bytes(
+                        match import_key_bytes(
                             target_dir,
                             pem_text.as_bytes(),
                             name,
                             Some(src_name),
                             None,
                         ) {
-                            pem_id_map.insert(id.to_string(), meta.id.clone());
-                            if added {
-                                report.keys_added += 1;
+                            Ok((meta, added)) => {
+                                pem_id_map.insert(id.to_string(), meta.id.clone());
+                                if added {
+                                    report.keys_added += 1;
+                                }
                             }
+                            Err(e) => report
+                                .failed
+                                .push(format!("私钥「{name}」格式无效未导入：{e}")),
                         }
                     }
                     None => report.failed.push(format!("私钥「{name}」解密失败")),
@@ -471,7 +476,7 @@ fn decrypt_any_secret(enc: &str, dec: Option<&LegacyDecryptor>) -> Result<String
 
 pub fn write_local_state_for_test(dir: &Path, raw_key: &[u8; 32]) -> Result<(), VaultError> {
     let mut raw = b"DPAPI".to_vec();
-    raw.extend_from_slice(&protect_user_blob(raw_key)?);
+    raw.extend_from_slice(&crate::dpapi::protect_electron_dpapi_for_test(raw_key)?);
     let json = serde_json::json!({ "os_crypt": { "encrypted_key": STANDARD.encode(raw) } });
     std::fs::create_dir_all(dir).map_err(|e| crate::io_err(dir, e))?;
     atomic_write_json(&dir.join("Local State"), &json)
